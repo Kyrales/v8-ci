@@ -74,7 +74,12 @@ impl DatabaseLockLease {
 
     pub fn is_dirty(&self) -> Result<bool, LockError> {
         if self.mode == LockAccessMode::Shared {
-            return ensure_optional_existing_shared_file(&self.marker, "inspect dirty marker", false);
+            return ensure_optional_existing_shared_file(
+                &self.marker,
+                "inspect dirty marker",
+                false,
+                true,
+            );
         }
         let metadata = match fs::symlink_metadata(&self.marker) {
             Ok(metadata) => metadata,
@@ -87,7 +92,12 @@ impl DatabaseLockLease {
 
     pub fn clear_dirty(&self) -> Result<(), LockError> {
         if self.mode == LockAccessMode::Shared
-            && !ensure_optional_existing_shared_file(&self.marker, "clear dirty marker", true)?
+            && !ensure_optional_existing_shared_file(
+                &self.marker,
+                "clear dirty marker",
+                true,
+                true,
+            )?
         {
             return Ok(());
         }
@@ -254,15 +264,51 @@ fn open_lock_file(lock_path: &Path, mode: LockAccessMode) -> Result<File, LockEr
             .map_err(|error| io_err("open lock file", lock_path, error));
     }
 
-    match open_nofollow_create_new(lock_path, true) {
-        Ok(file) => {
-            finalize_new_shared_file(lock_path, "create shared lock file", &file)?;
-            Ok(file)
+    #[cfg(unix)]
+    {
+        match open_existing_shared_file(lock_path, "open shared lock file", true, true) {
+            Ok(file) => return Ok(file),
+            Err(LockError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            open_existing_shared_file(lock_path, "open shared lock file", true, true)
+
+        let parent = lock_path.parent().ok_or(LockError::InvalidRoot)?;
+        let temporary = parent.join(format!(".{}.lock.tmp", Uuid::new_v4()));
+        let file = open_nofollow_create_new(&temporary, true)
+            .map_err(|error| io_err("create shared lock file", &temporary, error))?;
+        if let Err(error) = finalize_new_shared_file(&temporary, "create shared lock file", &file) {
+            drop(file);
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
         }
-        Err(error) => Err(io_err("create shared lock file", lock_path, error)),
+        let link_result = fs::hard_link(&temporary, lock_path);
+        let remove_result = fs::remove_file(&temporary);
+        match link_result {
+            Ok(()) => match remove_result {
+                Ok(()) => Ok(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(file),
+                Err(error) => Err(io_err("remove temporary shared lock file", &temporary, error)),
+            },
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                drop(file);
+                open_existing_shared_file(lock_path, "open shared lock file", true, true)
+            }
+            Err(error) => Err(io_err("publish shared lock file", lock_path, error)),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        match open_nofollow_create_new(lock_path, true) {
+            Ok(file) => {
+                finalize_new_shared_file(lock_path, "create shared lock file", &file)?;
+                Ok(file)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                open_existing_shared_file(lock_path, "open shared lock file", true, true)
+            }
+            Err(error) => Err(io_err("create shared lock file", lock_path, error)),
+        }
     }
 }
 
@@ -325,7 +371,7 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: LockAccessMode) -> Result<(), L
     let parent = path.parent().ok_or(LockError::InvalidRoot)?;
     fs::create_dir_all(parent).map_err(|error| io_err("create lock directory", parent, error))?;
     if mode == LockAccessMode::Shared {
-        ensure_optional_existing_shared_file(path, "prepare shared target", true)?;
+        ensure_optional_existing_shared_file(path, "prepare shared target", true, true)?;
     }
     let temporary = parent.join(format!(".{}.tmp", Uuid::new_v4()));
     let result = (|| {
@@ -347,7 +393,12 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: LockAccessMode) -> Result<(), L
             .map_err(|error| io_err("sync temporary file", &temporary, error))?;
         drop(file);
         if mode == LockAccessMode::Shared {
-            ensure_optional_existing_shared_file(path, "verify shared target before rename", true)?;
+            ensure_optional_existing_shared_file(
+                path,
+                "verify shared target before rename",
+                true,
+                true,
+            )?;
         }
         fs::rename(&temporary, path)
             .map_err(|error| io_err("publish protocol file", path, error))?;
@@ -359,33 +410,54 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: LockAccessMode) -> Result<(), L
     result
 }
 
+const ATOMIC_REPLACEMENT_ATTEMPTS: usize = 3;
+
 fn ensure_optional_existing_shared_file(
     path: &Path,
     operation: &'static str,
     write: bool,
+    allow_atomic_replacement: bool,
 ) -> Result<bool, LockError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure_regular_non_symlink(path, operation, &metadata)?;
-            validate_shared_existing_permissions(path, operation, &metadata)?;
-            match open_nofollow_existing(path, true, write) {
-                Ok(file) => {
-                    verify_opened_file_matches(
-                        path,
-                        operation,
-                        &file,
-                        &metadata,
-                        LockAccessMode::Shared,
-                    )?;
-                    Ok(true)
+    let max_attempts = if allow_atomic_replacement {
+        ATOMIC_REPLACEMENT_ATTEMPTS
+    } else {
+        1
+    };
+    for attempt in 0..max_attempts {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                ensure_regular_non_symlink(path, operation, &metadata)?;
+                validate_shared_existing_permissions(path, operation, &metadata)?;
+                match open_nofollow_existing(path, true, write) {
+                    Ok(file) => {
+                        match verify_opened_file_matches(
+                            path,
+                            operation,
+                            &file,
+                            &metadata,
+                            LockAccessMode::Shared,
+                        ) {
+                            Ok(()) => return Ok(true),
+                            Err(LockError::UnsafeObject { reason, .. })
+                                if allow_atomic_replacement
+                                    && attempt + 1 < max_attempts
+                                    && reason
+                                        == "protocol object changed between inspection and open" =>
+                            {
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(io_err(operation, path, error)),
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(io_err(operation, path, error)),
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(io_err(operation, path, error)),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(io_err(operation, path, error)),
     }
+    unreachable!("max_attempts is always >= 1")
 }
 
 fn open_existing_shared_file(
@@ -663,10 +735,12 @@ pub fn inspect_shared_protocol_files(root: &Path) -> Result<(), LockError> {
             continue;
         }
         if name.ends_with(".lock") || name.ends_with(".owner.json") || name.ends_with(".dirty") {
+            let allow_atomic_replacement = !name.ends_with(".lock");
             let _ = ensure_optional_existing_shared_file(
                 &entry.path(),
                 "inspect shared protocol file",
                 true,
+                allow_atomic_replacement,
             )?;
         }
     }
@@ -1330,5 +1404,118 @@ mod tests {
         fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
         let err = inspect_shared_protocol_files(&root).expect_err("0600 .lock must fail");
         assert!(err.to_string().contains("abc123.lock"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_lock_concurrent_first_create_never_exposes_0600_under_umask_0077() {
+        const CHILD_ENV: &str = "V8_CI_LOCK_TEST_CONCURRENT_CREATE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use std::sync::{Arc, Barrier};
+
+            unsafe {
+                libc::umask(0o077);
+            }
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path().join("concurrent-create");
+            prepare_shared_test_dir(&root);
+
+            for round in 0..20 {
+                let key = DatabaseLockKey::new("tcp://1c-server:1541", &format!("RaceDb{round}"))
+                    .unwrap();
+                let barrier = Arc::new(Barrier::new(4));
+                let mut handles = Vec::new();
+                for worker in 0..3 {
+                    let root = root.clone();
+                    let key = key.clone();
+                    let barrier = Arc::clone(&barrier);
+                    handles.push(std::thread::spawn(move || {
+                        barrier.wait();
+                        let lease = acquire_with_mode(
+                            &root,
+                            &key,
+                            &LockOwner {
+                                run_id: format!("run-{round}-{worker}"),
+                                host: "runner".into(),
+                            },
+                            Duration::from_secs(5),
+                            None,
+                            LockAccessMode::Shared,
+                        )
+                        .expect("concurrent acquire must wait, never fail with 0600");
+                        drop(lease);
+                    }));
+                }
+                let scan_root = root.clone();
+                let scan_barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    scan_barrier.wait();
+                    for _ in 0..10 {
+                        inspect_shared_protocol_files(&scan_root)
+                            .expect("concurrent preflight scan must never observe 0600");
+                    }
+                }));
+                for handle in handles {
+                    handle.join().expect("worker panicked");
+                }
+            }
+            let leftover_tmp: Vec<_> = fs::read_dir(&root)
+                .expect("read_dir")
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(
+                leftover_tmp.is_empty(),
+                "temporary lock files must not remain: {leftover_tmp:?}"
+            );
+            return;
+        }
+
+        let current_exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(current_exe)
+            .env(CHILD_ENV, "1")
+            .arg("--exact")
+            .arg("infobase::lock::tests::shared_lock_concurrent_first_create_never_exposes_0600_under_umask_0077")
+            .arg("--nocapture")
+            .output()
+            .expect("spawn umask child");
+        assert!(
+            output.status.success(),
+            "child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_shared_protocol_files_tolerates_concurrent_atomic_owner_replacement() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("atomic-owner");
+        prepare_shared_test_dir(&root);
+        let owner_path = root.join("abc123.owner.json");
+        atomic_write(&owner_path, br#"{"run_id":"init"}"#, LockAccessMode::Shared).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = Arc::clone(&done);
+        let writer_path = owner_path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !writer_done.load(Ordering::Relaxed) {
+                let payload = format!(r#"{{"run_id":"{i}"}}"#);
+                atomic_write(&writer_path, payload.as_bytes(), LockAccessMode::Shared).unwrap();
+                i += 1;
+            }
+        });
+
+        for _ in 0..80 {
+            inspect_shared_protocol_files(&root)
+                .expect("atomic replacement of .owner.json must not fail preflight");
+        }
+        done.store(true, Ordering::Relaxed);
+        writer.join().expect("writer panicked");
     }
 }

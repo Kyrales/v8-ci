@@ -1266,39 +1266,59 @@ def _scan_protocol_files(dir_path, display_prefix=None):
 
  for entry in entries:
   name = entry.name
+  if name.startswith('.'):
+   continue
   if not (name.endswith('.lock') or name.endswith('.owner.json') or name.endswith('.dirty')):
    continue
+  allow_atomic_replacement = not name.endswith('.lock')
   full_path = entry.path
   shown_path = posixpath.join(shown_dir, name)
-  try:
-   st = os.lstat(full_path)
-  except OSError as err:
-   issues.append(('protocol_file_access_denied', shown_path, f'Нет доступа к файлу протокола «{shown_path}»: {err.strerror or err}.'))
-   continue
-  if stat.S_ISLNK(st.st_mode):
-   issues.append(('protocol_file_symlink', shown_path, f'Файл протокола «{shown_path}» является символической ссылкой.'))
-   continue
-  if not stat.S_ISREG(st.st_mode):
-   issues.append(('protocol_file_invalid_type', shown_path, f'Объект протокола «{shown_path}» не является обычным файлом.'))
-   continue
-  mode = stat.S_IMODE(st.st_mode)
-  if (mode & 0o660) != 0o660 or (mode & 0o007) != 0:
-   issues.append(('protocol_file_incompatible_mode', shown_path, f'Файл протокола «{shown_path}» имеет несовместимые права {mode:04o} (требуется 0660 без доступа others).'))
-   continue
-  try:
-   fd = os.open(full_path, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-  except PermissionError as err:
-   issues.append(('protocol_file_access_denied', shown_path, f'Нет R/W-доступа к файлу протокола «{shown_path}»: {err.strerror or err}.'))
-   continue
-  except OSError as err:
-   issues.append(('protocol_file_access_denied', shown_path, f'Ошибка открытия файла протокола «{shown_path}»: {err.strerror or err}.'))
-   continue
-  try:
-   fst = os.fstat(fd)
-   if not stat.S_ISREG(fst.st_mode) or fst.st_dev != st.st_dev or fst.st_ino != st.st_ino:
-    issues.append(('protocol_file_unsafe', shown_path, f'Файл протокола «{shown_path}» изменился при проверке.'))
-  finally:
-   os.close(fd)
+  max_attempts = 3 if allow_atomic_replacement else 1
+  for attempt in range(max_attempts):
+   try:
+    st = os.lstat(full_path)
+   except FileNotFoundError:
+    break
+   except OSError as err:
+    issues.append(('protocol_file_access_denied', shown_path, f'Нет доступа к файлу протокола «{shown_path}»: {err.strerror or err}.'))
+    break
+   if stat.S_ISLNK(st.st_mode):
+    issues.append(('protocol_file_symlink', shown_path, f'Файл протокола «{shown_path}» является символической ссылкой.'))
+    break
+   if not stat.S_ISREG(st.st_mode):
+    issues.append(('protocol_file_invalid_type', shown_path, f'Объект протокола «{shown_path}» не является обычным файлом.'))
+    break
+   mode = stat.S_IMODE(st.st_mode)
+   if (mode & 0o660) != 0o660 or (mode & 0o007) != 0:
+    issues.append(('protocol_file_incompatible_mode', shown_path, f'Файл протокола «{shown_path}» имеет несовместимые права {mode:04o} (требуется 0660 без доступа others).'))
+    break
+   try:
+    fd = os.open(full_path, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+   except FileNotFoundError:
+    break
+   except PermissionError as err:
+    issues.append(('protocol_file_access_denied', shown_path, f'Нет R/W-доступа к файлу протокола «{shown_path}»: {err.strerror or err}.'))
+    break
+   except OSError as err:
+    issues.append(('protocol_file_access_denied', shown_path, f'Ошибка открытия файла протокола «{shown_path}»: {err.strerror or err}.'))
+    break
+   try:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode):
+     issues.append(('protocol_file_invalid_type', shown_path, f'Объект протокола «{shown_path}» не является обычным файлом.'))
+     break
+    fmode = stat.S_IMODE(fst.st_mode)
+    if (fmode & 0o660) != 0o660 or (fmode & 0o007) != 0:
+     issues.append(('protocol_file_incompatible_mode', shown_path, f'Файл протокола «{shown_path}» имеет несовместимые права {fmode:04o} (требуется 0660 без доступа others).'))
+     break
+    if fst.st_dev != st.st_dev or fst.st_ino != st.st_ino:
+     if allow_atomic_replacement and attempt + 1 < max_attempts:
+      continue
+     issues.append(('protocol_file_unsafe', shown_path, f'Файл протокола «{shown_path}» изменился при проверке.'))
+     break
+    break
+   finally:
+    os.close(fd)
  return issues
 
 def _run_flock_probe(dir_path):

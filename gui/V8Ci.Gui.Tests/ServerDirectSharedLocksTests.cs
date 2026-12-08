@@ -1794,6 +1794,115 @@ print('ACL_READ_ABORT_OK')
         Assert.Equal("", stderr);
     }
 
+    [Fact]
+    public void SharedLockInspectPython_SkipsDotProbes_ToleratesVanishedDirty_AndRetriesAtomicOwnerReplace()
+    {
+        var harness = $$""""
+import contextlib, os, stat, types
+
+{{ServerDirectRun.EnvFileParserPython}}
+{{ServerDirectRun.SharedLockPolicyParserPython}}
+{{ServerDirectRun.SharedLockInspectorPython}}
+
+entries = [
+    types.SimpleNamespace(name='.verify-abc.lock', path='/locks/.verify-abc.lock'),
+    types.SimpleNamespace(name='vanished_lstat.dirty', path='/locks/vanished_lstat.dirty'),
+    types.SimpleNamespace(name='vanished_open.dirty', path='/locks/vanished_open.dirty'),
+    types.SimpleNamespace(name='rotating.owner.json', path='/locks/rotating.owner.json'),
+    types.SimpleNamespace(name='always_rotating.owner.json', path='/locks/always_rotating.owner.json'),
+    types.SimpleNamespace(name='vanish_on_retry.dirty', path='/locks/vanish_on_retry.dirty'),
+    types.SimpleNamespace(name='bad_mode_after_open.owner.json', path='/locks/bad_mode_after_open.owner.json'),
+    types.SimpleNamespace(name='swapped.lock', path='/locks/swapped.lock'),
+    types.SimpleNamespace(name='denied.dirty', path='/locks/denied.dirty'),
+]
+
+@contextlib.contextmanager
+def fake_scandir(path):
+    yield iter(entries)
+
+owner_lstat_calls = [0]
+exhaust_lstat_calls = [0]
+vanish_retry_calls = [0]
+bad_mode_calls = [0]
+fd_table = {}; next_fd = [10]
+
+def make_st(mode, ino):
+    return types.SimpleNamespace(st_mode=stat.S_IFREG | mode, st_dev=1, st_ino=ino)
+
+def fake_lstat(path):
+    if path.endswith('/vanished_lstat.dirty'):
+        raise FileNotFoundError(2, 'No such file or directory', path)
+    if path.endswith('/vanished_open.dirty'):
+        return make_st(0o660, 20)
+    if path.endswith('/rotating.owner.json'):
+        owner_lstat_calls[0] += 1
+        return make_st(0o660, 30 if owner_lstat_calls[0] == 1 else 31)
+    if path.endswith('/always_rotating.owner.json'):
+        exhaust_lstat_calls[0] += 1
+        return make_st(0o660, 100 + exhaust_lstat_calls[0])
+    if path.endswith('/vanish_on_retry.dirty'):
+        vanish_retry_calls[0] += 1
+        if vanish_retry_calls[0] == 1:
+            return make_st(0o660, 200)
+        raise FileNotFoundError(2, 'No such file or directory', path)
+    if path.endswith('/bad_mode_after_open.owner.json'):
+        bad_mode_calls[0] += 1
+        return make_st(0o660, 300)
+    if path.endswith('/swapped.lock'):
+        return make_st(0o660, 40)
+    if path.endswith('/denied.dirty'):
+        return make_st(0o660, 50)
+    raise AssertionError(f'Unexpected lstat: {path}')
+
+def fake_open(path, flags):
+    if path.endswith('/vanished_open.dirty'):
+        raise FileNotFoundError(2, 'No such file or directory', path)
+    if path.endswith('/denied.dirty'):
+        raise PermissionError(13, 'Permission denied', path)
+    fd = next_fd[0]; next_fd[0] += 1
+    fd_table[fd] = path
+    return fd
+
+def fake_fstat(fd):
+    path = fd_table[fd]
+    if path.endswith('/rotating.owner.json'):
+        return make_st(0o660, 31)
+    if path.endswith('/always_rotating.owner.json'):
+        return make_st(0o660, 150 + exhaust_lstat_calls[0])
+    if path.endswith('/vanish_on_retry.dirty'):
+        return make_st(0o660, 201)
+    if path.endswith('/bad_mode_after_open.owner.json'):
+        return make_st(0o600, 301)
+    if path.endswith('/swapped.lock'):
+        return make_st(0o660, 41)
+    raise AssertionError(f'Unexpected fstat: {path}')
+
+os.scandir = fake_scandir
+os.lstat = fake_lstat
+os.open = fake_open
+os.fstat = fake_fstat
+os.close = lambda fd: fd_table.pop(fd, None)
+
+issues = _scan_protocol_files('/locks')
+codes = {(code, path) for code, path, _ in issues}
+assert codes == {
+    ('protocol_file_unsafe', '/locks/always_rotating.owner.json'),
+    ('protocol_file_incompatible_mode', '/locks/bad_mode_after_open.owner.json'),
+    ('protocol_file_unsafe', '/locks/swapped.lock'),
+    ('protocol_file_access_denied', '/locks/denied.dirty'),
+}, issues
+assert owner_lstat_calls[0] == 2, owner_lstat_calls
+assert exhaust_lstat_calls[0] == 3, exhaust_lstat_calls
+assert vanish_retry_calls[0] == 2, vanish_retry_calls
+assert bad_mode_calls[0] == 1, bad_mode_calls
+print('SCAN_RACES_OK')
+"""";
+        var (exit, stdout, stderr) = RunPython(harness);
+        Assert.Equal(0, exit);
+        Assert.Contains("SCAN_RACES_OK", stdout);
+        Assert.Equal("", stderr);
+    }
+
     private static SharedLockRepairPlan CreateSampleRepairPlan() =>
         new(
             PolicyPath: "/srv/v8-ci/policy.yaml",
