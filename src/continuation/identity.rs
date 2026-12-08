@@ -148,6 +148,9 @@ pub fn verify_trusted_binary(
         return Err(TrustedBinaryError::OutsideTrustedRoot);
     }
 
+    #[cfg(unix)]
+    let mut executable_file = open_nofollow(&canonical_executable)?;
+    #[cfg(not(unix))]
     let mut executable_file = open_nofollow(executable)?;
     let executable_metadata = executable_file.metadata().map_err(TrustedBinaryError::Io)?;
     if !executable_metadata.is_file() {

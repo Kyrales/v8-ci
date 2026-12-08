@@ -1278,6 +1278,8 @@ fn trusted_bootstrap_rejects_writable_parent_directory() {
     let binary = tools.join("v8-ci");
     fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(verify_trusted_binary(&binary, &policy(temp.path())).is_ok());
 
     for mode in [0o775, 0o777] {
         fs::set_permissions(&tools, fs::Permissions::from_mode(mode)).unwrap();

@@ -451,11 +451,7 @@ public partial class ServersView : UserControl
         return panel;
     }
     private static FrameworkElement Row(string title, string description, params Button[] buttons) =>
-        Row(title, detail =>
-        {
-            detail.Text = description;
-            detail.SetResourceReference(ForegroundProperty, "MutedBrush");
-        }, buttons);
+        Row(title, detail => detail.Text = description, buttons);
 
     private static FrameworkElement Row(string title, Action<TextBlock> describe, params Button[] buttons)
     {

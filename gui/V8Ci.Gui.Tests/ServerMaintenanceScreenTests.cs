@@ -73,8 +73,10 @@ public sealed class ServerMaintenanceScreenTests
                 Assert.Same(view.FindResource("TextBrush"), statusText.Foreground);
                 Assert.Equal(1, ssh.AutoCleanInspectCalls);
                 Assert.Equal(0, ssh.AutoCleanSetupCalls);
-                Assert.DoesNotContain("Автоочистка", v8CiDetail.Text);
-                Assert.DoesNotContain("Автоматическую очистку", v8CiDetail.Text);
+                var detailText = string.Concat(v8CiDetail.Inlines.OfType<Run>().Select(r => r.Text));
+                Assert.Contains("v8-ci 0.1.24", detailText);
+                Assert.DoesNotContain("Автоочистка", detailText);
+                Assert.DoesNotContain("Автоматическую очистку", detailText);
             });
     }
 

@@ -135,6 +135,7 @@ public sealed class RemoteMaintenanceTests
         Assert.Contains($"bin='{binaryPath}'", deployScript);
         Assert.Contains($"upload='{stagingDir}/v8-ci'", deployScript);
         Assert.Contains($"expected='{expectedSha}'", deployScript);
+        Assert.Contains("sha256sum --check --status", deployScript);
         Assert.Contains("mv -Tf -- \"$state/new\" \"$bin\"", deployScript);
         Assert.Contains("chown -- \"$owner\" \"$state/new\"", deployScript);
         Assert.Contains("chmod -- \"$mode\" \"$state/new\"", deployScript);
