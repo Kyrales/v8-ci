@@ -73,6 +73,75 @@ public sealed class RemoteMaintenanceTests
     }
 
     [Fact]
+    public async Task InstallUpdatesProtectedBinaryViaSudoAndPreservesOwnerAndMode()
+    {
+        using var binary = new LocalBinary();
+        binary.WriteChecksum();
+        var expectedSha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(binary.Path))).ToLowerInvariant();
+        const string binaryPath = "/usr/local/bin/v8-ci";
+        const string stagingDir = "/tmp/.v8-ci-install.test";
+        var deployed = false;
+        var versionProbes = new List<string>();
+        string? prepareCommand = null;
+        string? deployCommand = null;
+        string? deployScript = null;
+        string? cleanupCommand = null;
+
+        var ssh = new FixtureSsh((command, input) =>
+        {
+            if (command.Contains("uname -s")) return Ok("Linux x86_64");
+            if (command.Contains("docker version")) return Ok("28.2.2");
+            if (command.Contains("VERSION_CODENAME")) return Ok("ubuntu\nnoble\nUbuntu 24.04");
+            if (command.Contains("mktemp -d"))
+            {
+                prepareCommand = command;
+                return Ok(stagingDir);
+            }
+            if (input?.StartsWith("bin=") == true)
+            {
+                deployCommand = command;
+                deployScript = input;
+                deployed = true;
+                return Ok("v8-ci 0.1.27");
+            }
+            if (command.Contains("--version"))
+            {
+                var version = deployed ? "v8-ci 0.1.27" : "v8-ci 0.1.25";
+                versionProbes.Add(version);
+                return Ok(version);
+            }
+            if (command.Contains("rm -f"))
+            {
+                cleanupCommand = command;
+                return Ok();
+            }
+            throw new InvalidOperationException(command);
+        });
+
+        var result = await new ServerMaintenance(ssh, binaryPath).InstallV8CiAsync(binary.Path, CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Null(result.Error);
+        Assert.Equal("v8-ci 0.1.27", result.Inspection.V8CiVersion);
+        Assert.Equal(["v8-ci 0.1.25", "v8-ci 0.1.27"], versionProbes);
+        Assert.NotNull(prepareCommand);
+        Assert.Contains("if [ -w '/usr/local/bin' ]; then mktemp -d -- '/usr/local/bin/.v8-ci-install.XXXXXXXXXX'; else mktemp -d -- /tmp/.v8-ci-install.XXXXXXXXXX; fi", prepareCommand);
+        Assert.True(ssh.Uploaded);
+        Assert.Equal($"{stagingDir}/v8-ci", ssh.UploadedPath);
+        Assert.NotNull(deployCommand);
+        Assert.Contains("if [ -w '/usr/local/bin' ]; then exec sh -s", deployCommand);
+        Assert.Contains("elif command -v sudo >/dev/null 2>&1 && sudo -n true; then exec sudo -n sh -s", deployCommand);
+        Assert.NotNull(deployScript);
+        Assert.Contains($"bin='{binaryPath}'", deployScript);
+        Assert.Contains($"upload='{stagingDir}/v8-ci'", deployScript);
+        Assert.Contains($"expected='{expectedSha}'", deployScript);
+        Assert.Contains("mv -Tf -- \"$state/new\" \"$bin\"", deployScript);
+        Assert.Contains("chown -- \"$owner\" \"$state/new\"", deployScript);
+        Assert.Contains("chmod -- \"$mode\" \"$state/new\"", deployScript);
+        Assert.Equal($"rm -f -- '{stagingDir}/v8-ci'; rmdir -- '{stagingDir}'", cleanupCommand);
+    }
+
+    [Fact]
     public async Task RegistryCatalogDeniedAllowsKnownRepository()
     {
         var ssh = new FixtureSsh((command, _) => command.Contains("'/v2/_catalog?n=100'")
@@ -307,6 +376,7 @@ public sealed class RemoteMaintenanceTests
     private sealed class FixtureSsh(Func<string, string?, ServerCommandResult> run) : IServerSsh
     {
         public bool Uploaded { get; private set; }
+        public string? UploadedPath { get; private set; }
 
         public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct, string? standardInput = null,
             TimeSpan? timeout = null) => Task.FromResult(run(command, standardInput));
@@ -314,6 +384,7 @@ public sealed class RemoteMaintenanceTests
         public Task UploadAsync(Stream source, string remotePath, CancellationToken ct)
         {
             Uploaded = true;
+            UploadedPath = remotePath;
             return Task.CompletedTask;
         }
 
