@@ -2965,6 +2965,283 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
     }
 }
 
+#[test]
+fn gitflic_five_jobs_continue_across_changing_ci_job_name_and_unset_job_name() {
+    let temp = tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let built_binary = std::path::PathBuf::from(Command::cargo_bin("v8-ci").unwrap().get_program());
+    let tools = temp.path().join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let binary = tools.join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
+    fs::copy(&built_binary, &binary).unwrap();
+    let runner = fake_runner(&temp, "success");
+    fs::write(workspace.join("seed.1CD"), b"staged-seed").unwrap();
+    for directory in ["state", "exports", "locks"] {
+        fs::create_dir_all(temp.path().join(directory)).unwrap();
+    }
+    let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
+    let policy = temp.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        format!(
+            "continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n",
+            slash(&temp.path().join("state")),
+            slash(&temp.path().join("exports")),
+            slash(&temp.path().join("locks")),
+            slash(binary.parent().unwrap()),
+        ),
+    )
+    .unwrap();
+    let config = workspace.join("v8ci.yaml");
+    fs::write(
+        workspace.join("v8project.yaml"),
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+    )
+    .unwrap();
+    fs::write(
+        &config,
+        "version: 2\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: seed.1CD\nreport:\n  publish: {}\nrelease:\n  publish: {}\nnotify:\n  send: {}\ncleanup:\n  enabled: true\npipelines:\n  ci:\n    - v8.prepare\n    - v8.test.yaxunit\n    - report.publish\n    - v8.make.cf\n    - release.publish\n    - notify.send\n    - v8.cleanup\n",
+    )
+    .unwrap();
+
+    let gitflic_env = [
+        ("CI_SERVER_URL", "https://gitflic.ru"),
+        ("CI_PROJECT_NAMESPACE", "rt-vt"),
+        ("CI_PROJECT_NAME", "sppr"),
+        ("CI_PIPELINE_ID", "1831"),
+        ("CI_PIPELINE_IID", "1831"),
+        ("CI_COMMIT_SHA", "0123456789abcdef"),
+        ("CI_COMMIT_REF_NAME", "develop"),
+        ("CI_COMMIT_TAG", ""),
+        ("CI_PIPELINE_SOURCE", "push"),
+        ("GITFLIC_USER_LOGIN", "tester"),
+    ];
+
+    let first = temp.path().join("exports/first");
+    let second = temp.path().join("exports/second");
+    let third = temp.path().join("exports/third");
+    let fourth = temp.path().join("exports/fourth");
+
+    let mut run_cmd = Command::new(&binary);
+    run_cmd
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .env("CI_JOB_NAME", "v8_ci");
+    for (k, v) in gitflic_env {
+        run_cmd.env(k, v);
+    }
+    run_cmd
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+            "ci",
+            "--through",
+            "v8.test.yaxunit",
+            "--ci-context",
+            "gitflic",
+            "--handoff-out",
+            first.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let exported_context: serde_json::Value =
+        serde_json::from_slice(&fs::read(first.join("ci-context.json")).unwrap()).unwrap();
+    assert_eq!(exported_context["logical_job_name"], serde_json::Value::Null);
+
+    fs::remove_dir_all(&workspace).unwrap();
+
+    let mut mismatch_cmd = Command::new(&binary);
+    mismatch_cmd
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .env("CI_JOB_NAME", "report_publish");
+    for (k, v) in gitflic_env {
+        mismatch_cmd.env(k, v);
+    }
+    mismatch_cmd.env("CI_COMMIT_SHA", "deadbeef12345678");
+    let mismatch_out = mismatch_cmd
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            first.to_str().unwrap(),
+            "--ci-context",
+            "gitflic",
+            "--through",
+            "report.publish",
+            "--handoff-out",
+            second.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!mismatch_out.status.success());
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch_out.stderr);
+    assert!(mismatch_stderr.contains("commit_sha"), "{mismatch_stderr}");
+    assert!(
+        !mismatch_stderr.contains("deadbeef12345678"),
+        "{mismatch_stderr}"
+    );
+
+    for (job_name, handoff_in, through, handoff_out) in [
+        (
+            "report_publish",
+            first.as_path(),
+            "report.publish",
+            Some(second.as_path()),
+        ),
+        (
+            "release_develop",
+            second.as_path(),
+            "release.publish",
+            Some(third.as_path()),
+        ),
+        (
+            "notify_send_develop",
+            third.as_path(),
+            "notify.send",
+            Some(fourth.as_path()),
+        ),
+    ] {
+        let mut cmd = Command::new(&binary);
+        cmd.env("V8_CI_RUNNER", &runner)
+            .env("V8_CI_DESIGNER", &runner)
+            .env("V8_CI_IBCMD", &runner)
+            .env("CI_JOB_NAME", job_name);
+        for (k, v) in gitflic_env {
+            cmd.env(k, v);
+        }
+        let mut args = vec![
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--handoff",
+            handoff_in.to_str().unwrap(),
+            "--ci-context",
+            "gitflic",
+            "--through",
+            through,
+        ];
+        if let Some(out) = handoff_out {
+            args.push("--handoff-out");
+            args.push(out.to_str().unwrap());
+        }
+        cmd.args(args).assert().success();
+    }
+
+    let mut cleanup_cmd = Command::new(&binary);
+    cleanup_cmd
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .env("CI_JOB_NAME", "cleanup_develop");
+    for (k, v) in gitflic_env {
+        cleanup_cmd.env(k, v);
+    }
+    cleanup_cmd
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--ci-context",
+            "gitflic",
+            "--through",
+            "v8.cleanup",
+        ])
+        .assert()
+        .success();
+
+    let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(run).unwrap()).unwrap();
+    assert_eq!(record["lifecycle"]["phase"], "terminal");
+    for step in [
+        "v8.prepare",
+        "v8.test.yaxunit",
+        "report.publish",
+        "v8.make.cf",
+        "release.publish",
+        "notify.send",
+        "v8.cleanup",
+    ] {
+        assert_eq!(
+            record["attempt_history"][step].as_array().unwrap().len(),
+            1,
+            "{step}"
+        );
+    }
+
+    // Also verify a GitFlic run when CI_JOB_NAME is unset across jobs.
+    let workspace_unset = temp.path().join("workspace-unset");
+    fs::create_dir_all(&workspace_unset).unwrap();
+    fs::write(workspace_unset.join("seed.1CD"), b"staged-seed").unwrap();
+    fs::write(
+        workspace_unset.join("v8project.yaml"),
+        "basePath: .\nformat: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: .}]\nworkPath: build\ninfobase:\n  connection: File=placeholder\n",
+    )
+    .unwrap();
+    let config_unset = workspace_unset.join("v8ci.yaml");
+    fs::write(
+        &config_unset,
+        "version: 2\ndefault_pipeline: ci\ninfobase:\n  type: file\n  seed: seed.1CD\ncleanup:\n  enabled: true\npipelines:\n  ci:\n    - v8.prepare\n    - v8.cleanup\n",
+    )
+    .unwrap();
+    let unset_handoff = temp.path().join("exports/unset-first");
+    let mut unset_run = Command::new(&binary);
+    unset_run
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .env_remove("CI_JOB_NAME");
+    for (k, v) in gitflic_env {
+        unset_run.env(k, v);
+    }
+    unset_run
+        .env("CI_PIPELINE_ID", "1832")
+        .env("CI_PIPELINE_IID", "1832")
+        .args([
+            "--config",
+            config_unset.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+            "run",
+            "ci",
+            "--through",
+            "v8.prepare",
+            "--ci-context",
+            "gitflic",
+            "--handoff-out",
+            unset_handoff.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let mut unset_cleanup = Command::new(&binary);
+    unset_cleanup
+        .env("V8_CI_RUNNER", &runner)
+        .env("V8_CI_DESIGNER", &runner)
+        .env_remove("CI_JOB_NAME");
+    for (k, v) in gitflic_env {
+        unset_cleanup.env(k, v);
+    }
+    unset_cleanup
+        .env("CI_PIPELINE_ID", "1832")
+        .env("CI_PIPELINE_IID", "1832")
+        .args([
+            "--policy",
+            policy.to_str().unwrap(),
+            "continue",
+            "--ci-context",
+            "gitflic",
+            "--through",
+            "v8.cleanup",
+        ])
+        .assert()
+        .success();
+}
+
 #[cfg(windows)]
 #[test]
 fn ctrl_break_cancels_preflight_and_terminalizes_an_existing_run() {

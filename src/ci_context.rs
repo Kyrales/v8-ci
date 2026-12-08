@@ -122,7 +122,9 @@ impl CiContext {
             project: ProjectIdentity::new(&origin, &namespace, &project)?,
             pipeline_id: required(&mut get, "CI_PIPELINE_ID")?,
             pipeline_number: get("CI_PIPELINE_IID").filter(|value| !value.is_empty()),
-            logical_job_name: get("CI_JOB_NAME").filter(|value| !value.is_empty()),
+            // GitFlic jobs are separate invocations of one managed pipeline.
+            // CI_JOB_NAME changes at every handoff and is not pipeline identity.
+            logical_job_name: None,
             commit_sha: required(&mut get, "CI_COMMIT_SHA")?,
             ref_name,
             ref_kind: if tag.is_some() {
@@ -226,6 +228,32 @@ impl CiContext {
             )
         } else {
             slug
+        }
+    }
+
+    pub fn pipeline_mismatch_field(&self, other: &Self) -> Option<&'static str> {
+        if self.provider != other.provider {
+            Some("provider")
+        } else if self.project != other.project {
+            Some("project")
+        } else if self.pipeline_id != other.pipeline_id {
+            Some("pipeline_id")
+        } else if self.pipeline_number != other.pipeline_number {
+            Some("pipeline_number")
+        } else if self.commit_sha != other.commit_sha {
+            Some("commit_sha")
+        } else if self.ref_name != other.ref_name {
+            Some("ref_name")
+        } else if self.ref_kind != other.ref_kind {
+            Some("ref_kind")
+        } else if self.source != other.source {
+            Some("source")
+        } else if self.actor != other.actor {
+            Some("actor")
+        } else if self.pipeline_url != other.pipeline_url {
+            Some("pipeline_url")
+        } else {
+            None
         }
     }
 

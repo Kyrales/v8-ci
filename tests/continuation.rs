@@ -359,6 +359,265 @@ fn managed_run_binds_immutable_context_config_plan_runner_and_binary() {
 }
 
 #[test]
+fn legacy_persisted_gitflic_context_with_job_name_continues_and_rejects_tampering() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    fs::create_dir_all(temp.path().join("locks")).unwrap();
+    let policy = policy(temp.path());
+    let legacy_context = context();
+    assert_eq!(legacy_context.logical_job_name.as_deref(), Some("v8_ci"));
+    let plan = simple_plan(temp.path());
+    let executable = ExecutablePlanSnapshotV1::from_plan(&plan);
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        temp.path().to_path_buf(),
+        None,
+        "ci".to_owned(),
+        serde_json::json!({"pipeline": "ci"}),
+        [],
+        [],
+    )
+    .unwrap();
+    let mut store = RunStore::create_invocation(
+        &policy,
+        "default",
+        &legacy_context,
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    let identity = store.bind_plan(&snapshot, &executable, &plan).unwrap();
+    let locator = store.locator().unwrap().clone();
+    let bound_root = store.root().to_path_buf();
+    drop(store);
+
+    let mut continuation_context = legacy_context.clone();
+    continuation_context.logical_job_name = None;
+
+    let (reopened, restored, _) = RunStore::open_managed(
+        &policy,
+        &locator,
+        &identity,
+        &continuation_context,
+        RedactionSet::default(),
+    )
+    .expect("legacy persisted GitFlic context with logical_job_name must remain readable when pipeline identity matches");
+    assert_eq!(restored.nodes().len(), plan.nodes().len());
+    drop(reopened);
+
+    let mut provisional_context = legacy_context.clone();
+    provisional_context.pipeline_id = "413".to_owned();
+    let provisional_store = RunStore::create_invocation(
+        &policy,
+        "default",
+        &provisional_context,
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    let provisional_locator = provisional_store.locator().unwrap().clone();
+    let provisional_root = provisional_store.root().to_path_buf();
+    let provisional_identity = match RunStore::locate_cleanup_candidate(&policy, &provisional_context)
+    {
+        Ok(v8_ci::run_store::CleanupCandidate::Provisional { identity, .. }) => identity,
+        _ => panic!("expected provisional candidate before drop"),
+    };
+    drop(provisional_store);
+
+    let mut continuation_provisional = provisional_context.clone();
+    continuation_provisional.logical_job_name = None;
+    let opened_provisional = RunStore::open_provisional(
+        &policy,
+        &provisional_locator,
+        &provisional_identity,
+        &continuation_provisional,
+        RedactionSet::default(),
+    )
+    .expect("legacy provisional GitFlic context with logical_job_name must remain readable");
+    drop(opened_provisional);
+
+    let tamper_context_file = |run_root: &std::path::Path| {
+        let context_path = run_root.join("ci-context.json");
+        let mut persisted: CiContext =
+            serde_json::from_slice(&fs::read(&context_path).unwrap()).unwrap();
+        persisted.logical_job_name = Some("tampered".to_owned());
+        fs::write(&context_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+    };
+
+    tamper_context_file(&bound_root);
+    let bound_error = RunStore::open_managed(
+        &policy,
+        &locator,
+        &identity,
+        &continuation_context,
+        RedactionSet::default(),
+    )
+    .err()
+    .expect("tampered persisted ci-context.json must be rejected")
+    .to_string();
+    assert!(
+        bound_error.contains("ci_context_sha256 integrity mismatch"),
+        "unexpected error: {bound_error}"
+    );
+
+    tamper_context_file(&provisional_root);
+    let provisional_error = RunStore::open_provisional(
+        &policy,
+        &provisional_locator,
+        &provisional_identity,
+        &continuation_provisional,
+        RedactionSet::default(),
+    )
+    .err()
+    .expect("tampered provisional ci-context.json must be rejected")
+    .to_string();
+    assert!(
+        provisional_error.contains("ci_context_sha256 integrity mismatch"),
+        "unexpected error: {provisional_error}"
+    );
+}
+
+#[test]
+fn managed_identity_errors_identify_failed_check_without_leaking_values() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("state")).unwrap();
+    fs::create_dir_all(temp.path().join("locks")).unwrap();
+    let policy = policy(temp.path());
+    let mut base_context = context();
+    base_context.logical_job_name = None;
+    let plan = simple_plan(temp.path());
+    let executable = ExecutablePlanSnapshotV1::from_plan(&plan);
+    let snapshot = CanonicalConfigSnapshot::new(
+        2,
+        temp.path().to_path_buf(),
+        None,
+        "ci".to_owned(),
+        serde_json::json!({"pipeline": "ci"}),
+        [],
+        [],
+    )
+    .unwrap();
+    let mut store = RunStore::create_invocation(
+        &policy,
+        "default",
+        &base_context,
+        executable_identity(),
+        RedactionSet::default(),
+    )
+    .unwrap();
+    let identity = store.bind_plan(&snapshot, &executable, &plan).unwrap();
+    let locator = store.locator().unwrap().clone();
+    let root = store.root().to_path_buf();
+    drop(store);
+
+    let mut bad_ref = base_context.clone();
+    bad_ref.ref_name = "secret-branch-marker".to_owned();
+    let ref_err = RunStore::open_managed(&policy, &locator, &identity, &bad_ref, RedactionSet::default())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(ref_err.contains("ci_context.ref_name mismatch"), "{ref_err}");
+    assert!(!ref_err.contains("secret-branch-marker"), "{ref_err}");
+
+    let mut bad_sha = base_context.clone();
+    bad_sha.commit_sha = "deadbeef12345678".to_owned();
+    let locate_sha_err = RunStore::locate_managed(&policy, &bad_sha, &identity.run_id)
+        .unwrap_err()
+        .to_string();
+    assert!(locate_sha_err.contains("commit_sha"), "{locate_sha_err}");
+    assert!(!locate_sha_err.contains("deadbeef12345678"), "{locate_sha_err}");
+
+    let open_sha_err = RunStore::open_managed(&policy, &locator, &identity, &bad_sha, RedactionSet::default())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(open_sha_err.contains("commit_sha"), "{open_sha_err}");
+    assert!(!open_sha_err.contains("deadbeef12345678"), "{open_sha_err}");
+
+    let mut wrong_runner_policy = policy.clone();
+    wrong_runner_policy.runner_instance_id = "secret-runner-id".to_owned();
+    let runner_err = RunStore::locate_managed(&wrong_runner_policy, &base_context, &identity.run_id)
+        .unwrap_err()
+        .to_string();
+    assert!(runner_err.contains("runner_instance_id"), "{runner_err}");
+    assert!(!runner_err.contains("secret-runner-id"), "{runner_err}");
+
+    let mut wrong_pipeline = base_context.clone();
+    wrong_pipeline.pipeline_id = "999999".to_owned();
+    let locate_pipeline_err = RunStore::locate_managed(&policy, &wrong_pipeline, &identity.run_id)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        locate_pipeline_err.contains("managed run not found in invocation index"),
+        "{locate_pipeline_err}"
+    );
+    let open_pipeline_err = RunStore::open_managed(
+        &policy,
+        &locator,
+        &identity,
+        &wrong_pipeline,
+        RedactionSet::default(),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        open_pipeline_err.contains("ci_context.pipeline_id mismatch"),
+        "{open_pipeline_err}"
+    );
+
+    let mut wrong_project = base_context.clone();
+    wrong_project.project = ProjectIdentity::new("https://gitflic.ru", "other", "repo").unwrap();
+    let open_project_err = RunStore::open_managed(
+        &policy,
+        &locator,
+        &identity,
+        &wrong_project,
+        RedactionSet::default(),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        open_project_err.contains("ci_context.project mismatch"),
+        "{open_project_err}"
+    );
+
+    let original_plan = fs::read(root.join("plan.json")).unwrap();
+    fs::write(root.join("plan.json"), b"{}").unwrap();
+    let plan_err = RunStore::open_managed(&policy, &locator, &identity, &base_context, RedactionSet::default())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(plan_err.contains("plan.json"), "{plan_err}");
+    fs::write(root.join("plan.json"), original_plan).unwrap();
+
+    let original_exec = fs::read(root.join("executable-plan.json")).unwrap();
+    fs::write(root.join("executable-plan.json"), b"{}").unwrap();
+    let exec_err = RunStore::open_managed(&policy, &locator, &identity, &base_context, RedactionSet::default())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(exec_err.contains("executable-plan.json"), "{exec_err}");
+    fs::write(root.join("executable-plan.json"), original_exec).unwrap();
+
+    let original_snapshot = fs::read(root.join("config.snapshot.json")).unwrap();
+    let mut corrupted_snapshot: serde_json::Value = serde_json::from_slice(&original_snapshot).unwrap();
+    corrupted_snapshot["selected_pipeline"] = serde_json::json!("other");
+    fs::write(
+        root.join("config.snapshot.json"),
+        serde_json::to_vec(&corrupted_snapshot).unwrap(),
+    )
+    .unwrap();
+    let snapshot_err = RunStore::open_managed(&policy, &locator, &identity, &base_context, RedactionSet::default())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(snapshot_err.contains("config.snapshot.json"), "{snapshot_err}");
+    fs::write(root.join("config.snapshot.json"), original_snapshot).unwrap();
+}
+
+#[test]
 fn clean_removes_old_terminal_run_and_index() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("state")).unwrap();

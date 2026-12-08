@@ -173,7 +173,7 @@ impl RunStore {
     /// retaining its lease. Managed identities use the separate trusted path.
     pub fn open_local_workspace(build_root: &Path, id: &str) -> Result<Self, RunStoreError> {
         if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity("invalid local workspace run_id"));
         }
         let (runs_path, runs) = managed_runs(build_root, false)?;
         let leases = open_leases(&runs, &runs_path)?;
@@ -197,7 +197,9 @@ impl RunStore {
                     .is_ok_and(|resources| resources.validate().is_ok()))
                 || matches!(record.lifecycle, RunLifecycle::Terminal { .. }))
         {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity(
+                "local workspace is not eligible for unmanaged open",
+            ));
         }
         let mut store = Self {
             root: runs_path.join(id),
@@ -285,12 +287,12 @@ impl RunStore {
     ) -> Result<Self, RunStoreError> {
         policy
             .validate()
-            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+            .map_err(|_| invalid_managed_identity("continuation policy validation failed"))?;
         let run_id = Uuid::new_v4().to_string();
         let locator = ManagedRunLocator::new(managed_root_id.to_owned(), context, run_id.clone())
-            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
-        let context_hash =
-            context_sha256(context).map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+            .map_err(|_| invalid_managed_identity("invalid managed run locator"))?;
+        let context_hash = context_sha256(context)
+            .map_err(|_| invalid_managed_identity("ci_context validation failed"))?;
         let provisional = ProvisionalInvocationIdentity {
             project: context.project.clone(),
             pipeline_id: context.pipeline_id.clone(),
@@ -349,7 +351,7 @@ impl RunStore {
         redactions: RedactionSet,
     ) -> Result<Self, RunStoreError> {
         let binary = verify_trusted_binary(executable, policy)
-            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+            .map_err(|_| invalid_managed_identity("trusted continuation binary check failed"))?;
         Self::create_invocation(policy, managed_root_id, context, binary, redactions)
     }
 
@@ -365,14 +367,14 @@ impl RunStore {
 
     pub fn initialize_generation(&self) -> Result<GenerationRecord, RunStoreError> {
         if self.managed.is_none() {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity("run is not managed"));
         }
         GenerationStore::initialize(&self.root).map_err(|_| RunStoreError::InvalidGeneration)
     }
 
     pub fn reconcile_generation(&self, now_unix_ms: u128) -> Result<RecoveryAction, RunStoreError> {
         if self.managed.is_none() {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity("run is not managed"));
         }
         GenerationStore::open(&self.root)
             .and_then(|store| store.reconcile(now_unix_ms))
@@ -390,7 +392,7 @@ impl RunStore {
         let identity = managed
             .identity
             .clone()
-            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+            .ok_or_else(|| invalid_managed_identity("managed run identity is not bound"))?;
         let reservations = ReservationStore::open(&managed.durable_lock_root)
             .map_err(|error| RunStoreError::reservation(&resource, error))?;
         reservations
@@ -421,7 +423,7 @@ impl RunStore {
         let identity = managed
             .identity
             .clone()
-            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+            .ok_or_else(|| invalid_managed_identity("managed run identity is not bound"))?;
         ReservationStore::open(&managed.durable_lock_root)
             .and_then(|store| {
                 store.continue_owner(
@@ -452,7 +454,7 @@ impl RunStore {
         let identity = managed
             .identity
             .clone()
-            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+            .ok_or_else(|| invalid_managed_identity("managed run identity is not bound"))?;
         ReservationStore::open(&managed.durable_lock_root)
             .and_then(|store| {
                 store.begin_mutation(
@@ -483,7 +485,7 @@ impl RunStore {
         let identity = managed
             .identity
             .clone()
-            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+            .ok_or_else(|| invalid_managed_identity("managed run identity is not bound"))?;
         ReservationStore::open(&managed.durable_lock_root)
             .and_then(|store| {
                 store.complete_mutation(
@@ -508,7 +510,7 @@ impl RunStore {
         let identity = managed
             .identity
             .clone()
-            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+            .ok_or_else(|| invalid_managed_identity("managed run identity is not bound"))?;
         ReservationStore::open(&managed.durable_lock_root)
             .and_then(|store| {
                 store.release(
@@ -594,11 +596,11 @@ impl RunStore {
         let managed = self
             .managed
             .as_mut()
-            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+            .ok_or_else(|| invalid_managed_identity("run is not managed"))?;
         managed.provisional.config_fingerprint = Some(config.fingerprint());
         managed.provisional.plan_sha256 = Some(plan_sha256);
         let identity = RunIdentity::try_from(managed.provisional.clone())
-            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+            .map_err(|_| invalid_managed_identity("managed run identity is not bound"))?;
         atomic_json(&self.dir, &self.root, Path::new(IDENTITY_FILE), &identity)?;
         write_managed_index_for_binding(&self.root, &managed.locator, &identity)?;
         managed.identity = Some(identity.clone());
@@ -687,7 +689,9 @@ impl RunStore {
             record.lifecycle,
             RunLifecycle::Running | RunLifecycle::CleanupPending
         ) {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity(
+                "provisional run is not eligible for cleanup",
+            ));
         }
         Ok(())
     }
@@ -700,7 +704,9 @@ impl RunStore {
         redactions: RedactionSet,
     ) -> Result<Self, RunStoreError> {
         if expected.config_fingerprint.is_some() || expected.plan_sha256.is_some() {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity(
+                "provisional identity unexpectedly bound to config or plan",
+            ));
         }
         let (root, dir, lease) = managed_run_directory(policy, locator, false)?;
         let (identity, record) =
@@ -734,22 +740,39 @@ impl RunStore {
         for managed_root_id in policy.managed_state_roots.keys() {
             let locator =
                 ManagedRunLocator::new(managed_root_id.clone(), context, run_id.to_owned())
-                    .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+                    .map_err(|_| invalid_managed_identity("invalid managed run locator"))?;
             let Ok(identity) = read_managed_index::<RunIdentity>(policy, &locator) else {
                 continue;
             };
-            if identity.project != context.project
-                || identity.pipeline_id != context.pipeline_id
-                || identity.commit_sha != context.commit_sha
-                || identity.runner_instance_id != policy.runner_instance_id
-                || identity.run_id != run_id
-                || found.is_some()
-            {
-                return Err(RunStoreError::InvalidManagedIdentity);
+            if identity.project != context.project {
+                return Err(invalid_managed_identity("index identity.project mismatch"));
+            }
+            if identity.pipeline_id != context.pipeline_id {
+                return Err(invalid_managed_identity(
+                    "index identity.pipeline_id mismatch",
+                ));
+            }
+            if identity.commit_sha != context.commit_sha {
+                return Err(invalid_managed_identity(
+                    "index identity.commit_sha mismatch",
+                ));
+            }
+            if identity.runner_instance_id != policy.runner_instance_id {
+                return Err(invalid_managed_identity(
+                    "index identity.runner_instance_id mismatch",
+                ));
+            }
+            if identity.run_id != run_id {
+                return Err(invalid_managed_identity("index identity.run_id mismatch"));
+            }
+            if found.is_some() {
+                return Err(invalid_managed_identity(
+                    "duplicate managed run found across roots",
+                ));
             }
             found = Some((locator, identity));
         }
-        found.ok_or(RunStoreError::InvalidManagedIdentity)
+        found.ok_or_else(|| invalid_managed_identity("managed run not found in invocation index"))
     }
 
     pub fn locate_cleanup_candidate(
@@ -760,11 +783,11 @@ impl RunStore {
         for managed_root_id in policy.managed_state_roots.keys() {
             let probe =
                 ManagedRunLocator::new(managed_root_id.clone(), context, "probe".to_owned())
-                    .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+                    .map_err(|_| invalid_managed_identity("invalid managed run locator"))?;
             let configured = policy
                 .managed_state_roots
                 .get(managed_root_id)
-                .ok_or(RunStoreError::InvalidManagedIdentity)?;
+                .ok_or_else(|| invalid_managed_identity("unknown managed_root_id in policy"))?;
             reject_absolute_reparse_chain(configured)?;
             let pipeline = configured
                 .canonicalize()
@@ -782,14 +805,18 @@ impl RunStore {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|source| io_error("read invocation index", &index, source))?;
             if entries.len() > 1_024 {
-                return Err(RunStoreError::InvalidManagedIdentity);
+                return Err(invalid_managed_identity(
+                    "invocation index exceeds entry limit",
+                ));
             }
             for entry in entries {
                 let file_type = entry
                     .file_type()
                     .map_err(|source| io_error("inspect invocation index", entry.path(), source))?;
                 if !file_type.is_file() || file_type.is_symlink() {
-                    return Err(RunStoreError::InvalidManagedIdentity);
+                    return Err(invalid_managed_identity(
+                        "unexpected non-regular entry in invocation index",
+                    ));
                 }
                 let Some(run_id) = entry
                     .path()
@@ -797,10 +824,12 @@ impl RunStore {
                     .and_then(|value| value.to_str())
                     .map(str::to_owned)
                 else {
-                    return Err(RunStoreError::InvalidManagedIdentity);
+                    return Err(invalid_managed_identity(
+                        "invalid filename in invocation index",
+                    ));
                 };
                 let locator = ManagedRunLocator::new(managed_root_id.clone(), context, run_id)
-                    .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+                    .map_err(|_| invalid_managed_identity("invalid managed run locator"))?;
                 let candidate =
                     if let Ok(identity) = read_managed_index::<RunIdentity>(policy, &locator) {
                         if identity.project != context.project
@@ -866,12 +895,14 @@ impl RunStore {
                     }
                 }
                 if found.is_some() {
-                    return Err(RunStoreError::InvalidManagedIdentity);
+                    return Err(invalid_managed_identity(
+                        "multiple active cleanup candidates found for pipeline",
+                    ));
                 }
                 found = Some(candidate);
             }
         }
-        found.ok_or(RunStoreError::InvalidManagedIdentity)
+        found.ok_or_else(|| invalid_managed_identity("no active cleanup candidate found"))
     }
 
     pub fn locate_manual_cleanup(
@@ -879,14 +910,15 @@ impl RunStore {
         run_id: &str,
         root_id: Option<&str>,
     ) -> Result<(ManagedRunLocator, RunIdentity, CiContext), RunStoreError> {
-        uuid::Uuid::parse_str(run_id).map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        uuid::Uuid::parse_str(run_id)
+            .map_err(|_| invalid_managed_identity("invalid run_id UUID for manual cleanup"))?;
         let roots = match root_id {
             Some(id) => vec![(
                 id,
                 policy
                     .managed_state_roots
                     .get(id)
-                    .ok_or(RunStoreError::InvalidManagedIdentity)?,
+                    .ok_or_else(|| invalid_managed_identity("unknown root_id in policy"))?,
             )],
             None => policy
                 .managed_state_roots
@@ -922,21 +954,40 @@ impl RunStore {
                         })?)?;
                     let locator =
                         ManagedRunLocator::new(id.to_owned(), &context, run_id.to_owned())
-                            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
-                    if identity.run_id != run_id
-                        || identity.runner_instance_id != policy.runner_instance_id
-                        || identity.project != context.project
-                        || identity.pipeline_id != context.pipeline_id
-                        || identity.commit_sha != context.commit_sha
-                        || found.is_some()
-                    {
-                        return Err(RunStoreError::InvalidManagedIdentity);
+                            .map_err(|_| invalid_managed_identity("invalid managed run locator"))?;
+                    if identity.run_id != run_id {
+                        return Err(invalid_managed_identity("manual cleanup run_id mismatch"));
+                    }
+                    if identity.runner_instance_id != policy.runner_instance_id {
+                        return Err(invalid_managed_identity(
+                            "manual cleanup runner_instance_id mismatch",
+                        ));
+                    }
+                    if identity.project != context.project {
+                        return Err(invalid_managed_identity(
+                            "manual cleanup project mismatch",
+                        ));
+                    }
+                    if identity.pipeline_id != context.pipeline_id {
+                        return Err(invalid_managed_identity(
+                            "manual cleanup pipeline_id mismatch",
+                        ));
+                    }
+                    if identity.commit_sha != context.commit_sha {
+                        return Err(invalid_managed_identity(
+                            "manual cleanup commit_sha mismatch",
+                        ));
+                    }
+                    if found.is_some() {
+                        return Err(invalid_managed_identity(
+                            "duplicate managed run found for manual cleanup",
+                        ));
                     }
                     found = Some((locator, identity, context));
                 }
             }
         }
-        found.ok_or(RunStoreError::InvalidManagedIdentity)
+        found.ok_or_else(|| invalid_managed_identity("manual cleanup run not found"))
     }
 
     pub fn root(&self) -> &Path {
@@ -1056,17 +1107,21 @@ impl RunStore {
             return Ok(None);
         };
         if payload.relative != Path::new("prepared/prepared.dt") {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity(
+                "unexpected prepared dump payload path",
+            ));
         }
         let expected = self
             .record
             .artifacts
             .get("prepared/prepared.dt")
-            .ok_or(RunStoreError::InvalidManagedIdentity)?;
+            .ok_or_else(|| invalid_managed_identity("prepared dump artifact metadata missing"))?;
         reject_reparse_chain(&self.dir, &payload.relative)?;
         let (metadata, hash) = sync_and_hash(&self.dir, &payload.relative)?;
         if metadata.len() != expected.size || hash != expected.sha256 {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity(
+                "prepared dump artifact integrity mismatch",
+            ));
         }
         Ok(Some(self.root.join(&payload.relative)))
     }
@@ -3212,21 +3267,25 @@ impl RunStore {
                     .as_deref()
                     .is_some_and(|id| Uuid::parse_str(id).is_err()))
         {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity(
+                "clean with run_id requires root_id and valid UUID",
+            ));
         }
         if !policy.is_enabled() {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity(
+                "continuation policy is disabled",
+            ));
         }
         policy
             .validate()
-            .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+            .map_err(|_| invalid_managed_identity("continuation policy validation failed"))?;
         let roots = match options.root_id.as_deref() {
             Some(id) => vec![(
                 id.to_owned(),
                 policy
                     .managed_state_roots
                     .get(id)
-                    .ok_or(RunStoreError::InvalidManagedIdentity)?,
+                    .ok_or_else(|| invalid_managed_identity("unknown root_id in policy"))?,
             )],
             None => policy
                 .managed_state_roots
@@ -3431,7 +3490,9 @@ impl RunStore {
                     .as_deref()
                     .is_some_and(|id| Uuid::parse_str(id).is_err()))
         {
-            return Err(RunStoreError::InvalidManagedIdentity);
+            return Err(invalid_managed_identity(
+                "local clean with run_id requires root_id=local and valid UUID",
+            ));
         }
         if !build_root.exists() || !build_root.join("v8-ci").exists() {
             return Ok(CleanReport::default());
@@ -4502,8 +4563,8 @@ pub enum RunStoreError {
     PublicationRecoveryAmbiguous { destination: ArtifactDestination },
     #[error("run state version overflow")]
     VersionOverflow,
-    #[error("managed run identity, context or integrity check failed")]
-    InvalidManagedIdentity,
+    #[error("managed run identity, context or integrity check failed: {reason}")]
+    InvalidManagedIdentity { reason: &'static str },
     #[error("durable prepared-resource reservation is missing, foreign or ambiguous")]
     InvalidReservation,
     #[error("{source}")]
@@ -4557,8 +4618,103 @@ fn merge_exit(first: AppExitCode, second: AppExitCode) -> AppExitCode {
     }
 }
 
+const fn invalid_managed_identity(reason: &'static str) -> RunStoreError {
+    RunStoreError::InvalidManagedIdentity { reason }
+}
+
+fn ci_context_mismatch_reason(field: &'static str) -> &'static str {
+    match field {
+        "provider" => "ci_context.provider mismatch",
+        "project" => "ci_context.project mismatch",
+        "pipeline_id" => "ci_context.pipeline_id mismatch",
+        "pipeline_number" => "ci_context.pipeline_number mismatch",
+        "commit_sha" => "ci_context.commit_sha mismatch",
+        "ref_name" => "ci_context.ref_name mismatch",
+        "ref_kind" => "ci_context.ref_kind mismatch",
+        "source" => "ci_context.source mismatch",
+        "actor" => "ci_context.actor mismatch",
+        "pipeline_url" => "ci_context.pipeline_url mismatch",
+        _ => "ci_context mismatch",
+    }
+}
+
+fn run_identity_mismatch_reason(persisted: &RunIdentity, expected: &RunIdentity) -> &'static str {
+    if persisted.project != expected.project {
+        "identity.project mismatch with expected"
+    } else if persisted.pipeline_id != expected.pipeline_id {
+        "identity.pipeline_id mismatch with expected"
+    } else if persisted.commit_sha != expected.commit_sha {
+        "identity.commit_sha mismatch with expected"
+    } else if persisted.runner_instance_id != expected.runner_instance_id {
+        "identity.runner_instance_id mismatch with expected"
+    } else if persisted.run_id != expected.run_id {
+        "identity.run_id mismatch with expected"
+    } else if persisted.ci_context_sha256 != expected.ci_context_sha256 {
+        "identity.ci_context_sha256 mismatch with expected"
+    } else if persisted.config_fingerprint != expected.config_fingerprint {
+        "identity.config_fingerprint mismatch with expected"
+    } else if persisted.plan_sha256 != expected.plan_sha256 {
+        "identity.plan_sha256 mismatch with expected"
+    } else if persisted.binary != expected.binary {
+        "identity.binary mismatch with expected"
+    } else {
+        "identity mismatch with expected"
+    }
+}
+
+fn provisional_identity_mismatch_reason(
+    persisted: &ProvisionalInvocationIdentity,
+    expected: &ProvisionalInvocationIdentity,
+) -> &'static str {
+    if persisted.project != expected.project {
+        "provisional identity.project mismatch with expected"
+    } else if persisted.pipeline_id != expected.pipeline_id {
+        "provisional identity.pipeline_id mismatch with expected"
+    } else if persisted.commit_sha != expected.commit_sha {
+        "provisional identity.commit_sha mismatch with expected"
+    } else if persisted.runner_instance_id != expected.runner_instance_id {
+        "provisional identity.runner_instance_id mismatch with expected"
+    } else if persisted.run_id != expected.run_id {
+        "provisional identity.run_id mismatch with expected"
+    } else if persisted.ci_context_sha256 != expected.ci_context_sha256 {
+        "provisional identity.ci_context_sha256 mismatch with expected"
+    } else if persisted.binary != expected.binary {
+        "provisional identity.binary mismatch with expected"
+    } else if persisted.config_fingerprint != expected.config_fingerprint
+        || persisted.plan_sha256 != expected.plan_sha256
+    {
+        "provisional identity binding mismatch with expected"
+    } else {
+        "provisional identity mismatch with expected"
+    }
+}
+
+fn verify_persisted_ci_context(
+    dir: &Dir,
+    context: &CiContext,
+    expected_sha256: &str,
+) -> Result<(), RunStoreError> {
+    context
+        .validate()
+        .map_err(|_| invalid_managed_identity("incoming ci_context validation failed"))?;
+    let persisted_context: CiContext = read_json(dir, Path::new(CI_CONTEXT_FILE))?;
+    let persisted_hash = context_sha256(&persisted_context)
+        .map_err(|_| invalid_managed_identity("persisted ci_context validation failed"))?;
+    if persisted_hash != expected_sha256 {
+        return Err(invalid_managed_identity(
+            "ci_context_sha256 integrity mismatch",
+        ));
+    }
+    if let Some(field) = persisted_context.pipeline_mismatch_field(context) {
+        return Err(invalid_managed_identity(ci_context_mismatch_reason(field)));
+    }
+    Ok(())
+}
+
 fn ensure_preflight_lease_available(root: &Path, run_id: &str) -> Result<(), RunStoreError> {
-    let pipeline = root.parent().ok_or(RunStoreError::InvalidManagedIdentity)?;
+    let pipeline = root
+        .parent()
+        .ok_or_else(|| invalid_managed_identity("managed run path has no pipeline directory"))?;
     if !RunLease::is_available(pipeline, run_id)? {
         return Err(RunStoreError::LeaseBusy {
             run_id: run_id.to_owned(),
@@ -4575,21 +4731,47 @@ fn read_provisional_contents(
     context: &CiContext,
 ) -> Result<(ProvisionalInvocationIdentity, RunRecord), RunStoreError> {
     if expected.config_fingerprint.is_some() || expected.plan_sha256.is_some() {
-        return Err(RunStoreError::InvalidManagedIdentity);
+        return Err(invalid_managed_identity(
+            "provisional identity unexpectedly bound to config or plan",
+        ));
     }
-    let persisted_context: CiContext = read_json(dir, Path::new(CI_CONTEXT_FILE))?;
+    verify_persisted_ci_context(dir, context, &expected.ci_context_sha256)?;
     let identity: ProvisionalInvocationIdentity = read_json(dir, Path::new(IDENTITY_FILE))?;
     let indexed: ProvisionalInvocationIdentity = read_managed_index(policy, locator)?;
-    if &persisted_context != context
-        || &identity != expected
-        || indexed != identity
-        || identity.project != context.project
-        || identity.pipeline_id != context.pipeline_id
-        || identity.commit_sha != context.commit_sha
-        || identity.runner_instance_id != policy.runner_instance_id
-        || identity.run_id != locator.run_id
-    {
-        return Err(RunStoreError::InvalidManagedIdentity);
+    if &identity != expected {
+        return Err(invalid_managed_identity(provisional_identity_mismatch_reason(
+            &identity, expected,
+        )));
+    }
+    if indexed != identity {
+        return Err(invalid_managed_identity(
+            "provisional invocation index differs from identity.json",
+        ));
+    }
+    if identity.project != context.project {
+        return Err(invalid_managed_identity(
+            "provisional identity.project mismatch with ci_context",
+        ));
+    }
+    if identity.pipeline_id != context.pipeline_id {
+        return Err(invalid_managed_identity(
+            "provisional identity.pipeline_id mismatch with ci_context",
+        ));
+    }
+    if identity.commit_sha != context.commit_sha {
+        return Err(invalid_managed_identity(
+            "provisional identity.commit_sha mismatch with ci_context",
+        ));
+    }
+    if identity.runner_instance_id != policy.runner_instance_id {
+        return Err(invalid_managed_identity(
+            "provisional identity.runner_instance_id mismatch with policy",
+        ));
+    }
+    if identity.run_id != locator.run_id {
+        return Err(invalid_managed_identity(
+            "provisional identity.run_id mismatch with locator",
+        ));
     }
     let record: RunRecord = read_json(dir, Path::new(RUN_FILE))?;
     Ok((identity, record))
@@ -4602,24 +4784,43 @@ fn read_managed_contents(
     expected: &RunIdentity,
     context: &CiContext,
 ) -> Result<(RunIdentity, Plan, CanonicalConfigSnapshot, RunRecord), RunStoreError> {
-    let persisted_context: CiContext = read_json(dir, Path::new(CI_CONTEXT_FILE))?;
-    if &persisted_context != context
-        || context_sha256(&persisted_context).map_err(|_| RunStoreError::InvalidManagedIdentity)?
-            != expected.ci_context_sha256
-    {
-        return Err(RunStoreError::InvalidManagedIdentity);
-    }
+    verify_persisted_ci_context(dir, context, &expected.ci_context_sha256)?;
     let identity: RunIdentity = read_json(dir, Path::new(IDENTITY_FILE))?;
     let indexed: RunIdentity = read_managed_index(policy, locator)?;
-    if &identity != expected
-        || indexed != identity
-        || identity.project != context.project
-        || identity.pipeline_id != context.pipeline_id
-        || identity.commit_sha != context.commit_sha
-        || identity.runner_instance_id != policy.runner_instance_id
-        || identity.run_id != locator.run_id
-    {
-        return Err(RunStoreError::InvalidManagedIdentity);
+    if &identity != expected {
+        return Err(invalid_managed_identity(run_identity_mismatch_reason(
+            &identity, expected,
+        )));
+    }
+    if indexed != identity {
+        return Err(invalid_managed_identity(
+            "invocation index differs from identity.json",
+        ));
+    }
+    if identity.project != context.project {
+        return Err(invalid_managed_identity(
+            "identity.project mismatch with ci_context",
+        ));
+    }
+    if identity.pipeline_id != context.pipeline_id {
+        return Err(invalid_managed_identity(
+            "identity.pipeline_id mismatch with ci_context",
+        ));
+    }
+    if identity.commit_sha != context.commit_sha {
+        return Err(invalid_managed_identity(
+            "identity.commit_sha mismatch with ci_context",
+        ));
+    }
+    if identity.runner_instance_id != policy.runner_instance_id {
+        return Err(invalid_managed_identity(
+            "identity.runner_instance_id mismatch with policy",
+        ));
+    }
+    if identity.run_id != locator.run_id {
+        return Err(invalid_managed_identity(
+            "identity.run_id mismatch with locator",
+        ));
     }
     let executable_file = dir
         .open(EXECUTABLE_PLAN_FILE)
@@ -4630,21 +4831,27 @@ fn read_managed_contents(
         .read_to_end(&mut executable_bytes)
         .map_err(|source| io_error("read executable plan", EXECUTABLE_PLAN_FILE, source))?;
     let executable = ExecutablePlanSnapshot::decode_strict(&executable_bytes)
-        .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        .map_err(|_| invalid_managed_identity("executable-plan.json decode failed"))?;
     let semantic_bytes = serde_json::to_vec(&executable)?;
     if format!("{:x}", Sha256::digest(semantic_bytes)) != identity.plan_sha256 {
-        return Err(RunStoreError::InvalidManagedIdentity);
+        return Err(invalid_managed_identity(
+            "executable-plan.json sha256 mismatch",
+        ));
     }
     let plan = executable
         .into_plan()
-        .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        .map_err(|_| invalid_managed_identity("executable-plan.json conversion failed"))?;
     let public_plan: serde_json::Value = read_json(dir, Path::new(PLAN_FILE))?;
     if public_plan != serde_json::to_value(&plan)? {
-        return Err(RunStoreError::InvalidManagedIdentity);
+        return Err(invalid_managed_identity(
+            "plan.json differs from executable-plan.json",
+        ));
     }
     let config: CanonicalConfigSnapshot = read_json(dir, Path::new(CONFIG_SNAPSHOT_FILE))?;
     if config.fingerprint() != identity.config_fingerprint {
-        return Err(RunStoreError::InvalidManagedIdentity);
+        return Err(invalid_managed_identity(
+            "config.snapshot.json fingerprint mismatch",
+        ));
     }
     let record: RunRecord = read_json(dir, Path::new(RUN_FILE))?;
     Ok((identity, plan, config, record))
@@ -4657,18 +4864,20 @@ fn managed_state_directory(
 ) -> Result<(PathBuf, Dir, Dir), RunStoreError> {
     policy
         .validate()
-        .map_err(|_| RunStoreError::InvalidManagedIdentity)?;
+        .map_err(|_| invalid_managed_identity("continuation policy validation failed"))?;
     let configured_root = policy
         .managed_state_roots
         .get(&locator.managed_root_id)
-        .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        .ok_or_else(|| invalid_managed_identity("unknown managed_root_id in policy"))?;
     reject_absolute_reparse_chain(configured_root)?;
     let root = configured_root
         .canonicalize()
         .map_err(|source| io_error("canonicalize managed state root", configured_root, source))?;
     let relative = safe_relative(&locator.relative_path())?;
     if relative.components().count() != 3 {
-        return Err(RunStoreError::InvalidManagedIdentity);
+        return Err(invalid_managed_identity(
+            "managed run locator relative path has unexpected depth",
+        ));
     }
     let root_dir = Dir::open_ambient_dir(&root, ambient_authority())
         .map_err(|source| io_error("pin managed state root", &root, source))?;
@@ -4703,7 +4912,9 @@ fn managed_run_directory(
     create: bool,
 ) -> Result<(PathBuf, Dir, RunLease), RunStoreError> {
     let (root, run, pipeline) = managed_state_directory(policy, locator, create)?;
-    let pipeline_path = root.parent().ok_or(RunStoreError::InvalidManagedIdentity)?;
+    let pipeline_path = root
+        .parent()
+        .ok_or_else(|| invalid_managed_identity("managed run path has no pipeline directory"))?;
     let leases = open_leases(&pipeline, pipeline_path)?;
     let lease = RunLease::acquire(&leases, pipeline_path, &locator.run_id)?.ok_or_else(|| {
         RunStoreError::LeaseBusy {
@@ -4720,7 +4931,7 @@ fn write_managed_index_for_binding(
 ) -> Result<(), RunStoreError> {
     let pipeline_path = run_root
         .parent()
-        .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        .ok_or_else(|| invalid_managed_identity("managed run path has no pipeline directory"))?;
     reject_absolute_reparse_chain(pipeline_path)?;
     let pipeline = Dir::open_ambient_dir(pipeline_path, ambient_authority())
         .map_err(|source| io_error("pin managed pipeline index", pipeline_path, source))?;
@@ -4742,7 +4953,7 @@ fn read_managed_index<T: DeserializeOwned>(
     let configured_root = policy
         .managed_state_roots
         .get(&locator.managed_root_id)
-        .ok_or(RunStoreError::InvalidManagedIdentity)?;
+        .ok_or_else(|| invalid_managed_identity("unknown managed_root_id in policy"))?;
     reject_absolute_reparse_chain(configured_root)?;
     let pipeline_path = configured_root
         .canonicalize()
@@ -4807,7 +5018,9 @@ fn bounded_directories(root: &Path) -> Result<Vec<PathBuf>, RunStoreError> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|source| io_error("read managed directories", root, source))?;
     if entries.len() > 1_024 {
-        return Err(RunStoreError::InvalidManagedIdentity);
+        return Err(invalid_managed_identity(
+            "managed directory exceeds entry limit",
+        ));
     }
     entries
         .into_iter()
@@ -4915,7 +5128,9 @@ fn clean_candidate(
             let identity: ProvisionalInvocationIdentity =
                 serde_json::from_value(identity_value.clone())?;
             if identity.config_fingerprint.is_some() || identity.plan_sha256.is_some() {
-                return Err(RunStoreError::InvalidManagedIdentity);
+                return Err(invalid_managed_identity(
+                    "provisional clean candidate unexpectedly bound to config or plan",
+                ));
             }
             (
                 identity.run_id,
