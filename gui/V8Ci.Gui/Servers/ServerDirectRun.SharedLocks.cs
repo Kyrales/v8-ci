@@ -847,8 +847,7 @@ def _load_policy_preflight(policy_path, sudo_available):
   try:
    st = os.lstat(cur)
   except FileNotFoundError:
-   code = 'policy_missing' if idx == len(parts) - 1 else 'policy_missing'
-   return {'ok': False, 'code': code, 'reason': f'Файл политики хоста «{policy_path}» не найден (отсутствует «{cur}»).', 'fixable': False}
+   return {'ok': False, 'code': 'policy_missing', 'reason': f'Файл политики хоста «{policy_path}» не найден (отсутствует «{cur}»).', 'fixable': False}
   except PermissionError as err:
    return {'ok': False, 'code': 'policy_parent_unreadable', 'reason': f'Нет доступа для обхода каталога политики «{cur}»: {err.strerror or err}.', 'fixable': False}
   except OSError as err:
@@ -908,11 +907,32 @@ def _load_policy_preflight(policy_path, sudo_available):
   return {'ok': False, 'code': 'policy_invalid', 'reason': f'Некорректная структура политики «{policy_path}»: {err}.', 'fixable': False}
 
 def _canonicalize_policy_entry(entry, policy_dir):
- if not entry:
+ if not entry or not entry.strip():
   return None, 'пустая запись в approved_shared_lock_roots'
- resolved = entry if os.path.isabs(entry) else posixpath.normpath(posixpath.join(policy_dir, entry))
- if not resolved.startswith('/') or '..' in resolved.split('/'):
-  resolved = posixpath.normpath(os.path.join(policy_dir, entry))
+ if any(ord(c) < 32 or ord(c) == 127 for c in entry) or '\\' in entry:
+  return None, f'некорректный путь в approved_shared_lock_roots: «{entry}»'
+ joined = entry if os.path.isabs(entry) else posixpath.join(policy_dir, entry)
+ if '..' in joined.split('/'):
+  stack = []
+  for seg in [s for s in joined.split('/') if s and s != '.']:
+   if seg == '..':
+    if stack:
+     stack.pop()
+    continue
+   cur = '/' + '/'.join(stack + [seg])
+   try:
+    st = os.lstat(cur)
+   except FileNotFoundError:
+    stack.append(seg)
+    continue
+   except OSError as err:
+    return None, f'Ошибка проверки пути «{cur}»: {err.strerror or err}.'
+   if stat.S_ISLNK(st.st_mode):
+    return None, f'Обнаружена символическая ссылка в пути блокировок «{cur}».'
+   stack.append(seg)
+  resolved = '/' + '/'.join(stack)
+ else:
+  resolved = posixpath.normpath(joined)
  chain = _check_chain_no_symlinks(resolved)
  if chain.get('error'):
   return None, chain['error'][2]
@@ -981,38 +1001,43 @@ def _determine_group_policy(uid, user_name, primary_gid, user_groups, dir_stat, 
   hint_gids.append(policy_info['gid'])
 
  matched_hints = []
+ matched_hint_candidates = []
  for g in hint_gids:
   if g == 0:
    continue
   if g in safe_gids and safe_gids[g] not in matched_hints:
    matched_hints.append(safe_gids[g])
+   matched_hint_candidates.append({'name': safe_gids[g], 'gid': g})
   elif uid == 0:
    gname = _group_name(g)
    if gname not in _PRIVILEGED_GROUPS and gname not in matched_hints:
     matched_hints.append(gname)
+    matched_hint_candidates.append({'name': gname, 'gid': g})
+
+ effective_candidates = safe_candidates if safe_candidates else matched_hint_candidates
 
  if len(matched_hints) == 1:
   return {
    'ok': True,
    'targetMode': '2770',
    'recommendedGroup': matched_hints[0],
-   'candidates': safe_candidates if safe_candidates else [{'name': matched_hints[0], 'gid': next(g for g in hint_gids if _group_name(g) == matched_hints[0])}]
+   'candidates': effective_candidates
   }
 
- if len(safe_candidates) == 1:
+ if len(effective_candidates) == 1:
   return {
    'ok': True,
    'targetMode': '2770',
-   'recommendedGroup': safe_candidates[0]['name'],
-   'candidates': safe_candidates
+   'recommendedGroup': effective_candidates[0]['name'],
+   'candidates': effective_candidates
   }
 
- if len(safe_candidates) > 1:
+ if len(effective_candidates) > 1:
   return {
    'ok': True,
    'targetMode': '2770',
-   'recommendedGroup': matched_hints[0] if matched_hints else None,
-   'candidates': safe_candidates
+   'recommendedGroup': None,
+   'candidates': effective_candidates
   }
 
  # Single-user 0700 fallback only when policy and existing ancestor both belong to SSH user.
@@ -1029,48 +1054,50 @@ def _determine_group_policy(uid, user_name, primary_gid, user_groups, dir_stat, 
 
  return {'ok': False}
 
-def _scan_protocol_files(dir_path):
+def _scan_protocol_files(dir_path, display_prefix=None):
+ shown_dir = display_prefix or dir_path
  issues = []
  try:
   with os.scandir(dir_path) as it:
    entries = sorted(it, key=lambda e: e.name)
  except PermissionError as err:
-  return [('dir_access_denied', dir_path, f'Нет прав на чтение содержимого каталога «{dir_path}»: {err.strerror or err}.')]
+  return [('dir_access_denied', shown_dir, f'Нет прав на чтение содержимого каталога «{shown_dir}»: {err.strerror or err}.')]
  except OSError as err:
-  return [('dir_io_error', dir_path, f'Ошибка чтения каталога «{dir_path}»: {err.strerror or err}.')]
+  return [('dir_io_error', shown_dir, f'Ошибка чтения каталога «{shown_dir}»: {err.strerror or err}.')]
 
  for entry in entries:
   name = entry.name
   if not (name.endswith('.lock') or name.endswith('.owner.json') or name.endswith('.dirty')):
    continue
   full_path = entry.path
+  shown_path = posixpath.join(shown_dir, name)
   try:
    st = os.lstat(full_path)
   except OSError as err:
-   issues.append(('protocol_file_access_denied', full_path, f'Нет доступа к файлу протокола «{full_path}»: {err.strerror or err}.'))
+   issues.append(('protocol_file_access_denied', shown_path, f'Нет доступа к файлу протокола «{shown_path}»: {err.strerror or err}.'))
    continue
   if stat.S_ISLNK(st.st_mode):
-   issues.append(('protocol_file_symlink', full_path, f'Файл протокола «{full_path}» является символической ссылкой.'))
+   issues.append(('protocol_file_symlink', shown_path, f'Файл протокола «{shown_path}» является символической ссылкой.'))
    continue
   if not stat.S_ISREG(st.st_mode):
-   issues.append(('protocol_file_invalid_type', full_path, f'Объект протокола «{full_path}» не является обычным файлом.'))
+   issues.append(('protocol_file_invalid_type', shown_path, f'Объект протокола «{shown_path}» не является обычным файлом.'))
    continue
   mode = stat.S_IMODE(st.st_mode)
   if (mode & 0o660) != 0o660 or (mode & 0o007) != 0:
-   issues.append(('protocol_file_incompatible_mode', full_path, f'Файл протокола «{full_path}» имеет несовместимые права {mode:04o} (требуется 0660 без доступа others).'))
+   issues.append(('protocol_file_incompatible_mode', shown_path, f'Файл протокола «{shown_path}» имеет несовместимые права {mode:04o} (требуется 0660 без доступа others).'))
    continue
   try:
    fd = os.open(full_path, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
   except PermissionError as err:
-   issues.append(('protocol_file_access_denied', full_path, f'Нет R/W-доступа к файлу протокола «{full_path}»: {err.strerror or err}.'))
+   issues.append(('protocol_file_access_denied', shown_path, f'Нет R/W-доступа к файлу протокола «{shown_path}»: {err.strerror or err}.'))
    continue
   except OSError as err:
-   issues.append(('protocol_file_access_denied', full_path, f'Ошибка открытия файла протокола «{full_path}»: {err.strerror or err}.'))
+   issues.append(('protocol_file_access_denied', shown_path, f'Ошибка открытия файла протокола «{shown_path}»: {err.strerror or err}.'))
    continue
   try:
    fst = os.fstat(fd)
    if not stat.S_ISREG(fst.st_mode) or fst.st_dev != st.st_dev or fst.st_ino != st.st_ino:
-    issues.append(('protocol_file_unsafe', full_path, f'Файл протокола «{full_path}» изменился при проверке.'))
+    issues.append(('protocol_file_unsafe', shown_path, f'Файл протокола «{shown_path}» изменился при проверке.'))
   finally:
    os.close(fd)
  return issues
@@ -1158,7 +1185,7 @@ def inspect_shared_locks_main():
  sudo_available = _sudo_n_available()
  can_escalate = is_root or sudo_available
 
- ci_values, ci_env_error = _load_ci_env_safe(ci_env_file) if any(r.get('envVarName') and r['envVarName'] not in local_env for r in requests) else ({}, None)
+ ci_values, _ = _load_ci_env_safe(ci_env_file) if any(r.get('envVarName') and r['envVarName'] not in local_env for r in requests) else ({}, None)
 
  diagnostics = []
  resolved_requests = []
@@ -1186,8 +1213,16 @@ def inspect_shared_locks_main():
  policy_dir = posixpath.dirname(policy_path)
  approved_entries = []
  for raw_entry in policy_res['approvedRoots']:
-  canon, _ = _canonicalize_policy_entry(raw_entry, policy_dir)
-  if canon is not None:
+  canon, canon_err = _canonicalize_policy_entry(raw_entry, policy_dir)
+  if canon_err is not None or canon is None:
+   diagnostics.append(_diag(
+    'policy_invalid',
+    'profile.PolicyPath',
+    policy_path,
+    f'Некорректная запись approved_shared_lock_roots в политике «{policy_path}»: {canon_err}',
+    False
+   ))
+  else:
    approved_entries.append(canon)
 
  approved_roots_to_add = []
@@ -1204,8 +1239,19 @@ def inspect_shared_locks_main():
   chain = _check_chain_no_symlinks(target_path)
   if chain.get('error'):
    code, bad_path, reason = chain['error']
-   display = f'${{{env_var}}} (CI_ENV_FILE)' if from_server_env else bad_path
-   diagnostics.append(_diag(code, field_path, display, reason, False))
+   if from_server_env:
+    display = f'${{{env_var}}} (CI_ENV_FILE)'
+    chain_reasons = {
+     'path_access_denied': f'Нет прав на проверку пути блокировок для «{display}».',
+     'path_io_error': f'Ошибка проверки пути блокировок для «{display}».',
+     'path_symlink': f'Обнаружена символическая ссылка в пути блокировок «{display}».',
+     'ancestor_symlink': f'Обнаружена символическая ссылка в родительском пути блокировок «{display}».',
+     'ancestor_not_directory': f'Родительский сегмент пути «{display}» не является каталогом.',
+     'target_not_directory': f'Путь «{display}» существует, но не является каталогом.'
+    }
+    diagnostics.append(_diag(code, field_path, display, chain_reasons.get(code, f'Некорректный путь блокировок «{display}».'), False))
+   else:
+    diagnostics.append(_diag(code, field_path, bad_path, reason, False))
    continue
 
   dir_exists = chain['exists']
@@ -1214,8 +1260,11 @@ def inspect_shared_locks_main():
   canonical_target = os.path.realpath(target_path) if dir_exists else posixpath.normpath(posixpath.join(os.path.realpath(chain['existingAncestor']), posixpath.relpath(target_path, chain['existingAncestor'])))
 
   if dir_exists and canonical_target != target_path:
-   display = f'${{{env_var}}} (CI_ENV_FILE)' if from_server_env else target_path
-   diagnostics.append(_diag('path_not_canonical', field_path, display, f'Путь «{target_path}» не совпадает с каноническим «{canonical_target}».', False))
+   if from_server_env:
+    display = f'${{{env_var}}} (CI_ENV_FILE)'
+    diagnostics.append(_diag('path_not_canonical', field_path, display, f'Путь «{display}» не совпадает с каноническим серверным путём.', False))
+   else:
+    diagnostics.append(_diag('path_not_canonical', field_path, target_path, f'Путь «{target_path}» не совпадает с каноническим «{canonical_target}».', False))
    continue
 
   is_approved = canonical_target in approved_entries
@@ -1253,7 +1302,6 @@ def inspect_shared_locks_main():
    dir_mode = stat.S_IMODE(dir_stat.st_mode)
    has_others = (dir_mode & 0o007) != 0
    has_rw_x = os.access(canonical_target, os.R_OK | os.W_OK | os.X_OK)
-   group_ok = False
    if group_plan['targetMode'] == '2770':
     cand_gids = {c['gid'] for c in group_plan['candidates']}
     group_ok = ((dir_mode & 0o2777) == 0o2770) and (dir_stat.st_gid in cand_gids)
@@ -1277,7 +1325,7 @@ def inspect_shared_locks_main():
      diagnostics.append(_diag(code, field_path, safe_display, reason + ' Права root/sudo -n недоступны.', False))
 
    if os.access(canonical_target, os.R_OK | os.X_OK):
-    proto_issues = _scan_protocol_files(canonical_target)
+    proto_issues = _scan_protocol_files(canonical_target, display_prefix=safe_display if (not is_approved and from_server_env) else None)
     for p_code, p_path, p_reason in proto_issues:
      diagnostics.append(_diag(p_code, field_path, p_path, p_reason, False))
 

@@ -432,6 +432,196 @@ public sealed class ServerDirectSharedLocksTests
         finally { directory.Delete(true); }
     }
 
+    [Fact]
+    public void SharedLockInspectorPython_MasksUnapprovedCiEnvPathsInChainCanonicalAndProtocolDiagnostics()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var envFile = Path.Combine(directory.FullName, "ci.env");
+            File.WriteAllText(envFile,
+                "SYM_VAR=/srv/secret_env_dir_xyz/sym\n" +
+                "CANON_VAR=/srv/secret_env_dir_xyz/alias\n" +
+                "PROTO_VAR=/srv/secret_env_dir_xyz/proto\n",
+                Encoding.UTF8);
+
+            var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                         ServerDirectRun.SharedLockPolicyParserPython + "\n" +
+                         ServerDirectRun.SharedLockInspectorPython + "\n" + """
+                import json, os, stat, types
+
+                def fake_stat(mode, uid=1000, gid=2500, dev=1, ino=100):
+                    return types.SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid, st_dev=dev, st_ino=ino)
+
+                _user_context = lambda: (1000, 'sshuser', 1000, {1000: ('sshuser', []), 2500: ('v8ci', ['sshuser'])})
+                _owner_name = lambda u: 'sshuser'
+                _group_name = lambda g: 'v8ci' if g == 2500 else str(g)
+                _sudo_n_available = lambda: False
+                _load_policy_preflight = lambda pp, sa: {
+                    'ok': True, 'grantPolicyRead': False, 'fingerprint': 'a' * 64,
+                    'approvedRoots': ['/srv/approved/only'], 'uid': 0, 'gid': 2500, 'mode': 0o640
+                }
+
+                # Scenario 1: chain symlink error from CI_ENV_FILE
+                def lstat_sym(path):
+                    if path == '/srv/secret_env_dir_xyz/sym':
+                        return fake_stat(stat.S_IFLNK | 0o777)
+                    return fake_stat(stat.S_IFDIR | 0o755)
+                os.lstat = lstat_sym
+                os.path.realpath = lambda path: path
+
+                def capture(req_list):
+                    p['requests'] = req_list
+                    buf = []
+                    orig_print = print
+                    globals()['print'] = lambda *a, **kw: buf.append(' '.join(str(x) for x in a))
+                    try:
+                        inspect_shared_locks_main()
+                    finally:
+                        globals()['print'] = orig_print
+                    return json.loads('\n'.join(buf))
+
+                p['policyPath'] = '/srv/v8-ci/policy.yaml'
+                p['ciEnvFile'] = p['envFile']
+                p['localEnv'] = {}
+
+                res_sym = capture([{'fieldPath': 'infobase.locks', 'envVarName': 'SYM_VAR', 'expandedPath': None}])
+
+                # Scenario 2: non-canonical path from CI_ENV_FILE
+                os.lstat = lambda path: fake_stat(stat.S_IFDIR | 0o2770)
+                os.path.realpath = lambda path: '/srv/secret_env_dir_xyz/real_target' if path == '/srv/secret_env_dir_xyz/alias' else path
+                res_canon = capture([{'fieldPath': 'infobase.locks', 'envVarName': 'CANON_VAR', 'expandedPath': None}])
+
+                # Scenario 3: unapproved directory from CI_ENV_FILE with bad protocol file
+                os.path.realpath = lambda path: path
+                os.access = lambda path, mode: True
+                class FakeEntry:
+                    def __init__(self, name, path):
+                        self.name = name
+                        self.path = path
+                class FakeScandir:
+                    def __init__(self, entries): self.entries = entries
+                    def __enter__(self): return iter(self.entries)
+                    def __exit__(self, *a): pass
+                os.scandir = lambda path: FakeScandir([FakeEntry('bad.lock', path + '/bad.lock')])
+                def lstat_proto(path):
+                    if path.endswith('/bad.lock'):
+                        return fake_stat(stat.S_IFREG | 0o600, uid=2000)
+                    return fake_stat(stat.S_IFDIR | 0o2770)
+                os.lstat = lstat_proto
+                res_proto = capture([{'fieldPath': 'infobase.locks', 'envVarName': 'PROTO_VAR', 'expandedPath': None}])
+
+                out = json.dumps({'sym': res_sym, 'canon': res_canon, 'proto': res_proto}, ensure_ascii=False)
+                assert 'secret_env_dir_xyz' not in out, 'LEAKED: ' + out
+                assert 'real_target' not in out, 'LEAKED REAL TARGET: ' + out
+                print(out)
+                """;
+            var full = "import json\np=json.loads(" + JsonSerializer.Serialize(JsonSerializer.Serialize(new { envFile })) + ")\n" + script;
+            var (code, stdout, stderr) = RunPython(full);
+            Assert.Equal(0, code);
+            Assert.Equal("", stderr);
+            Assert.DoesNotContain("secret_env_dir_xyz", stdout, StringComparison.Ordinal);
+
+            using var doc = JsonDocument.Parse(stdout);
+            var symDiag = doc.RootElement.GetProperty("sym").GetProperty("diagnostics")[0];
+            Assert.Equal("path_symlink", symDiag.GetProperty("code").GetString());
+            Assert.Contains("${SYM_VAR} (CI_ENV_FILE)", symDiag.GetProperty("pathDisplay").GetString());
+            Assert.Contains("${SYM_VAR} (CI_ENV_FILE)", symDiag.GetProperty("reason").GetString());
+
+            var canonDiag = doc.RootElement.GetProperty("canon").GetProperty("diagnostics")[0];
+            Assert.Equal("path_not_canonical", canonDiag.GetProperty("code").GetString());
+            Assert.Contains("${CANON_VAR} (CI_ENV_FILE)", canonDiag.GetProperty("reason").GetString());
+
+            var protoDiags = doc.RootElement.GetProperty("proto").GetProperty("diagnostics").EnumerateArray().ToArray();
+            var protoDiag = Assert.Single(protoDiags, d => d.GetProperty("code").GetString() == "protocol_file_incompatible_mode");
+            Assert.Contains("${PROTO_VAR} (CI_ENV_FILE)/bad.lock", protoDiag.GetProperty("pathDisplay").GetString());
+            Assert.Contains("${PROTO_VAR} (CI_ENV_FILE)/bad.lock", protoDiag.GetProperty("reason").GetString());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void SharedLockInspectorPython_RejectsUncanonicalizablePolicyEntriesFailClosed()
+    {
+        var script = ServerDirectRun.EnvFileParserPython + "\n" +
+                     ServerDirectRun.SharedLockPolicyParserPython + "\n" +
+                     ServerDirectRun.SharedLockInspectorPython + "\n" + """
+            import json, os, stat, types
+
+            canon_empty, err_empty = _canonicalize_policy_entry('', '/srv/v8-ci')
+            assert canon_empty is None and err_empty is not None
+            canon_win, err_win = _canonicalize_policy_entry('C:\\bad\\path', '/srv/v8-ci')
+            assert canon_win is None and err_win is not None
+
+            def fake_stat(mode, uid=1000, gid=2500, dev=1, ino=100):
+                return types.SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid, st_dev=dev, st_ino=ino)
+
+            _user_context = lambda: (1000, 'sshuser', 1000, {1000: ('sshuser', []), 2500: ('v8ci', ['sshuser'])})
+            _owner_name = lambda u: 'sshuser'
+            _group_name = lambda g: 'v8ci' if g == 2500 else str(g)
+            _sudo_n_available = lambda: True
+            _load_policy_preflight = lambda pp, sa: {
+                'ok': True, 'grantPolicyRead': False, 'fingerprint': 'b' * 64,
+                'approvedRoots': ['/srv/v8-ci/locks/db', ''], 'uid': 0, 'gid': 2500, 'mode': 0o640
+            }
+            os.lstat = lambda path: fake_stat(stat.S_IFDIR | 0o2770)
+            os.path.realpath = lambda path: path
+            os.access = lambda path, mode: True
+            class EmptyScandir:
+                def __enter__(self): return iter(())
+                def __exit__(self, *a): pass
+            os.scandir = lambda path: EmptyScandir()
+
+            inspect_shared_locks_main()
+            """;
+        var payload = JsonSerializer.Serialize(new
+        {
+            policyPath = "/srv/v8-ci/policy.yaml",
+            ciEnvFile = (string?)null,
+            localEnv = new Dictionary<string, string>(),
+            requests = new[] { new { fieldPath = "infobase.locks", targetKind = "database", expandedPath = "/srv/v8-ci/locks/db", envVarName = (string?)null, isDeferredServerEnv = false } }
+        });
+        var full = "import json\np=json.loads(" + JsonSerializer.Serialize(payload) + ")\n" + script;
+        var (code, stdout, stderr) = RunPython(full);
+
+        Assert.Equal(0, code);
+        Assert.Equal("", stderr);
+        using var doc = JsonDocument.Parse(stdout);
+        Assert.Equal("Blocked", doc.RootElement.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("repairPlan").ValueKind);
+        var diag = Assert.Single(doc.RootElement.GetProperty("diagnostics").EnumerateArray());
+        Assert.Equal("policy_invalid", diag.GetProperty("code").GetString());
+        Assert.False(diag.GetProperty("fixable").GetBoolean());
+    }
+
+    [Fact]
+    public void SharedLockInspectorPython_RootWithMultipleGroupHints_Selects2770WithExplicitChoice()
+    {
+        var script = ServerDirectRun.SharedLockInspectorPython + "\n" + """
+            import json, stat, types
+
+            _group_name = lambda g: {2500: 'v8ci', 2501: 'ci-team'}.get(g, str(g))
+            dir_stat = types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o2770, st_uid=0, st_gid=2500)
+            anc_stat = types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
+            policy_info = {'uid': 0, 'gid': 2501}
+
+            res = _determine_group_policy(0, 'root', 0, {0: ('root', ['root'])}, dir_stat, anc_stat, policy_info)
+            print(json.dumps(res))
+            """;
+        var (code, stdout, stderr) = RunPython(script);
+
+        Assert.Equal(0, code);
+        Assert.Equal("", stderr);
+        using var doc = JsonDocument.Parse(stdout);
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        Assert.Equal("2770", doc.RootElement.GetProperty("targetMode").GetString());
+        Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("recommendedGroup").ValueKind);
+        var names = doc.RootElement.GetProperty("candidates").EnumerateArray()
+            .Select(c => c.GetProperty("name").GetString()!)
+            .ToArray();
+        Assert.Equal(["v8ci", "ci-team"], names);
+    }
+
     private static JsonElement ExtractPayload(string script)
     {
         var prefix = "p=json.loads(";
