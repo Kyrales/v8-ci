@@ -123,6 +123,29 @@ public sealed class LocalImageLifecycleTests : IDisposable
         Assert.Null(store.Read(otherKey)!.PreviousImage);
         Assert.Equal(Id('e'), store.Read(otherKey)!.WorkingImage!.Image.Id);
     }
+
+    [Fact]
+    public async Task RemoveReplacedLocalImageSucceedsAfterOperationAlreadyFinished()
+    {
+        var (target, built, _, store, _, probe) = await Setup();
+        var otherKey = new LocalProjectKey("other", Path.Combine(root, "other", "v8ci.yaml"));
+        var oldRollback = new LocalImageBinding(null, new DockerImage(target.OldFinalImageId!, target.OldFinalImageId!, 1L,
+            target.Desktop.Identity.Context, target.Desktop.Identity.Endpoint, target.Desktop.Identity.Fingerprint), target.Desktop.EngineId);
+        await store.SaveAsync(otherKey, new(new() { PlatformVersion = "8.5.4.2072" }, []) { PreviousImage = oldRollback }, default);
+        await store.SaveAsync(target.Project, store.Read(target.Project)! with { Bindings = [], WorkingImage = null }, default);
+        await LocalDockerCommand.RunAsync(Fixture, registry!, target.Owner, target.Desktop, ["image", "tag", built.Candidate!.Id, target.FinalReference], default, probe);
+        var component = registry!.Active.Single(record => record.Id == target.Owner.Id).ComponentBuild!;
+        registry.RecordDockerImage(target.Owner.Id, built.Candidate! with { Reference = target.FinalReference });
+        registry.RecordComponentCheckpoint(target.Owner.Id, component with { Phase = ComponentBuildPhase.Promoted });
+        registry.FinishComponentOperation(target.Owner.Id, 0, false);
+
+        await new LocalImageApplication(store, registry!, Fixture, probeEnvironment: probe)
+            .RemoveReplacedLocalImageAsync(target, target.OldFinalImageId, built.Candidate!.Id);
+
+        var client = new DockerClient(Fixture, target.Owner, probe);
+        await Assert.ThrowsAnyAsync<IOException>(() => client.InspectAsync(target.Desktop.Identity.Context, target.OldFinalImageId!, default));
+        Assert.Null(store.Read(otherKey)!.PreviousImage);
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

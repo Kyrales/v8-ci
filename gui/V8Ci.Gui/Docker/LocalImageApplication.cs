@@ -63,11 +63,31 @@ public sealed class LocalImageApplication
             var count = await new DockerRuntime(executable, probeEnvironment).ProbeAsync(target.Owner,
                 ["--context", target.Desktop.Identity.Context, "image", "inspect", oldImageId, "--format", DockerRuntime.RepoTagsCountFormat], timeout.Token);
             if (count.Trim() != "0") return;
-            await LocalDockerCommand.RunAsync(executable, registry, target.Owner, target.Desktop,
-                ["image", "rm", oldImageId], timeout.Token, probeEnvironment);
+            var environment = DockerRuntime.CreateHostEnvironment(target.Owner.Environment);
+            if (probeEnvironment is not null) foreach (var pair in probeEnvironment) environment[pair.Key] = pair.Value;
+            var command = new OperationSnapshot(Guid.NewGuid(), target.Owner.Project, OperationKind.DockerBuild, executable,
+                ["--context", target.Desktop.Identity.Context, "image", "rm", oldImageId], target.Owner.WorkingDirectory, environment, [], target.Owner.SensitiveValues,
+                dockerEndpoint: target.Desktop.Identity.Endpoint, dockerContext: target.Desktop.Identity.Context);
+            var child = await new CliClient().StartAsync(command, timeout.Token).ConfigureAwait(false);
+            var exit = -1;
+            try
+            {
+                await foreach (var _ in child.Output.ReadAllAsync(timeout.Token).ConfigureAwait(false)) { }
+                exit = await child.Completion.WaitAsync(timeout.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (!child.Completion.IsCompleted)
+                {
+                    await child.SendCancelAsync().ConfigureAwait(false);
+                    try { await child.Completion.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
+                    catch (TimeoutException) { }
+                }
+            }
+            if (exit != 0 || child.DockerOutcomeUncertain) return;
             await store.ClearDeletedImageAsync(target.Desktop,
                 new DockerImage(oldImageId, oldImageId, 0, target.Desktop.Identity.Context, target.Desktop.Identity.Endpoint, target.Desktop.Identity.Fingerprint),
-                timeout.Token, imageIdRemoved: true);
+                CancellationToken.None, imageIdRemoved: true);
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or TimeoutException or System.Text.Json.JsonException)
         { }
@@ -232,8 +252,8 @@ public sealed class LocalImageApplication
                 await store.SaveAsync(key, store.Read(key)! with { PendingApply = null }, ct);
                 registry.RecordDockerImage(owner.Id, pending.DesiredBinding.Image);
                 registry.RecordComponentCheckpoint(owner.Id, component with { Phase = ComponentBuildPhase.Promoted });
-                await RemoveReplacedLocalImageAsync(target, pending.OldFinalImageId, pending.Candidate.Id);
                 registry.FinishComponentOperation(owner.Id, 0, false);
+                await RemoveReplacedLocalImageAsync(target, pending.OldFinalImageId, pending.Candidate.Id);
                 return new(true, false, "Образ и профиль подтверждены после перезапуска.");
             }
             await RestoreAsync(target, pending, documents, ct);
