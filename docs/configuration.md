@@ -85,7 +85,7 @@ infobase:
     yaxunit: project_ci_yaxunit
     va: project_ci_va
   locks:
-    mode: local            # shared требует отдельного разрешения
+    mode: local            # по умолчанию в схеме shared; при shared в SSH и Allure требуется абсолютный путь Linux из approved_shared_lock_roots
     root: build/locks
     timeout: 30s
 ```

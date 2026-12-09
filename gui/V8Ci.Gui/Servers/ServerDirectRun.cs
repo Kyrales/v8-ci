@@ -82,7 +82,8 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
     }
 
     internal async Task<DirectRunSubmission> StartAsync(DirectRunRequest request, CancellationToken ct,
-        IProgress<RemoteImageTransferProgress>? progress=null, bool ensureAutoCleanup=false)
+        IProgress<RemoteImageTransferProgress>? progress=null, bool ensureAutoCleanup=false,
+        Func<SharedLockRepairPlan, CancellationToken, Task<SharedLockRepairApproval>>? confirmSharedLockRepair = null)
     {
         progress?.Report(new("Подготовка проекта для SSH-запуска…",0,0));
         var ciEnvFile = ValidateCiEnvFilePath(request.Environment);
@@ -100,6 +101,21 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         request = request with { Profile = effective["default_profile"]!.GetValue<string>() };
         var selected = (JsonObject)effective["profiles"]![request.Profile]!;
         var selectedPipeline = effective["pipelines"]![request.Pipeline];
+        var steps=(selectedPipeline as JsonArray??(selectedPipeline as JsonObject)?["steps"] as JsonArray??[])
+            .Select(step=>step is JsonObject specification?specification["step"]?.GetValue<string>():step?.GetValue<string>()).OfType<string>().ToArray();
+        foreach(var (section,stage) in new[]{("release","release.publish"),("report","report.publish"),("notify","notify.send"),("sonar","sonar.scan")})
+            if(!steps.Contains(stage) || request.OnlyStages is { } only && !only.Contains(stage)) effective.Remove(section);
+        var configDirectory = Path.GetDirectoryName(config)!;
+        LockCollectionResult lockRequests;
+        if (ciEnvFile is null)
+        {
+            lockRequests = CollectAndValidateLockRequests(effective, configDirectory, request.Environment, serverEnvKeys: null, allowDeferredServerEnv: false);
+        }
+        else
+        {
+            CollectAndValidateLockRequests(effective.DeepClone(), configDirectory, request.Environment, serverEnvKeys: null, allowDeferredServerEnv: true);
+            lockRequests = null!;
+        }
         if (request.OnlyStages is not null)
             await CheckStageSelectionSupportAsync(ct);
         var rawRunnerValue = RunnerReference(effective, selected);
@@ -112,11 +128,32 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         var serverEnvKeys = ciEnvFile is null ? new HashSet<string>(StringComparer.Ordinal) : await InspectEnvFileAsync(ciEnvFile, ct);
         if (hasDynamicRunnerPath)
             (runnerPath, runnerConfig, requiredDirectories) = await LoadAndValidateRunnerAsync(local, config, rawRunnerValue, request.Environment, serverEnvKeys, ct);
+        if (ciEnvFile is not null)
+            lockRequests = CollectAndValidateLockRequests(effective, configDirectory, request.Environment, serverEnvKeys, allowDeferredServerEnv: false);
         string? fallbackAllureProjectId = null;
         if (string.IsNullOrWhiteSpace(request.Environment.GetValueOrDefault("ALLURE_PROJECT_ID")) &&
             !serverEnvKeys.Contains("ALLURE_PROJECT_ID"))
         {
             fallbackAllureProjectId = request.ResolveAllureProjectIdFallback?.Invoke();
+        }
+        string[] approvedSharedLockRoots = [];
+        if (lockRequests.SharedRequests.Count > 0)
+        {
+            var preflight = await InspectSharedLocksAsync(lockRequests.SharedRequests, ciEnvFile, request.Environment, ct);
+            if (preflight.Status == SharedLockStatus.Blocked)
+                throw new IOException("Запуск с общими серверными блокировками заблокирован: " +
+                    FormatSharedLockFailureDetails(preflight.Diagnostics, "не удалось подтвердить общие каталоги блокировок."));
+            if (preflight.Status == SharedLockStatus.Fixable)
+            {
+                if (confirmSharedLockRepair is null)
+                    throw new IOException("Требуется подтверждение настройки общих серверных блокировок на сервере: " +
+                        FormatSharedLockFailureDetails(preflight.Diagnostics, "подтвердите настройку политики и каталогов блокировок."));
+                var approval = await confirmSharedLockRepair(preflight.RepairPlan!, ct);
+                if (!approval.Approved)
+                    throw new OperationCanceledException("Настройка общих блокировок отменена; сервер не изменён.");
+                preflight = await ApplySharedLockRepairAsync(preflight.RepairPlan!, approval, lockRequests.SharedRequests, ciEnvFile, request.Environment, ct);
+            }
+            approvedSharedLockRoots = preflight.ConfirmedApprovedRoots;
         }
         if (ensureAutoCleanup)
         {
@@ -124,12 +161,8 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             if (cleanup is { Enabled: true, Active: true } && int.TryParse(cleanup.RetentionDaysDisplay, out var days))
                 await ServerDirectCleanup.EnsureAsync(ssh, profile, days, ct);
         }
-        var steps=(selectedPipeline as JsonArray??(selectedPipeline as JsonObject)?["steps"] as JsonArray??[])
-            .Select(step=>step is JsonObject specification?specification["step"]?.GetValue<string>():step?.GetValue<string>()).OfType<string>().ToArray();
-        foreach(var (section,stage) in new[]{("release","release.publish"),("report","report.publish"),("notify","notify.send"),("sonar","sonar.scan")})
-            if(!steps.Contains(stage) || request.OnlyStages is { } only && !only.Contains(stage)) effective.Remove(section);
         var scannerIdentity=effective["sonar"] is JsonObject sonar?await PrepareScannerAsync(sonar,ct):null;
-        var lockDirectories=await RewriteLockRootsAsync(effective,Path.GetDirectoryName(config)!,request.Environment,ct,serverEnvKeys);
+        var localLockRoots=await AllocateLocalLockRootsAsync(lockRequests.LocalLocations,ct);
         var preparation=await ssh.RunAsync("python3 -",ct,PythonParameters(new { stateRoot=DirectStateRoot, home=DirectHome, identity=ProjectIdentity,
             name=Path.GetFileName(Path.TrimEndingDirectorySeparator(localProjectId)), legacy=ProjectRoot })+DirectStoragePermissions+Prepare);
         if(preparation.ExitCode!=0)
@@ -145,6 +178,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         {
             RewritePaths(effective,local,Path.GetDirectoryName(config)!,root + "/workspace");
             var usedNames = CollectUsedEnvironmentNames(effective, runnerConfig, request.Pipeline, request.OnlyStages);
+            foreach (var sharedRequest in lockRequests.SharedRequests)
+                if (sharedRequest.EnvVarName is { Length: > 0 } envVarName)
+                    usedNames.Add(envVarName);
             var referenced = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var key in usedNames)
             {
@@ -196,9 +232,19 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
                 args.AddRange(["--managed-sonar-scanner-image",SonarScannerDownload.Reference,"--sonar-docker-context",scanner.Context,
                     "--expected-sonar-docker-endpoint",scanner.Endpoint,"--expected-sonar-docker-image-id",scanner.ImageId]);
             foreach(var stage in request.OnlyStages??[]) { args.Add("--only-stage"); args.Add(stage); }
+            var sharedLockChecks = lockRequests.SharedRequests.Select(sharedRequest => new
+            {
+                fieldPath = sharedRequest.FieldPath,
+                targetKind = sharedRequest.TargetKind,
+                expandedPath = sharedRequest.ExpandedPath,
+                envVarName = sharedRequest.EnvVarName,
+                isDeferredServerEnv = sharedRequest.IsDeferredServerEnv
+            }).ToArray();
             var payload = new { project, legacy=ProjectRoot, root, submission, args, environment=referenced, allowed_env=allowedEnv, ci_env_file=ciEnvFile, imageId=image.Id, worker=Worker,
                 lockHome=ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/')+"/locks/direct",
-                lockRoots=lockDirectories.Roots, approved_shared_lock_roots=lockDirectories.SharedRoots };
+                lockRoots=localLockRoots, approved_shared_lock_roots=approvedSharedLockRoots,
+                policyPath=sharedLockChecks.Length > 0 ? ServerSsh.ValidateAbsolutePath(profile.PolicyPath) : profile.PolicyPath,
+                sharedLockChecks };
             launchDispatched=true;
             var launched = await ssh.RunAsync("python3 -",ct,PythonParameters(payload)+Launch);
             Require(launched,"Не удалось запустить проект по SSH. Проверьте доступы, образ и отсутствие активного запуска этого проекта.");
@@ -217,6 +263,14 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             throw;
         }
         finally { File.Delete(archive); }
+    }
+
+    private static string FormatSharedLockFailureDetails(IReadOnlyList<SharedLockDiagnostic> diagnostics, string fallback)
+    {
+        if (diagnostics.Count == 0)
+            return fallback;
+        return string.Join("; ", diagnostics.Select(d =>
+            string.IsNullOrWhiteSpace(d.PathDisplay) ? d.Reason : $"{d.PathDisplay}: {d.Reason}"));
     }
 
     private static async Task<(string RunnerPath, JsonObject RunnerConfig, string[] RequiredDirectories)> LoadAndValidateRunnerAsync(
@@ -279,6 +333,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         if(node is JsonObject obj)
             foreach(var pair in obj.ToArray())
             {
+                if(pair.Key=="locks" && pair.Value is JsonObject locks &&
+                    (locks["mode"] is not JsonValue modeVal || !modeVal.TryGetValue<string>(out var modeText) || modeText!="local"))
+                    continue;
                 if(pair.Value is JsonValue value && value.TryGetValue<string>(out var text) &&
                     (Regex.IsMatch(text,@"\A[A-Za-z]:[\\/]") || text.StartsWith("\\\\",StringComparison.Ordinal)))
                     obj[pair.Key]=remoteRoot+"/"+Relative(root,Path.GetFullPath(text));
@@ -397,7 +454,12 @@ if root.exists():
  if any((root/name).exists() or (root/name).is_symlink() for name in ['submission.json','process.json','worker.lock','worker.py','exit.json']): raise RuntimeError('submission may have launched')
  shutil.rmtree(root)
 """;
-    private const string Launch="""
+    internal static readonly string Launch =
+        EnvFileParserPython + "\n" +
+        SharedLockPolicyParserPython + "\n" +
+        "_POLICY_PARSER_CODE = ''\n" +
+        SharedLockInspectorPython + "\n" +
+        SharedLockLaunchVerifyPython + "\n" + """
 import os,pathlib,tarfile,fcntl,subprocess
 os.umask(0o077)
 project=pathlib.Path(p['project']); root=pathlib.Path(p['root'])
@@ -407,9 +469,10 @@ with open(project/'.launch.lock','a') as lock:
  for old in [*project.glob('*/process.json'),*pathlib.Path(p['legacy']).glob('*/process.json')]:
   if (old.parent/'exit.json').exists(): continue
   try:
-   proc=json.loads(old.read_text()); stat=pathlib.Path('/proc')/str(proc['pid'])/'stat'
-   if stat.exists() and stat.read_text().split(') ',1)[1].split()[19]==proc['start']: raise RuntimeError('project already active')
+   proc=json.loads(old.read_text()); proc_stat=pathlib.Path('/proc')/str(proc['pid'])/'stat'
+   if proc_stat.exists() and proc_stat.read_text().split(') ',1)[1].split()[19]==proc['start']: raise RuntimeError('project already active')
   except (ValueError,KeyError,FileNotFoundError): pass
+ verify_shared_locks_at_launch(p)
  workspace=root/'workspace'; workspace.mkdir(mode=0o700)
  with tarfile.open(root/'project.tar.gz') as archive:
   for member in archive.getmembers():

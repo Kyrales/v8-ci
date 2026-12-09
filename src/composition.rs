@@ -1226,7 +1226,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             config.request_timeout,
             config.locks.timeout,
         ) {
-            Ok(publisher) => publisher,
+            Ok(publisher) => publisher.with_lock_mode(config.locks.mode),
             Err(error) => return infra(&self.config.redactions, "report.configure", error),
         };
         let request = ReportRequest {

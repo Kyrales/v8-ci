@@ -312,6 +312,7 @@ public partial class DirectRunsView : UserControl
             if(value.TotalBytes>0 && !transferClock.IsRunning) transferClock.Start();
             UpdateLaunchProgress(value,transferClock.Elapsed);
         });
+        var repairCancelled = false;
         try
         {
             var inherited=InheritedEnvironment();
@@ -326,11 +327,18 @@ public partial class DirectRunsView : UserControl
             var submission=await client!.StartAsync(new(project.Project.RepositoryPath,project.ConfigurationPath,pipeline,profile,stageIds,values,image.Reference)
                 { ExpectedImageId=image.Id, ProjectKey=LocalProjectKey.From(project), ExpectedConfigurationHash=expectedHash,
                   ResolveAllureProjectIdFallback = () => environment.ResolveAllureProjectIdFallback(values, stageIds) },
-                connected.Connection,progress,ensureAutoCleanup:true);
+                connected.Connection,progress,ensureAutoCleanup:true,
+                confirmSharedLockRepair:(plan,ct)=>ConfirmSharedLockRepairAsync(
+                    connected,project,version,plan,ct,()=>repairCancelled=true));
             if(!Current(connected,project,version)) return;
             selected=submission; active=true;showingRunResult=false; submittedImage=image;oneRunImage=null;forceImageRefresh=true;
             display!.ClearRemoteRun();
             await ReadAsync(connected,project,version,connected.Connection);
+        }
+        catch(OperationCanceledException) when (repairCancelled && Current(connected,project,version))
+        {
+            Status.Text = "Настройка общих блокировок отменена; сервер не изменён.";
+            Status.Visibility = Visibility.Visible;
         }
         catch(OperationCanceledException) { }
         catch(DirectStageSelectionException error) when (Current(connected, project, version))
@@ -340,6 +348,46 @@ public partial class DirectRunsView : UserControl
         }
         catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { Status.Text=error.Message; Status.Visibility=Visibility.Visible; } }
         finally { working=false; ProjectTransferBar.Visibility=Visibility.Collapsed; UpdateButtons(); }
+    }
+
+    internal async Task<SharedLockRepairApproval> ConfirmSharedLockRepairAsync(
+        RemoteWorkspace connected,
+        DocumentSet project,
+        long version,
+        SharedLockRepairPlan plan,
+        CancellationToken ct,
+        Action? onCancelled = null,
+        Func<SharedLockRepairPlan, CancellationToken, Task<SharedLockRepairApproval>>? promptOverride = null)
+    {
+        var approval = await SharedLockRepairDialog.ConfirmWithStalenessGuardAsync(
+            plan,
+            () => Current(connected, project, version),
+            promptOverride ?? ((repairPlan, token) => ShowSharedLockRepairDialogAsync(connected.Profile, repairPlan, token)),
+            ct);
+        if (!approval.Approved)
+            onCancelled?.Invoke();
+        return approval;
+    }
+
+    private Task<SharedLockRepairApproval> ShowSharedLockRepairDialogAsync(
+        ServerProfile profile,
+        SharedLockRepairPlan repairPlan,
+        CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested)
+            return Task.FromResult(new SharedLockRepairApproval(Approved: false, SelectedGroupName: null));
+
+        if (Dispatcher.CheckAccess())
+        {
+            var dialog = new SharedLockRepairDialog(profile, repairPlan);
+            return Task.FromResult(dialog.ShowForApproval(Window.GetWindow(this), ct));
+        }
+
+        return Dispatcher.InvokeAsync(() =>
+        {
+            var dialog = new SharedLockRepairDialog(profile, repairPlan);
+            return dialog.ShowForApproval(Window.GetWindow(this), ct);
+        }).Task;
     }
     internal void UpdateLaunchProgress(RemoteImageTransferProgress value,TimeSpan elapsed)
     {

@@ -2,8 +2,11 @@ use super::{
     BoundedHttpClient, EmailableReport, EmailableUnavailableReason, IntegrationError,
     PublicationEvidence, ReportPublication, ReportPublisher, ReportRequest, reject_reparse_chain,
 };
-use crate::config::PublishMode;
-use crate::infobase::lock::{DatabaseLockKey, LockOwner, acquire_cancellable};
+use crate::config::{LockMode, PublishMode};
+use crate::infobase::lock::{
+    DatabaseLockKey, LockAccessMode, LockOwner, acquire_with_mode, inspect_shared_lock_dir,
+    inspect_shared_protocol_files, verify_exclusive_semantics_with_mode,
+};
 use async_trait::async_trait;
 use reqwest::Method;
 use reqwest::multipart::{Form, Part};
@@ -23,6 +26,7 @@ pub struct AllurePublisher {
     project_id: String,
     lock_root: PathBuf,
     lock_timeout: Duration,
+    lock_mode: LockMode,
 }
 
 impl AllurePublisher {
@@ -38,7 +42,13 @@ impl AllurePublisher {
             project_id,
             lock_root,
             lock_timeout,
+            lock_mode: LockMode::Shared,
         })
+    }
+
+    pub fn with_lock_mode(mut self, mode: LockMode) -> Self {
+        self.lock_mode = mode;
+        self
     }
 
     #[doc(hidden)]
@@ -54,6 +64,7 @@ impl AllurePublisher {
             project_id,
             lock_root,
             lock_timeout,
+            lock_mode: LockMode::Local,
         })
     }
 }
@@ -86,6 +97,7 @@ impl ReportPublisher for AllurePublisher {
             PublishMode::Live => {}
         }
         let lock_root = self.lock_root.clone();
+        let access_mode = LockAccessMode::from(self.lock_mode);
         let normalized_project = self.project_id.trim().to_ascii_lowercase();
         let key = DatabaseLockKey::new("allure", &normalized_project)?;
         let owner = LockOwner {
@@ -96,7 +108,19 @@ impl ReportPublisher for AllurePublisher {
         let lock_cancel = cancellation.child_token();
         let worker_cancel = lock_cancel.clone();
         let mut acquisition = tokio::task::spawn_blocking(move || {
-            acquire_cancellable(&lock_root, &key, &owner, timeout, &worker_cancel)
+            if access_mode == LockAccessMode::Shared {
+                inspect_shared_lock_dir(&lock_root)?;
+                inspect_shared_protocol_files(&lock_root)?;
+                verify_exclusive_semantics_with_mode(&lock_root, LockAccessMode::Shared)?;
+            }
+            acquire_with_mode(
+                &lock_root,
+                &key,
+                &owner,
+                timeout,
+                Some(&worker_cancel),
+                access_mode,
+            )
         });
         let lease = tokio::select! {
             _ = cancellation.cancelled() => {
@@ -372,4 +396,163 @@ struct DryRunEvidence<'a> {
     action: &'static str,
     project_id: &'a str,
     files: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn idle_recording_server() -> (Url, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let trace_clone = Arc::clone(&trace);
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0_u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    trace_clone
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        (Url::parse(&format!("http://{addr}")).unwrap(), trace)
+    }
+
+    #[tokio::test]
+    async fn allure_shared_lock_validates_root_before_http_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let result = temp.path().join("result.json");
+        fs::write(&result, b"{}").unwrap();
+        let request = ReportRequest {
+            results_root: temp.path().to_path_buf(),
+            results: vec![result],
+        };
+
+        let missing_root = temp.path().join("missing-shared-locks");
+        let (endpoint, trace) = idle_recording_server();
+        let publisher = AllurePublisher::new(
+            endpoint,
+            "shared-project".into(),
+            missing_root.clone(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        assert_eq!(
+            publisher
+                .publish(
+                    request.clone(),
+                    PublishMode::Disabled,
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .await
+                .unwrap(),
+            ReportPublication::Disabled
+        );
+        assert!(matches!(
+            publisher
+                .publish(
+                    request.clone(),
+                    PublishMode::DryRun,
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .await
+                .unwrap(),
+            ReportPublication::DryRun { .. }
+        ));
+        assert!(!missing_root.exists());
+        assert!(trace.lock().unwrap().is_empty());
+
+        let err = publisher
+            .publish(
+                request.clone(),
+                PublishMode::Live,
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect_err("missing shared lock root must fail before HTTP calls");
+        assert!(
+            err.to_string().contains("missing-shared-locks"),
+            "error must include path: {err}"
+        );
+        assert!(
+            !missing_root.exists(),
+            "shared Allure publish must not create missing lock root"
+        );
+        assert!(
+            trace.lock().unwrap().is_empty(),
+            "no HTTP requests may be issued when shared lock validation fails"
+        );
+
+        let file_root = temp.path().join("file-shared-locks");
+        fs::write(&file_root, b"not-a-dir").unwrap();
+        let file_publisher = AllurePublisher::new(
+            Url::parse("http://127.0.0.1:9").unwrap(),
+            "shared-project".into(),
+            file_root,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let err = file_publisher
+            .publish(
+                request.clone(),
+                PublishMode::Live,
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect_err("non-directory shared lock root must fail");
+        assert!(err.to_string().contains("file-shared-locks"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_root = temp.path().join("perm-shared-locks");
+            fs::create_dir_all(&perm_root).unwrap();
+            fs::set_permissions(&perm_root, fs::Permissions::from_mode(0o700)).unwrap();
+            let key = DatabaseLockKey::new("allure", "shared-project").unwrap();
+            let lock_file = perm_root.join(format!("{}.lock", key.file_name()));
+            fs::write(&lock_file, b"").unwrap();
+            fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o600)).unwrap();
+            let (perm_endpoint, perm_trace) = idle_recording_server();
+            let perm_publisher = AllurePublisher::for_local_test(
+                perm_endpoint,
+                "shared-project".into(),
+                perm_root,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap()
+            .with_lock_mode(LockMode::Shared);
+            let err = perm_publisher
+                .publish(
+                    request,
+                    PublishMode::Live,
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .await
+                .expect_err("0600 existing shared lock file must fail before HTTP");
+            assert!(err.to_string().contains(key.file_name()), "{err}");
+            assert!(perm_trace.lock().unwrap().is_empty());
+        }
+    }
 }

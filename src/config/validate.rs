@@ -1,4 +1,8 @@
 use super::*;
+use crate::infobase::lock::{
+    LockAccessMode, inspect_shared_lock_dir, inspect_shared_protocol_files,
+    verify_exclusive_semantics_with_mode,
+};
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -1261,21 +1265,13 @@ fn resolve_lock(
     env: &dyn EnvSource,
     policy: &HostPolicy,
 ) -> Result<LockConfig, ConfigError> {
-    let requested_root = resolve_path(source_dir, &interpolate(&raw.root, env, policy)?);
+    let interpolated = interpolate(&raw.root, env, policy)?;
+    if raw.mode == LockMode::Shared {
+        reject_relative_shared_root_if_unix(Path::new(&interpolated))?;
+    }
+    let requested_root = resolve_path(source_dir, &interpolated);
     let root = if raw.mode == LockMode::Shared {
-        let approved_roots = canonicalize_policy_paths(
-            &policy
-                .approved_shared_lock_roots
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-            "shared lock root",
-        )?;
-        let root = canonicalize_requested_path(&requested_root, "shared lock root")?;
-        if !approved_roots.iter().any(|approved| approved == &root) {
-            return Err(ConfigError::UnapprovedSharedLockRoot { root });
-        }
-        root
+        validate_shared_lock_root(&requested_root, policy)?
     } else {
         requested_root
     };
@@ -1729,22 +1725,89 @@ fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn reject_relative_shared_root_if_unix(path: &Path) -> Result<(), ConfigError> {
+    #[cfg(unix)]
+    if !path.is_absolute() {
+        return Err(ConfigError::HostPathUnavailable {
+            category: "shared lock root".to_owned(),
+            path: path.to_path_buf(),
+            message: "shared lock root must be an absolute path".to_owned(),
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn validate_shared_lock_root(path: &Path, policy: &HostPolicy) -> Result<PathBuf, ConfigError> {
+    reject_relative_shared_root_if_unix(path)?;
+    let approved_roots = canonicalize_policy_paths(
+        &policy
+            .approved_shared_lock_roots
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        "shared lock root",
+    )?;
+    let link_metadata =
+        std::fs::symlink_metadata(path).map_err(|error| ConfigError::HostPathUnavailable {
+            category: "shared lock root".to_owned(),
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    if link_metadata.file_type().is_symlink() {
+        return Err(ConfigError::HostPathUnavailable {
+            category: "shared lock root".to_owned(),
+            path: path.to_path_buf(),
+            message: "shared lock root must not be a symbolic link".to_owned(),
+        });
+    }
+    if !link_metadata.is_dir() {
+        return Err(ConfigError::HostPathUnavailable {
+            category: "shared lock root".to_owned(),
+            path: path.to_path_buf(),
+            message: "shared lock root must be a directory".to_owned(),
+        });
+    }
+    let root = canonicalize_requested_path(path, "shared lock root")?;
+    if !approved_roots.iter().any(|approved| approved == &root) {
+        return Err(ConfigError::UnapprovedSharedLockRoot { root });
+    }
+    inspect_shared_lock_dir(&root).map_err(|error| ConfigError::HostPathUnavailable {
+        category: "shared lock root".to_owned(),
+        path: root.clone(),
+        message: error.to_string(),
+    })?;
+    Ok(root)
+}
+
 fn validate_resolved_lock(lock: &LockConfig, policy: &HostPolicy) -> Result<(), ConfigError> {
     if lock.mode == LockMode::Shared {
-        let approved_roots = canonicalize_policy_paths(
-            &policy
-                .approved_shared_lock_roots
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-            "shared lock root",
-        )?;
-        let root = canonicalize_requested_path(&lock.root, "shared lock root")?;
-        if !approved_roots.iter().any(|approved| approved == &root) {
-            return Err(ConfigError::UnapprovedSharedLockRoot { root });
-        }
+        let _ = validate_shared_lock_root(&lock.root, policy)?;
     }
     Ok(())
+}
+
+fn verify_shared_lock_root_runtime(
+    lock: &LockConfig,
+    policy: &HostPolicy,
+) -> Result<(), ConfigError> {
+    if lock.mode != LockMode::Shared {
+        return Ok(());
+    }
+    let root = validate_shared_lock_root(&lock.root, policy)?;
+    inspect_shared_protocol_files(&root).map_err(|error| ConfigError::HostPathUnavailable {
+        category: "shared lock root".to_owned(),
+        path: root.clone(),
+        message: error.to_string(),
+    })?;
+    verify_exclusive_semantics_with_mode(&root, LockAccessMode::Shared).map_err(|error| {
+        ConfigError::HostPathUnavailable {
+            category: "shared lock root".to_owned(),
+            path: root,
+            message: error.to_string(),
+        }
+    })
 }
 
 pub async fn validate_runtime(
@@ -1778,6 +1841,17 @@ pub async fn validate_runtime(
 
     if let InfobaseConfig::Server(server) = &config.infobase {
         server.databases.validate_names()?;
+        verify_shared_lock_root_runtime(&server.locks, &config.policy)?;
+    }
+    if let Some(allure) = &config.allure {
+        if allure.publish_mode == PublishMode::Live {
+            verify_shared_lock_root_runtime(&allure.locks, &config.policy)?;
+        } else {
+            validate_resolved_lock(&allure.locks, &config.policy)?;
+        }
+    }
+
+    if let InfobaseConfig::Server(server) = &config.infobase {
         let references = if let Some(scope) = &config.execution_scope {
             let mut references = Vec::new();
             for node in scope
@@ -1899,5 +1973,292 @@ fn check_cancelled(cancellation: &CancellationToken) -> Result<(), ConfigError> 
         Err(ConfigError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use semver::Version;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RecordingProbe {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl RuntimeProbe for RecordingProbe {
+        async fn runner_version(
+            &self,
+            _executor: &ExecutorConfig,
+            _cancellation: CancellationToken,
+        ) -> Result<RuntimeVersion, ConfigError> {
+            self.calls.lock().unwrap().push("runner_version".into());
+            Ok(RuntimeVersion {
+                name: "v8-runner".into(),
+                version: Version::new(0, 11, 2),
+            })
+        }
+
+        async fn server_ref_exists(
+            &self,
+            _config: &ServerInfobaseConfig,
+            reference: &str,
+            _cancellation: CancellationToken,
+        ) -> Result<bool, ConfigError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("server_ref:{reference}"));
+            Ok(true)
+        }
+
+        async fn image_path_exists(
+            &self,
+            _executor: &DockerExecutorConfig,
+            path: &Utf8Path,
+            _cancellation: CancellationToken,
+        ) -> Result<bool, ConfigError> {
+            self.calls.lock().unwrap().push(format!("image_path:{path}"));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn missing_lock_mode_defaults_to_shared_and_unknown_mode_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared_dir = temp.path().join("locks");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let yaml = format!(
+            "version: 1\ninfobase: {{ type: file }}\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n  locks:\n    root: '{}'\npipelines: {{ ci: [v8.prepare, v8.test.yaxunit, report.publish] }}\n",
+            shared_dir.display()
+        );
+        let raw: RawConfig = serde_yaml::from_str(&yaml).unwrap();
+        let mut policy = HostPolicy::deny_all();
+        policy.approved_shared_lock_roots.insert(shared_dir);
+        let resolved = resolve_config(raw, Selection::default(), &policy).unwrap();
+        assert_eq!(resolved.allure.unwrap().locks.mode, LockMode::Shared);
+
+        let unknown_mode_yaml = format!(
+            "version: 1\ninfobase: {{ type: file }}\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n  locks:\n    mode: cluster-wide\n    root: '{}'\npipelines: {{ ci: [v8.prepare, v8.test.yaxunit, report.publish] }}\n",
+            temp.path().display()
+        );
+        let err = serde_yaml::from_str::<RawConfig>(&unknown_mode_yaml).unwrap_err();
+        assert!(err.to_string().contains("cluster-wide") || err.to_string().contains("unknown"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_lock_rejects_relative_root_before_resolve() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_dir = temp.path().join("repo");
+        let existing_relative = source_dir.join("relative/locks");
+        std::fs::create_dir_all(&existing_relative).unwrap();
+        std::fs::write(source_dir.join("seed.dt"), b"seed").unwrap();
+
+        let mut policy = HostPolicy::deny_all();
+        policy
+            .approved_shared_lock_roots
+            .insert(existing_relative.canonicalize().unwrap());
+
+        let server_yaml = "version: 1\ninfobase:\n  type: server\n  seed: seed.dt\n  server: onec.example\n  user: Admin\n  dbms: { kind: postgresql, server: pg.example, user: pg, password: secret }\n  databases: { prepare: prep, yaxunit: yax, va: va }\n  locks: { mode: shared, root: relative/locks }\npipelines: { ci: [v8.prepare] }\n";
+        let mut raw_server: RawConfig = serde_yaml::from_str(server_yaml).unwrap();
+        match &mut raw_server {
+            RawConfig::V1(data) => data.source_dir = source_dir.clone(),
+            RawConfig::V2(data) => data.source_dir = source_dir.clone(),
+        }
+        let err = resolve_config(raw_server, Selection::default(), &policy)
+            .expect_err("relative shared lock root on unix must fail before resolve_path");
+        let message = err.to_string();
+        assert!(
+            message.contains("relative/locks"),
+            "error should include relative path: {message}"
+        );
+        assert!(
+            !matches!(err, ConfigError::UnapprovedSharedLockRoot { .. }),
+            "must fail before resolving and matching policy: {err:?}"
+        );
+
+        let allure_yaml = "version: 1\ninfobase: { type: file }\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n  locks: { mode: shared, root: relative/locks }\npipelines: { ci: [v8.prepare, v8.test.yaxunit, report.publish] }\n";
+        let mut raw_allure: RawConfig = serde_yaml::from_str(allure_yaml).unwrap();
+        match &mut raw_allure {
+            RawConfig::V1(data) => data.source_dir = source_dir,
+            RawConfig::V2(data) => data.source_dir = source_dir,
+        }
+        let err = resolve_config(raw_allure, Selection::default(), &policy)
+            .expect_err("relative allure shared lock root on unix must fail before resolve_path");
+        assert!(err.to_string().contains("relative/locks"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn shared_lock_error_includes_path_and_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        let unapproved = temp.path().join("unapproved-locks");
+        std::fs::create_dir_all(&unapproved).unwrap();
+
+        let unapproved_yaml = format!(
+            "version: 1\ninfobase: {{ type: file }}\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n  locks: {{ mode: shared, root: '{}' }}\npipelines: {{ ci: [v8.prepare, v8.test.yaxunit, report.publish] }}\n",
+            unapproved.display()
+        );
+        let raw: RawConfig = serde_yaml::from_str(&unapproved_yaml).unwrap();
+        let err = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unapproved-locks"), "missing path: {msg}");
+        assert!(
+            msg.contains("approved") || msg.contains("administratively"),
+            "missing reason: {msg}"
+        );
+
+        let missing = temp.path().join("missing-locks");
+        let missing_yaml = format!(
+            "version: 1\ninfobase: {{ type: file }}\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n  locks: {{ mode: shared, root: '{}' }}\npipelines: {{ ci: [v8.prepare, v8.test.yaxunit, report.publish] }}\n",
+            missing.display()
+        );
+        let raw_missing: RawConfig = serde_yaml::from_str(&missing_yaml).unwrap();
+        let mut policy = HostPolicy::deny_all();
+        policy.approved_shared_lock_roots.insert(temp.path().to_path_buf());
+        let err = resolve_config(raw_missing, Selection::default(), &policy).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("missing-locks"), "missing path: {msg}");
+        assert!(!msg.is_empty(), "missing reason: {msg}");
+
+        let file_root = temp.path().join("not-a-dir");
+        std::fs::write(&file_root, b"file").unwrap();
+        let mut file_policy = HostPolicy::deny_all();
+        file_policy.approved_shared_lock_roots.insert(file_root.clone());
+        let file_yaml = format!(
+            "version: 1\ninfobase: {{ type: file }}\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n  publish_mode: live\n  locks: {{ mode: shared, root: '{}' }}\npipelines: {{ ci: [v8.prepare, v8.test.yaxunit, report.publish] }}\n",
+            file_root.display()
+        );
+        let raw_file: RawConfig = serde_yaml::from_str(&file_yaml).unwrap();
+        let err = resolve_config(raw_file, Selection::default(), &file_policy)
+            .expect_err("file as shared lock root must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("not-a-dir"), "missing path: {msg}");
+
+        // Runtime check must also catch a shared lock directory deleted or corrupted before execution.
+        let runtime_dir = temp.path().join("runtime-shared-locks");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut runtime_policy = HostPolicy::deny_all();
+        runtime_policy
+            .approved_shared_lock_roots
+            .insert(runtime_dir.clone());
+        let runtime_yaml = format!(
+            "version: 1\ninfobase: {{ type: file }}\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n  publish_mode: live\n  locks: {{ mode: shared, root: '{}' }}\npipelines: {{ ci: [v8.prepare, v8.test.yaxunit, report.publish] }}\n",
+            runtime_dir.display()
+        );
+        let resolved = resolve_config(
+            serde_yaml::from_str(&runtime_yaml).unwrap(),
+            Selection::default(),
+            &runtime_policy,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&runtime_dir).unwrap();
+        let probe = RecordingProbe::default();
+        let err = validate_runtime(&resolved, &probe, CancellationToken::new())
+            .await
+            .expect_err("runtime validation must reject missing live allure shared lock root");
+        assert!(err.to_string().contains("runtime-shared-locks"), "{err}");
+        assert!(
+            !runtime_dir.exists(),
+            "validate_runtime must not recreate missing shared root"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_runtime_rejects_incompatible_shared_protocol_file_with_zero_server_probes() {
+        let temp = tempfile::tempdir().unwrap();
+        let server_locks = temp.path().join("server-locks");
+        let allure_locks = temp.path().join("allure-locks");
+        std::fs::create_dir_all(&server_locks).unwrap();
+        std::fs::create_dir_all(&allure_locks).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&server_locks, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(&allure_locks, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let seed = temp.path().join("seed.dt");
+        std::fs::write(&seed, b"seed").unwrap();
+
+        let mut policy = HostPolicy::deny_all();
+        policy
+            .approved_shared_lock_roots
+            .insert(server_locks.clone());
+        policy
+            .approved_shared_lock_roots
+            .insert(allure_locks.clone());
+
+        let yaml = format!(
+            "version: 1\ninfobase:\n  type: server\n  seed: '{}'\n  server: onec.example\n  user: Admin\n  dbms: {{ kind: postgresql, server: pg.example, user: pg, password: secret }}\n  databases: {{ prepare: prep, yaxunit: yax, va: va }}\n  locks: {{ mode: shared, root: '{}' }}\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n  publish_mode: live\n  locks: {{ mode: shared, root: '{}' }}\npipelines: {{ ci: [v8.prepare, v8.test.yaxunit, report.publish] }}\n",
+            seed.display(),
+            server_locks.display(),
+            allure_locks.display()
+        );
+        let resolved =
+            resolve_config(serde_yaml::from_str(&yaml).unwrap(), Selection::default(), &policy)
+                .unwrap();
+
+        // Corrupt existing protocol file in allure_locks (directory where .dirty is expected to be a file).
+        std::fs::create_dir_all(allure_locks.join("stale.dirty")).unwrap();
+        let probe = RecordingProbe::default();
+        let err = validate_runtime(&resolved, &probe, CancellationToken::new())
+            .await
+            .expect_err("incompatible allure shared protocol object must fail before server probe");
+        assert!(err.to_string().contains("stale.dirty"), "{err}");
+        assert!(
+            !probe
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.starts_with("server_ref:")),
+            "no server_ref probes allowed when allure shared lock preflight fails: {:?}",
+            probe.calls.lock().unwrap()
+        );
+        std::fs::remove_dir_all(allure_locks.join("stale.dirty")).unwrap();
+
+        // Now corrupt existing protocol file in server_locks (e.g. 0600 on Unix, or directory at .lock cross-platform).
+        let bad_server_lock = server_locks.join("existing.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&bad_server_lock, b"").unwrap();
+            std::fs::set_permissions(&bad_server_lock, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&bad_server_lock).unwrap();
+        }
+        let probe2 = RecordingProbe::default();
+        let err2 = validate_runtime(&resolved, &probe2, CancellationToken::new())
+            .await
+            .expect_err("incompatible server shared lock object must fail before server probe");
+        assert!(err2.to_string().contains("existing.lock"), "{err2}");
+        assert!(
+            !probe2
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.starts_with("server_ref:")),
+            "no server_ref probes allowed when server shared lock preflight fails: {:?}",
+            probe2.calls.lock().unwrap()
+        );
     }
 }

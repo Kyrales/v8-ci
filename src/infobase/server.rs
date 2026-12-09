@@ -1,4 +1,6 @@
-use super::lock::{self, DatabaseLockKey, DatabaseLockLease, LockError, LockOwner};
+use super::lock::{
+    self, DatabaseLockKey, DatabaseLockLease, LockAccessMode, LockError, LockOwner,
+};
 use super::{
     InfobaseError, InfobaseProvider, PreparedInfobase, ResourceLease, ServerInfobase,
     StagedInfobase,
@@ -18,6 +20,15 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+impl From<LockMode> for LockAccessMode {
+    fn from(mode: LockMode) -> Self {
+        match mode {
+            LockMode::Shared => Self::Shared,
+            LockMode::Local => Self::Private,
+        }
+    }
+}
 
 #[cfg(feature = "acceptance-fault-injection")]
 pub fn acceptance_control_paths(
@@ -661,16 +672,21 @@ impl<'operations> ServerProvider<'operations> {
         self.acquire_at(store.root(), database, cancellation)
     }
 
+    fn lock_target(&self, run_root: &Path) -> (PathBuf, LockAccessMode) {
+        let root = match self.config.locks.mode {
+            LockMode::Shared => self.config.locks.root.clone(),
+            LockMode::Local => run_root.join("diagnostics/server-locks"),
+        };
+        (root, LockAccessMode::from(self.config.locks.mode))
+    }
+
     async fn acquire_consumer_lock(
         &self,
         run_root: &Path,
         database: &str,
         cancellation: CancellationToken,
     ) -> Result<ObservedLease, ServerProviderError> {
-        let root = match self.config.locks.mode {
-            LockMode::Shared => self.config.locks.root.clone(),
-            LockMode::Local => run_root.join("diagnostics/server-locks"),
-        };
+        let (root, access_mode) = self.lock_target(run_root);
         let key = DatabaseLockKey::new(&self.config.cluster_endpoint, database)?;
         let owner = LockOwner {
             run_id: self.config.run_id.clone(),
@@ -679,7 +695,17 @@ impl<'operations> ServerProvider<'operations> {
         let timeout = self.config.locks.timeout;
         // Blocking filesystem lock waits must not stop polling sibling workers.
         let lock = tokio::task::spawn_blocking(move || {
-            lock::acquire_cancellable(&root, &key, &owner, timeout, &cancellation)
+            if access_mode == LockAccessMode::Shared {
+                lock::inspect_shared_lock_dir(&root)?;
+            }
+            lock::acquire_with_mode(
+                &root,
+                &key,
+                &owner,
+                timeout,
+                Some(&cancellation),
+                access_mode,
+            )
         })
         .await
         .map_err(|error| ServerProviderError::Io(std::io::Error::other(error.to_string())))?
@@ -700,12 +726,12 @@ impl<'operations> ServerProvider<'operations> {
         database: &str,
         cancellation: &CancellationToken,
     ) -> Result<ObservedLease, ServerProviderError> {
-        let root = match self.config.locks.mode {
-            LockMode::Shared => self.config.locks.root.clone(),
-            LockMode::Local => run_root.join("diagnostics/server-locks"),
-        };
+        let (root, access_mode) = self.lock_target(run_root);
+        if access_mode == LockAccessMode::Shared {
+            lock::inspect_shared_lock_dir(&root)?;
+        }
         let key = DatabaseLockKey::new(&self.config.cluster_endpoint, database)?;
-        let lock = lock::acquire_cancellable(
+        let lock = lock::acquire_with_mode(
             &root,
             &key,
             &LockOwner {
@@ -713,7 +739,8 @@ impl<'operations> ServerProvider<'operations> {
                 host: self.config.host.clone(),
             },
             self.config.locks.timeout,
-            cancellation,
+            Some(cancellation),
+            access_mode,
         )
         .map_err(|error| match error {
             LockError::Cancelled => ServerProviderError::Cancelled,
@@ -1108,17 +1135,44 @@ fn validate(config: &ServerProviderConfig) -> Result<(), ServerProviderError> {
         if !config.shared_lock_semantics_attested {
             return Err(ServerProviderError::UnverifiedSharedSemantics);
         }
-        let root = config.locks.root.canonicalize()?;
-        let approved = config
-            .policy
-            .approved_shared_lock_roots
-            .iter()
-            .filter_map(|path| path.canonicalize().ok())
-            .any(|path| path == root);
+        #[cfg(unix)]
+        if !config.locks.root.is_absolute() {
+            return Err(LockError::Io {
+                operation: "validate shared lock root",
+                path: config.locks.root.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "shared lock root must be an absolute path",
+                ),
+            }
+            .into());
+        }
+        lock::inspect_shared_lock_dir(&config.locks.root)?;
+        let root = config
+            .locks
+            .root
+            .canonicalize()
+            .map_err(|source| LockError::Io {
+                operation: "canonicalize shared lock root",
+                path: config.locks.root.clone(),
+                source,
+            })?;
+        let mut approved = false;
+        for path in &config.policy.approved_shared_lock_roots {
+            let canonical = path.canonicalize().map_err(|source| LockError::Io {
+                operation: "canonicalize approved shared lock root",
+                path: path.clone(),
+                source,
+            })?;
+            if canonical == root {
+                approved = true;
+            }
+        }
         if !approved {
             return Err(ServerProviderError::UnapprovedLockRoot(root));
         }
-        lock::verify_exclusive_semantics(&root)?;
+        lock::inspect_shared_protocol_files(&root)?;
+        lock::verify_exclusive_semantics_with_mode(&root, LockAccessMode::Shared)?;
     }
     Ok(())
 }
