@@ -77,6 +77,26 @@ public sealed class ServerImageTransferTests
         Assert.All(ssh.Uploads, path => Assert.DoesNotContain("/context/", path));
     }
 
+    [Fact]
+    public async Task CompletedImportRecoveryCleanupRemovesUntaggedOldRemoteImage()
+    {
+        var previousId = "sha256:" + new string('c', 64);
+        var profile = new ServerProfile { Registry = "local", ImageRepository = "project", Host = "192.0.2.10" };
+        var ssh = new ReceiptSsh { Finalized = true, PreviousImageId = previousId, TargetCaptured = true };
+        var service = new ServerImageBuild(ssh, profile);
+        var desktop = new LocalDesktopInfo(new("desktop-linux", "endpoint", "fingerprint"), "local-engine", "version");
+        var artifact = new LocalServerImageArtifact(Build, desktop, new("local/project:8.5.1.1522_no-edt_dt", ImageId, 1, "desktop-linux", "endpoint", "fingerprint"),
+            new() { TargetRepository = "local/project", PlatformVersion = "8.5.1.1522", Edt = null, RunnerVersion = "0.11.3", RunnerSha256 = RunnerHash }, "fingerprint");
+        var checkpoint = new LocalServerImageCheckpoint(Delivery, new("project", Path.Combine(Path.GetTempPath(), "v8ci.yaml")),
+            profile.Host, profile.Port, profile.Username, profile.HostKeyFingerprint, null, "remote-engine", artifact, "ready")
+        { RemoteTargetCaptured = true, PreviousRemoteImageId = previousId };
+        var state = await service.ImportLocalAsync(checkpoint, (_, _, _) => Task.CompletedTask, null, default);
+        Assert.True(state.Verified);
+        var cleanup = Assert.Single(ssh.Commands, command => command.Contains("# v8-ci-completed-import-cleanup"));
+        Assert.Contains("{{if .RepoTags}}{{len .RepoTags}}{{else}}0{{end}}", cleanup);
+        Assert.Contains("image rm -- \"$old\"", cleanup);
+    }
+
     private sealed class ImportSsh : IServerSsh
     {
         internal bool AlreadyPresent;
@@ -109,6 +129,8 @@ public sealed class ServerImageTransferTests
     private sealed class ReceiptSsh : IServerSsh
     {
         internal bool Finalized;
+        internal bool TargetCaptured;
+        internal string? PreviousImageId;
         internal Guid ReceiptDelivery = Delivery;
         internal List<string> Commands = [];
         public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct, string? standardInput = null, TimeSpan? timeout = null)
@@ -116,8 +138,11 @@ public sealed class ServerImageTransferTests
             var script = standardInput ?? command;
             Commands.Add(script);
             string output;
-            if (script.Contains("# v8-ci-import-receipt"))
-                output = JsonSerializer.Serialize(new ImportedCiImage(ReceiptDelivery, Build, ImageId, null, "0.11.3", RunnerHash, "remote-engine"));
+            if (script.Contains("# v8-ci-transfer-engine"))
+                output = "{\"ID\":\"remote-engine\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\"}";
+            else if (script.Contains("# v8-ci-import-receipt"))
+                output = JsonSerializer.Serialize(new ImportedCiImage(ReceiptDelivery, Build, ImageId, null, "0.11.3", RunnerHash, "remote-engine")
+                { TargetCaptured = TargetCaptured, PreviousImageId = PreviousImageId, FinalReference = TargetCaptured ? "local/project:8.5.1.1522_no-edt_dt" : null });
             else if (script.Contains("publication_started=")) { Finalized = true; output = "published\n"; }
             else if (script.Contains("head -c 2048 -- \"$op/reference\""))
                 output = $"local/project:{(Finalized ? "8.5.1.1522_no-edt_dt" : Delivery.ToString("N"))}\nsucceeded\t{(Finalized ? "complete" : "imported")}\t{ImageId}\t-\t-\t0.11.3\t{RunnerHash}\n";

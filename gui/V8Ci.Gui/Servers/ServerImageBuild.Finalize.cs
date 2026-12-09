@@ -7,6 +7,29 @@ namespace V8Ci.Gui.Servers;
 
 public sealed partial class ServerImageBuild
 {
+    internal static IReadOnlyList<string> PinnedReplacementIds(ServerProfile profile, string targetReference)
+    {
+        var targetKey = Docker.DockerResourceIdentity.Key("server", targetReference);
+        return profile.DirectImages.Values
+            .Where(item => !string.IsNullOrWhiteSpace(item.Id) && Hash.IsMatch(item.Id) &&
+                Docker.DockerResourceIdentity.Key("server", item.Reference) != targetKey)
+            .Select(item => item.Id)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    internal static string OldImageRemovalScript(string dockerCommand, string oldVar, string expectedVar, IReadOnlyList<string> pinnedIds)
+    {
+        var pinGuard = pinnedIds.Count == 0
+            ? ""
+            : " && " + string.Join(" && ", pinnedIds.Select(id => $"${oldVar} != {Quote(id)}"));
+        return $$"""
+            if [[ -n ${{oldVar}} && ${{oldVar}} != "${{expectedVar}}"{{pinGuard}} && $({{dockerCommand}} image inspect --format {{Quote(Execution.DockerRuntime.RepoTagsCountFormat)}} -- "${{oldVar}}" 2>/dev/null || true) == 0 ]]; then
+              {{dockerCommand}} image rm -- "${{oldVar}}" >> "$op/finalize.log" 2>&1 || true
+            fi
+            """;
+    }
+
     internal async Task RequireFinalizationIdleAsync(Guid operationId,CancellationToken ct)
     {
         var op=Quote((await ResolveOperationPathAsync(operationId,ct)));
@@ -147,6 +170,7 @@ public sealed partial class ServerImageBuild
             if [[ -n $old && $(docker_cmd image inspect --format {{Quote("{{.Id}}")}} -- "$backup" 2>/dev/null || true) == "$old" ]]; then
               docker_cmd image rm --no-prune -- "$backup" >> "$op/finalize.log" 2>&1 || true
             fi
+            {{OldImageRemovalScript("docker_cmd", "old", "expected", PinnedReplacementIds(profile, plan.Reference))}}
             printf 'published\n'
             """),TimeSpan.FromMinutes(30));
         if(result.ExitCode!=0) throw new IOException("Итоговый тег не подтверждён. Сверьте состояние обслуживания перед повтором.");

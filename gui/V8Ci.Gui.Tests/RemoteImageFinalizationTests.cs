@@ -62,6 +62,27 @@ public sealed class RemoteImageFinalizationTests
         await builder.FinalizeAsync(final,Inputs,default);
         Assert.Single(ssh.Scripts);
     }
+
+    [Fact]
+    public async Task FinalizationRemovesUntaggedReplacedOldImageAfterCommitAndProtectsDigestPins()
+    {
+        var pinnedId = "sha256:" + new string('c', 64);
+        var otherKey = new LocalProjectKey("other", Path.Combine(Path.GetTempPath(), "other-pinned.yaml"));
+        var profile = ServerRunImages.WithSelection(new(), otherKey, "local/v8-ci@sha256:" + new string('d', 64), pinnedId);
+        var ssh = new FakeSsh();
+        var builder = new ServerImageBuild(ssh, profile);
+        var candidate = (await builder.GetStatusAsync(Operation, default))!;
+        var final = await builder.FinalizeAsync(candidate, Inputs, default);
+        Assert.True(final.Verified);
+        var script = Assert.Single(ssh.Scripts);
+        var commitIndex = script.IndexOf("mv -f -- \"$op/finalized.tmp\" \"$op/finalized\"", StringComparison.Ordinal);
+        var trapClearIndex = script.LastIndexOf("trap - EXIT", StringComparison.Ordinal);
+        var backupRmIndex = script.LastIndexOf("docker_cmd image rm --no-prune -- \"$backup\"", StringComparison.Ordinal);
+        var oldRmIndex = script.IndexOf("docker_cmd image rm -- \"$old\"", StringComparison.Ordinal);
+        Assert.True(commitIndex > 0 && trapClearIndex > commitIndex && backupRmIndex > trapClearIndex && oldRmIndex > backupRmIndex, script);
+        Assert.Contains("{{if .RepoTags}}{{len .RepoTags}}{{else}}0{{end}}", script);
+        Assert.Contains(pinnedId, script);
+    }
     [Fact]
     public async Task LegacyBareCandidateKeepsOriginalRepositoryAfterDestinationWasChanged()
     {

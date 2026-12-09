@@ -96,10 +96,11 @@ public partial class ServersView
         if(replacement is not null)
         {
             if(result.Reference==plan.Reference)
-                Save(current=>current with{RollbackImage=plan.Reference[..plan.Reference.LastIndexOf(':')]+"@"+replacement.PreviousDigest,
-                    RollbackImageId=replacement.PreviousId,RollbackImageDigest=replacement.PreviousDigest});
+                Save(current=>current with{RollbackImage=null,RollbackImageId=null,RollbackImageDigest=null});
             Save(current=>current with{PendingImageChange=null});
         }
+        else if(result.Verified&&result.Reference==plan.Reference&&SameImageTag(profile.RollbackImage,plan.Reference))
+            Save(current=>current with{RollbackImage=null,RollbackImageId=null,RollbackImageDigest=null});
         if(result.Reference!=plan.Reference)result=result with{Status="failed",Stage="publish",Verified=false};
         if(result.Verified&&result.Reference==plan.Reference)
             Save(current=>ServerRunImages.WithVerifiedReplacement(current,result,plan.Reference));
