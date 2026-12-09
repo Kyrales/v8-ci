@@ -178,6 +178,85 @@ public sealed class LocalImageSettingsStoreTests : IDisposable
         Assert.False(store.Read(Key())!.Composition.ServerWithoutInternet);
     }
 
+    [Fact]
+    public async Task ReplaceTagBindingsUpdatesMatchingProjectsAndClearsReplacedRollback()
+    {
+        var store = new LocalImageSettingsStore(Settings);
+        var oldId = "sha256:" + new string('a', 64);
+        var newId = "sha256:" + new string('b', 64);
+        var otherId = "sha256:" + new string('c', 64);
+        var oldImage = Image("local/app:tag") with { Id = oldId };
+        var newImage = oldImage with { Id = newId };
+        var desktop = new LocalDesktopInfo(new(oldImage.Context, oldImage.Endpoint, oldImage.ContextFingerprint), "engine-one", "29.1");
+
+        var projectA = Key("a");
+        var projectB = Key("b");
+        var projectC = Key("c");
+        var projectD = Key("d");
+        var projectE = Key("e");
+        var projectF = Key("f");
+
+        var bindingA = new LocalImageBinding(null, oldImage, "engine-one");
+        var bindingB = new LocalImageBinding(null, oldImage with { Reference = "docker.io/local/app:tag" }, "engine-one");
+        var unrelatedRollback = new LocalImageBinding(null, oldImage with { Reference = "local/older:tag", Id = otherId }, "engine-one");
+        var bindingC = new LocalImageBinding(null, oldImage with { Reference = "local/other:tag" }, "engine-one");
+        var bindingD = new LocalImageBinding(null, oldImage, "engine-two");
+        var pendingE = new LocalApplyCheckpoint(Guid.NewGuid(), projectE, null, desktop, "local/app:tag", LocalApplyPhase.Prepared,
+            newImage with { Reference = "v8-ci-current-pc:cand" }, oldId, null, bindingA with { Image = newImage },
+            new Dictionary<string, string?>(), [], null);
+        var legacyF = new LocalImageBinding("server", oldImage, "engine-one");
+
+        await store.SaveAsync(projectA, Preferences() with { WorkingImage = bindingA, PreviousImage = bindingA with { Image = oldImage with { Reference = oldId } } }, default);
+        await store.SaveAsync(projectB, Preferences() with { WorkingImage = bindingB, PreviousImage = unrelatedRollback }, default);
+        await store.SaveAsync(projectC, Preferences() with { WorkingImage = bindingC }, default);
+        await store.SaveAsync(projectD, Preferences() with { WorkingImage = bindingD }, default);
+        await store.SaveAsync(projectE, Preferences() with { WorkingImage = bindingA, PendingApply = pendingE }, default);
+        await store.SaveAsync(projectF, Preferences() with { Bindings = [legacyF] }, default);
+
+        // No-op rebuild (replacedImageId == newImage.Id) must not clear PreviousImage.
+        await store.ReplaceTagBindingsAsync(desktop, "local/app:tag", oldImage, oldId, default);
+        Assert.NotNull(store.Read(projectA)!.PreviousImage);
+
+        await store.ReplaceTagBindingsAsync(desktop, "local/app:tag", newImage, oldId, default, excludeProject: projectF);
+        Assert.Equal(oldId, store.Read(projectF)!.Bindings.Single().Image.Id);
+
+        await store.ReplaceTagBindingsAsync(desktop, "local/app:tag", newImage, oldId, default);
+
+        var reopened = new LocalImageSettingsStore(Settings);
+        Assert.Equal(newId, reopened.Read(projectA)!.WorkingImage!.Image.Id);
+        Assert.Equal("local/app:tag", reopened.Read(projectA)!.WorkingImage!.Image.Reference);
+        Assert.Null(reopened.Read(projectA)!.PreviousImage);
+
+        Assert.Equal(newId, reopened.Read(projectB)!.WorkingImage!.Image.Id);
+        Assert.Equal("docker.io/local/app:tag", reopened.Read(projectB)!.WorkingImage!.Image.Reference);
+        Assert.Equal(otherId, reopened.Read(projectB)!.PreviousImage!.Image.Id);
+
+        Assert.Equal(oldId, reopened.Read(projectC)!.WorkingImage!.Image.Id);
+        Assert.Equal(oldId, reopened.Read(projectD)!.WorkingImage!.Image.Id);
+        Assert.Equal(oldId, reopened.Read(projectE)!.WorkingImage!.Image.Id);
+        Assert.Equal(newId, reopened.Read(projectF)!.Bindings.Single().Image.Id);
+    }
+
+    [Fact]
+    public async Task HasPendingTargetConflictDetectsActivePendingApplyEvenWithSameCandidateId()
+    {
+        var store = new LocalImageSettingsStore(Settings);
+        var image = Image("local/app:tag");
+        var desktop = new LocalDesktopInfo(new(image.Context, image.Endpoint, image.ContextFingerprint), "engine-one", "29.1");
+        var otherDesktop = desktop with { EngineId = "engine-two" };
+        var opId = Guid.NewGuid();
+        var pending = new LocalApplyCheckpoint(opId, Key("a"), null, desktop, "local/app:tag", LocalApplyPhase.Prepared,
+            image with { Reference = "v8-ci-current-pc:cand" }, null, null, new LocalImageBinding(null, image, desktop.EngineId),
+            new Dictionary<string, string?>(), [], null);
+        await store.SaveAsync(Key("a"), Preferences() with { PendingApply = pending }, default);
+
+        Assert.True(store.HasPendingTargetConflict(desktop, "local/app:tag", Guid.NewGuid()));
+        Assert.True(store.HasPendingTargetConflict(desktop, "docker.io/local/app:tag", Guid.NewGuid()));
+        Assert.False(store.HasPendingTargetConflict(desktop, "local/app:tag", opId));
+        Assert.False(store.HasPendingTargetConflict(otherDesktop, "local/app:tag", Guid.NewGuid()));
+        Assert.False(store.HasPendingTargetConflict(desktop, "local/other:tag", Guid.NewGuid()));
+    }
+
     private async Task<DocumentSet> Documents()
     {
         var repository = Path.Combine(root, "project");
