@@ -25,7 +25,7 @@ public sealed partial class ServerImageBuild
             : " && " + string.Join(" && ", pinnedIds.Select(id => $"${oldVar} != {Quote(id)}"));
         return $$"""
             if [[ -n ${{oldVar}} && ${{oldVar}} != "${{expectedVar}}"{{pinGuard}} && $({{dockerCommand}} image inspect --format {{Quote(Execution.DockerRuntime.RepoTagsCountFormat)}} -- "${{oldVar}}" 2>/dev/null || true) == 0 ]]; then
-              {{dockerCommand}} image rm -- "${{oldVar}}" >> "$op/finalize.log" 2>&1 || true
+              {{dockerCommand}} image rm --no-prune -- "${{oldVar}}" >> "$op/finalize.log" 2>&1 || true
             fi
             """;
     }

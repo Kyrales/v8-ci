@@ -129,13 +129,13 @@ public sealed class LocalImageSettingsStore
     }
 
     internal async Task ReplaceTagBindingsAsync(LocalDesktopInfo desktop, string reference, DockerImage replacement,
-        string? replacedImageId, CancellationToken ct, LocalProjectKey? excludeProject = null)
+        string? replacedImageId, CancellationToken ct, LocalProjectKey? activeProject = null)
     {
         Directory.CreateDirectory(directory);
         await using var lease = await AcquireWriterAsync(ct).ConfigureAwait(false);
         var loaded = Load();
         var targetKey = DockerResourceIdentity.Key("local", reference);
-        var excluded = excludeProject?.Canonical();
+        var active = activeProject?.Canonical();
         bool SameEngineAndTag(LocalImageBinding binding) =>
             binding.EngineId == desktop.EngineId &&
             binding.Image.Endpoint == desktop.Identity.Endpoint &&
@@ -145,12 +145,13 @@ public sealed class LocalImageSettingsStore
         var changed = false;
         var entries = loaded.State.Entries.Select(entry =>
         {
-            if (entry.Value.PendingApply is not null || (excluded is not null && entry.Key.Canonical() == excluded))
+            var isActive = active is not null && entry.Key.Canonical() == active;
+            if (entry.Value.PendingApply is not null && !isActive)
                 return entry;
             var workingMatched = entry.Value.WorkingImage is { } currentWorking && SameEngineAndTag(currentWorking);
             var working = entry.Value.WorkingImage is { } w ? UpdateBinding(w) : null;
             var bindings = entry.Value.Bindings.Select(UpdateBinding).ToArray();
-            var clearPrevious = replacedImageId != replacement.Id &&
+            var clearPrevious = !isActive && replacedImageId != replacement.Id &&
                 entry.Value.PreviousImage is { } previous &&
                 previous.EngineId == desktop.EngineId &&
                 previous.Image.Endpoint == desktop.Identity.Endpoint &&

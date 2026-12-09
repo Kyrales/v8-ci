@@ -94,7 +94,7 @@ public sealed class ServerImageTransferTests
         Assert.True(state.Verified);
         var cleanup = Assert.Single(ssh.Commands, command => command.Contains("# v8-ci-completed-import-cleanup"));
         Assert.Contains("{{if .RepoTags}}{{len .RepoTags}}{{else}}0{{end}}", cleanup);
-        Assert.Contains("image rm -- \"$old\"", cleanup);
+        Assert.Contains("image rm --no-prune -- \"$old\"", cleanup);
     }
 
     private sealed class ImportSsh : IServerSsh

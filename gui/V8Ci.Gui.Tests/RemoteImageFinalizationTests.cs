@@ -78,7 +78,7 @@ public sealed class RemoteImageFinalizationTests
         var commitIndex = script.IndexOf("mv -f -- \"$op/finalized.tmp\" \"$op/finalized\"", StringComparison.Ordinal);
         var trapClearIndex = script.LastIndexOf("trap - EXIT", StringComparison.Ordinal);
         var backupRmIndex = script.LastIndexOf("docker_cmd image rm --no-prune -- \"$backup\"", StringComparison.Ordinal);
-        var oldRmIndex = script.IndexOf("docker_cmd image rm -- \"$old\"", StringComparison.Ordinal);
+        var oldRmIndex = script.IndexOf("docker_cmd image rm --no-prune -- \"$old\"", StringComparison.Ordinal);
         Assert.True(commitIndex > 0 && trapClearIndex > commitIndex && backupRmIndex > trapClearIndex && oldRmIndex > backupRmIndex, script);
         Assert.Contains("{{if .RepoTags}}{{len .RepoTags}}{{else}}0{{end}}", script);
         Assert.Contains(pinnedId, script);

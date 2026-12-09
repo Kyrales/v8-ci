@@ -66,7 +66,7 @@ public sealed class LocalImageApplication
             var environment = DockerRuntime.CreateHostEnvironment(target.Owner.Environment);
             if (probeEnvironment is not null) foreach (var pair in probeEnvironment) environment[pair.Key] = pair.Value;
             var command = new OperationSnapshot(Guid.NewGuid(), target.Owner.Project, OperationKind.DockerBuild, executable,
-                ["--context", target.Desktop.Identity.Context, "image", "rm", oldImageId], target.Owner.WorkingDirectory, environment, [], target.Owner.SensitiveValues,
+                ["--context", target.Desktop.Identity.Context, "image", "rm", "--no-prune", oldImageId], target.Owner.WorkingDirectory, environment, [], target.Owner.SensitiveValues,
                 dockerEndpoint: target.Desktop.Identity.Endpoint, dockerContext: target.Desktop.Identity.Context);
             var child = await new CliClient().StartAsync(command, timeout.Token).ConfigureAwait(false);
             var exit = -1;
@@ -164,7 +164,7 @@ public sealed class LocalImageApplication
                 ? latest with{WorkingImage=desired,PreviousImage=nextPrevious,PendingApply=pending}
                 : latest with { Bindings = latest.Bindings.Where(value => value.Profile != target.Profile).Append(desired).ToArray(), PendingApply = pending }, ct);
             if (journal is not null) await saver.CompletePreparedAsync(documents, ct);
-            await store.ReplaceTagBindingsAsync(target.Desktop, target.FinalReference, candidate with { Reference = target.FinalReference }, target.OldFinalImageId, ct, excludeProject: target.Project);
+            await store.ReplaceTagBindingsAsync(target.Desktop, target.FinalReference, candidate with { Reference = target.FinalReference }, target.OldFinalImageId, ct, activeProject: target.Project);
             await store.SaveAsync(target.Project, store.Read(target.Project)! with { PendingApply = null }, ct);
             registry.RecordComponentCheckpoint(target.Owner.Id, component with { Phase = ComponentBuildPhase.Promoted });
             await RemoveReplacedLocalImageAsync(target, target.OldFinalImageId, candidate.Id);
@@ -248,7 +248,7 @@ public sealed class LocalImageApplication
                     throw new IOException("Сохранённые тег, профиль или ID изменились. Автоматическая сверка остановлена.");
                 if (!pending.ProjectSelection && pending.ConfigurationRecoveryPath is not null && documents.RecoveryPath==pending.ConfigurationRecoveryPath && documents.Recovery is not null)
                     await saver.CompletePreparedAsync(documents, ct);
-                await store.ReplaceTagBindingsAsync(pending.Desktop, pending.FinalReference, pending.Candidate with { Reference = pending.FinalReference }, pending.OldFinalImageId, ct, excludeProject: key);
+                await store.ReplaceTagBindingsAsync(pending.Desktop, pending.FinalReference, pending.Candidate with { Reference = pending.FinalReference }, pending.OldFinalImageId, ct, activeProject: key);
                 await store.SaveAsync(key, store.Read(key)! with { PendingApply = null }, ct);
                 registry.RecordDockerImage(owner.Id, pending.DesiredBinding.Image);
                 registry.RecordComponentCheckpoint(owner.Id, component with { Phase = ComponentBuildPhase.Promoted });

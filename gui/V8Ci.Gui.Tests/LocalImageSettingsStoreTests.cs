@@ -217,9 +217,6 @@ public sealed class LocalImageSettingsStoreTests : IDisposable
         await store.ReplaceTagBindingsAsync(desktop, "local/app:tag", oldImage, oldId, default);
         Assert.NotNull(store.Read(projectA)!.PreviousImage);
 
-        await store.ReplaceTagBindingsAsync(desktop, "local/app:tag", newImage, oldId, default, excludeProject: projectF);
-        Assert.Equal(oldId, store.Read(projectF)!.Bindings.Single().Image.Id);
-
         await store.ReplaceTagBindingsAsync(desktop, "local/app:tag", newImage, oldId, default);
 
         var reopened = new LocalImageSettingsStore(Settings);
@@ -235,6 +232,12 @@ public sealed class LocalImageSettingsStoreTests : IDisposable
         Assert.Equal(oldId, reopened.Read(projectD)!.WorkingImage!.Image.Id);
         Assert.Equal(oldId, reopened.Read(projectE)!.WorkingImage!.Image.Id);
         Assert.Equal(newId, reopened.Read(projectF)!.Bindings.Single().Image.Id);
+
+        // Passing activeProject updates that pending project's bindings while preserving its PendingApply.
+        await store.ReplaceTagBindingsAsync(desktop, "local/app:tag", newImage, oldId, default, activeProject: projectE);
+        var updatedE = new LocalImageSettingsStore(Settings).Read(projectE)!;
+        Assert.Equal(newId, updatedE.WorkingImage!.Image.Id);
+        Assert.NotNull(updatedE.PendingApply);
     }
 
     [Fact]

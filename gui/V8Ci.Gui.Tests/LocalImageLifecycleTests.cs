@@ -203,6 +203,25 @@ public sealed class LocalImageLifecycleTests : IDisposable
         Assert.Equal("docker.io/" + target.FinalReference, otherSaved.WorkingImage!.Image.Reference);
     }
 
+    [Fact]
+    public async Task ApplyAsyncUpdatesOtherProfilesSharingSameTagInCurrentProjectAndRemovesOldImage()
+    {
+        var (target, built, docs, store, environment, probe) = await Setup();
+        var existing = store.Read(target.Project)!;
+        var serverBinding = existing.Bindings.Single();
+        var fileBinding = serverBinding with { Profile = "file" };
+        await store.SaveAsync(target.Project, existing with { WorkingImage = null, Bindings = [serverBinding, fileBinding] }, default);
+
+        var result = await new LocalImageApplication(store, registry!, Fixture, new SaveCoordinator(Path.Combine(root, "recovery")), probe)
+            .ApplyAsync(target, built, docs, environment, default);
+
+        Assert.True(result.Applied, result.Message);
+        var updated = store.Read(target.Project)!;
+        Assert.All(updated.Bindings, binding => Assert.Equal(built.Candidate!.Id, binding.Image.Id));
+        var client = new DockerClient(Fixture, target.Owner, probe);
+        await Assert.ThrowsAnyAsync<IOException>(() => client.InspectAsync(target.Desktop.Identity.Context, target.OldFinalImageId!, default));
+    }
+
     [Theory]
     [InlineData(LocalApplyPhase.Prepared,false,"sameTagReplaced")]
     [InlineData(LocalApplyPhase.Promoted,false,"sameTagReplaced")]
