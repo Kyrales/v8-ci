@@ -126,7 +126,7 @@ public sealed class LocalImageLifecycleTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ProjectBuildSelectsImageWithoutEditingYamlAndKeepsRollback(bool dirty)
+    public async Task ProjectBuildReplacesSameTagWithoutKeepingRollbackAndRemovesOldImage(bool dirty)
     {
         var(target,built,docs,store,environment,probe)=await Setup();
         var before=await File.ReadAllTextAsync(docs.ConfigurationPath);
@@ -141,29 +141,78 @@ public sealed class LocalImageLifecycleTests : IDisposable
         Assert.Equal(draft,docs.Get(docs.ConfigurationPath).Draft);
         var saved=store.Read(target.Project)!;
         Assert.Equal(built.Candidate!.Id,saved.WorkingImage!.Image.Id);
-        Assert.Equal(previous!.Image.Id,saved.PreviousImage!.Image.Reference);
+        Assert.Null(saved.PreviousImage);
+        var client = new DockerClient(Fixture, target.Owner, probe);
+        await Assert.ThrowsAnyAsync<IOException>(() => client.InspectAsync(target.Desktop.Identity.Context, target.OldFinalImageId!, default));
+    }
+
+    [Fact]
+    public async Task ProjectBuildWithDifferentTagKeepsPreviousWorkingImageForRollback()
+    {
+        var (target, built, docs, store, environment, probe) = await Setup();
+        var differentWorking = new LocalImageBinding(null, new DockerImage("local/other:tag", Id('e'), 1L,
+            target.Desktop.Identity.Context, target.Desktop.Identity.Endpoint, target.Desktop.Identity.Fingerprint), target.Desktop.EngineId);
+        await store.SaveAsync(target.Project, store.Read(target.Project)! with { WorkingImage = differentWorking }, default);
+        target = target with { ProjectSelection = true, OriginalBinding = differentWorking };
+        var result = await new LocalImageApplication(store, registry!, Fixture, new SaveCoordinator(Path.Combine(root, "recovery")), probe)
+            .ApplyAsync(target, built, docs, environment, default);
+        Assert.True(result.Applied, result.Message);
+        var saved = store.Read(target.Project)!;
+        Assert.Equal(built.Candidate!.Id, saved.WorkingImage!.Image.Id);
+        Assert.Equal(Id('e'), saved.PreviousImage!.Image.Reference);
+    }
+
+    [Fact]
+    public async Task ProjectBuildUpdatesOtherProjectSharingSameLocalTag()
+    {
+        var (target, built, docs, store, environment, probe) = await Setup();
+        var otherKey = new LocalProjectKey("other", Path.Combine(root, "other", "v8ci.yaml"));
+        var sharedAlias = new LocalImageBinding(null, new DockerImage("docker.io/" + target.FinalReference, target.OldFinalImageId!, 1L,
+            target.Desktop.Identity.Context, target.Desktop.Identity.Endpoint, target.Desktop.Identity.Fingerprint), target.Desktop.EngineId);
+        await store.SaveAsync(otherKey, new(new() { PlatformVersion = "8.5.4.2072" }, []) { WorkingImage = sharedAlias }, default);
+        var previous = store.Read(target.Project)!.WorkingImage;
+        target = target with { ProjectSelection = true, OriginalBinding = previous };
+        var result = await new LocalImageApplication(store, registry!, Fixture, new SaveCoordinator(Path.Combine(root, "recovery")), probe)
+            .ApplyAsync(target, built, docs, environment, default);
+        Assert.True(result.Applied, result.Message);
+        var otherSaved = store.Read(otherKey)!;
+        Assert.Equal(built.Candidate!.Id, otherSaved.WorkingImage!.Image.Id);
+        Assert.Equal("docker.io/" + target.FinalReference, otherSaved.WorkingImage!.Image.Reference);
     }
 
     [Theory]
-    [InlineData(LocalApplyPhase.Prepared,false)]
-    [InlineData(LocalApplyPhase.Promoted,false)]
-    [InlineData(LocalApplyPhase.Committed,false)]
-    [InlineData(LocalApplyPhase.Committed,true)]
-    [InlineData(LocalApplyPhase.Prepared,true)]
-    [InlineData(LocalApplyPhase.Promoted,true)]
-    public async Task ProjectSelectionRecoveryPreservesPreviousPair(LocalApplyPhase phase,bool foreignRecovery)
+    [InlineData(LocalApplyPhase.Prepared,false,"sameTagReplaced")]
+    [InlineData(LocalApplyPhase.Promoted,false,"sameTagReplaced")]
+    [InlineData(LocalApplyPhase.Committed,false,"sameTagReplaced")]
+    [InlineData(LocalApplyPhase.Committed,true,"sameTagReplaced")]
+    [InlineData(LocalApplyPhase.Committed,false,"sameTagUnrelatedOlder")]
+    [InlineData(LocalApplyPhase.Committed,false,"differentTag")]
+    [InlineData(LocalApplyPhase.Prepared,true,"differentTag")]
+    [InlineData(LocalApplyPhase.Promoted,true,"differentTag")]
+    public async Task ProjectSelectionRecoveryPreservesPreviousPair(LocalApplyPhase phase,bool foreignRecovery,string mode)
     {
         var(target,built,docs,store,environment,probe)=await Setup();
         var before=await File.ReadAllTextAsync(docs.ConfigurationPath);
-        var preferences=store.Read(target.Project)!;var old=preferences.WorkingImage!;
-        var older=old with{Image=old.Image with{Id=Id('e'),Reference="local/older:tag"}};
+        var preferences=store.Read(target.Project)!;
+        var old=mode=="differentTag"
+            ? preferences.WorkingImage! with { Image = preferences.WorkingImage!.Image with { Reference = "local/other:tag", Id = Id('f') } }
+            : preferences.WorkingImage!;
+        var older=mode=="sameTagReplaced"
+            ? LocalImageApplication.RollbackImage(old)
+            : old with{Image=old.Image with{Id=Id('e'),Reference="local/older:tag"}};
+        var expectedCommittedPrevious=mode switch
+        {
+            "sameTagReplaced" => null,
+            "sameTagUnrelatedOlder" => older,
+            _ => LocalImageApplication.RollbackImage(old)
+        };
         var desired=new V8Ci.Gui.Servers.LocalImageBinding(null,built.Candidate! with{Reference=target.FinalReference},target.Desktop.EngineId);
         if(phase>=LocalApplyPhase.Promoted)await LocalDockerCommand.RunAsync(Fixture,registry!,target.Owner,target.Desktop,["image","tag",Id('d'),target.FinalReference],default,probe);
         var checkpoint=new V8Ci.Gui.Servers.LocalApplyCheckpoint(target.Owner.Id,target.Project,target.Profile,target.Desktop,target.FinalReference,phase,
             built.Candidate!,target.OldFinalImageId,null,desired,target.Owner.FileHashes,target.Owner.ResourceKeys,null)
             {ProjectSelection=true,PreviousWorkingImage=old,PreviousProjectImage=older,DesiredConfigurationHash=await ReadinessService.HashAsync(docs.ConfigurationPath,default)};
         await store.SaveAsync(target.Project,preferences with{PendingApply=checkpoint,WorkingImage=phase==LocalApplyPhase.Committed?desired:old,
-            PreviousImage=phase==LocalApplyPhase.Committed?LocalImageApplication.RollbackImage(old):older},default);
+            PreviousImage=phase==LocalApplyPhase.Committed?expectedCommittedPrevious:older},default);
         using(var display=new V8Ci.Gui.Views.RunViewModel(docs,environment,localImages:store))
             Assert.Equal(phase==LocalApplyPhase.Committed?desired.Image.Reference:old.Image.Reference,display.RunImageReference);
         var saver=new SaveCoordinator(Path.Combine(root,"foreign-recovery"));string? foreign=null;
@@ -178,7 +227,7 @@ public sealed class LocalImageLifecycleTests : IDisposable
         Assert.False(result.Uncertain,result.Message);
         var restored=store.Read(target.Project)!;
         Assert.Equal(phase==LocalApplyPhase.Committed?desired:old,restored.WorkingImage);
-        Assert.Equal(phase==LocalApplyPhase.Committed?LocalImageApplication.RollbackImage(old):older,restored.PreviousImage);
+        Assert.Equal(phase==LocalApplyPhase.Committed?expectedCommittedPrevious:older,restored.PreviousImage);
         Assert.Equal(before,await File.ReadAllTextAsync(docs.ConfigurationPath));
         if(foreignRecovery){Assert.Equal(foreign,docs.RecoveryPath);Assert.NotNull(docs.Recovery);Assert.True(File.Exists(foreign));}
     }
