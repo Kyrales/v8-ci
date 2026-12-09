@@ -24,23 +24,53 @@ public sealed class LocalImageApplication
         {
             if (!built.Verified || built.Uncertain || built.Candidate is not { } image || built.FinalReference != target.FinalReference)
                 throw new IOException("Локальный образ ещё не проверен.");
-            RequireUnboundTarget(store.ProtectedBindings(), target.Desktop.EngineId, target.FinalReference, image.Id);
+            if (store.HasPendingTargetConflict(target.Desktop, target.FinalReference, target.Owner.Id))
+                throw new IOException("Итоговый тег уже изменяется другой операцией. Завершите её перед продолжением.");
+            RequireUnboundTarget(store.ProtectedBindings(includeSelections: false, includeRollback: false), target.Desktop.EngineId, target.FinalReference, image.Id);
             await EnsureDesktopAsync(target, ct);
             var client = new DockerClient(executable, target.Owner, probeEnvironment);
             if ((await client.FindTagAsync(target.Desktop.Identity.Context, target.FinalReference, ct))?.Id != target.OldFinalImageId ||
                 (await client.InspectAsync(target.Desktop.Identity.Context, image.Reference, ct)).Id != image.Id ||
                 !await ReadinessService.FilesMatchAsync(target.Owner, ct))
                 throw new IOException("Локальный тег или входы изменились во время сборки.");
+            if (registry.Active.SingleOrDefault(record => record.Id == target.Owner.Id)?.ComponentBuild is { } component)
+                registry.RecordComponentCheckpoint(target.Owner.Id, component with { Phase = ComponentBuildPhase.Promoting });
             changed = true;
             await LocalDockerCommand.RunAsync(executable, registry, target.Owner, target.Desktop,
                 ["image", "tag", image.Id, target.FinalReference], ct, probeEnvironment);
             await EnsureDesktopAsync(target, ct);
             if ((await client.InspectAsync(target.Desktop.Identity.Context, target.FinalReference, ct)).Id != image.Id)
                 throw new IOException("Итоговый локальный тег не подтверждён.");
+            await store.ReplaceTagBindingsAsync(target.Desktop, target.FinalReference, image with { Reference = target.FinalReference }, target.OldFinalImageId, ct);
+            await RemoveReplacedLocalImageAsync(target, target.OldFinalImageId, image.Id);
             return new(true, false, "Локальный образ готов; настройки запуска сохранены.");
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or TimeoutException)
         { return new(false, changed, error.Message); }
+    }
+
+    internal async Task RemoveReplacedLocalImageAsync(LocalBuildTarget target, string? oldImageId, string newImageId)
+    {
+        if (string.IsNullOrWhiteSpace(oldImageId) || oldImageId == newImageId) return;
+        if (store.ProtectedBindings(includeSelections: true, includeRollback: false).Any(binding =>
+            binding.EngineId == target.Desktop.EngineId &&
+            binding.Image.Endpoint == target.Desktop.Identity.Endpoint &&
+            binding.Image.Id == oldImageId))
+            return;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try
+        {
+            var count = await new DockerRuntime(executable, probeEnvironment).ProbeAsync(target.Owner,
+                ["--context", target.Desktop.Identity.Context, "image", "inspect", oldImageId, "--format", DockerRuntime.RepoTagsCountFormat], timeout.Token);
+            if (count.Trim() != "0") return;
+            await LocalDockerCommand.RunAsync(executable, registry, target.Owner, target.Desktop,
+                ["image", "rm", oldImageId], timeout.Token, probeEnvironment);
+            await store.ClearDeletedImageAsync(target.Desktop,
+                new DockerImage(oldImageId, oldImageId, 0, target.Desktop.Identity.Context, target.Desktop.Identity.Endpoint, target.Desktop.Identity.Fingerprint),
+                timeout.Token, imageIdRemoved: true);
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or TimeoutException or System.Text.Json.JsonException)
+        { }
     }
     private readonly LocalImageSettingsStore store;
     private readonly OperationRegistry registry;

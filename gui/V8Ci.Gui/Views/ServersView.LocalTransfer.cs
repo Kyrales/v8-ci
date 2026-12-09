@@ -109,6 +109,7 @@ public partial class ServersView
                 var application = new LocalImageApplication(Shell.LocalImages,Shell.Operations,DockerExecutable());
                 var applied = await application.SaveTagAsync(built.Target!,built,token);
                 if (!applied.Applied || applied.Uncertain) return applied;
+                _ = Dispatcher.BeginInvoke(() => { if (Shell.Documents == documents) Shell.Run?.ImageSelectionChanged(); });
                 var artifact = new LocalServerImageArtifact(built.BuildOperationId ?? owner.Id,desktop,
                     built.Candidate! with { Reference=target.FinalReference },built.Composition!,built.InputFingerprint!);
                 profile = UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with

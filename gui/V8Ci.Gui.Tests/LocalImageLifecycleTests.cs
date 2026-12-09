@@ -14,19 +14,114 @@ public sealed class LocalImageLifecycleTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task BuildForServerSavesOnlyUnboundLocalTagAndNeverChangesYamlOrBindings(bool bound)
+    public async Task BuildForServerReplacesBoundLocalTagUpdatesBindingsAndRemovesOldImage(bool bound)
     {
         var (target, built, docs, store, _, probe) = await Setup();
-        if (!bound) await store.SaveAsync(target.Project, store.Read(target.Project)! with { Bindings = [], WorkingImage = null }, default);
+        if (!bound) await store.SaveAsync(target.Project, store.Read(target.Project)! with { Bindings = [], WorkingImage = null, PreviousImage = null }, default);
+        else
+        {
+            var existing = store.Read(target.Project)!;
+            await store.SaveAsync(target.Project, existing with { PreviousImage = LocalImageApplication.RollbackImage(existing.WorkingImage) }, default);
+        }
         var before = await File.ReadAllBytesAsync(docs.ConfigurationPath);
-        var preferences = System.Text.Json.JsonSerializer.Serialize(store.Read(target.Project));
         var result = await new LocalImageApplication(store, registry!, Fixture, probeEnvironment: probe).SaveTagAsync(target, built, default);
-        if (bound) Assert.False(result.Applied); else Assert.True(result.Applied, result.Message);
+        Assert.True(result.Applied, result.Message);
         Assert.False(result.Uncertain);
         Assert.Equal(before, await File.ReadAllBytesAsync(docs.ConfigurationPath));
-        Assert.Equal(preferences, System.Text.Json.JsonSerializer.Serialize(store.Read(target.Project)));
-        var current = await new DockerClient(Fixture, target.Owner, probe).InspectAsync(target.Desktop.Identity.Context, target.FinalReference, default);
-        Assert.Equal(bound ? target.OldFinalImageId : built.Candidate!.Id, current.Id);
+        var client = new DockerClient(Fixture, target.Owner, probe);
+        var current = await client.InspectAsync(target.Desktop.Identity.Context, target.FinalReference, default);
+        Assert.Equal(built.Candidate!.Id, current.Id);
+        if (bound)
+        {
+            var updated = store.Read(target.Project)!;
+            Assert.Equal(built.Candidate!.Id, updated.WorkingImage!.Image.Id);
+            Assert.Equal(built.Candidate!.Id, updated.Bindings.Single().Image.Id);
+            Assert.Null(updated.PreviousImage);
+        }
+        await Assert.ThrowsAnyAsync<IOException>(() => client.InspectAsync(target.Desktop.Identity.Context, target.OldFinalImageId!, default));
+    }
+
+    [Fact]
+    public async Task BuildForServerBlocksWhenTargetTagHasActivePendingApply()
+    {
+        var (target, built, _, store, _, probe) = await Setup();
+        var otherKey = new LocalProjectKey("other", Path.Combine(root, "other", "v8ci.yaml"));
+        var pending = new LocalApplyCheckpoint(Guid.NewGuid(), otherKey, null, target.Desktop, target.FinalReference,
+            LocalApplyPhase.Prepared, built.Candidate!, null, null,
+            new LocalImageBinding(null, built.Candidate! with { Reference = target.FinalReference }, target.Desktop.EngineId),
+            new Dictionary<string, string?>(), [], null);
+        await store.SaveAsync(otherKey, new(new() { PlatformVersion = "8.5.4.2072" }, []) { PendingApply = pending }, default);
+        var result = await new LocalImageApplication(store, registry!, Fixture, probeEnvironment: probe).SaveTagAsync(target, built, default);
+        Assert.False(result.Applied);
+        Assert.False(result.Uncertain);
+        var client = new DockerClient(Fixture, target.Owner, probe);
+        Assert.Equal(target.OldFinalImageId, (await client.InspectAsync(target.Desktop.Identity.Context, target.FinalReference, default)).Id);
+    }
+
+    [Theory]
+    [InlineData("otherTag")]
+    [InlineData("idPinned")]
+    [InlineData("inUse")]
+    public async Task BuildForServerKeepsOldImageWhenStillTaggedOrPinnedByIdOrInUseByContainer(string mode)
+    {
+        var (target, built, _, store, _, probe) = await Setup();
+        var statePath = probe["V8CI_TEST_DOCKER_STATE"];
+        var state = JsonNode.Parse(await File.ReadAllTextAsync(statePath))!.AsObject();
+        var otherKey = new LocalProjectKey("other", Path.Combine(root, "other", "v8ci.yaml"));
+        var oldPinned = new LocalImageBinding(null, new DockerImage(target.OldFinalImageId!, target.OldFinalImageId!, 1L,
+            target.Desktop.Identity.Context, target.Desktop.Identity.Endpoint, target.Desktop.Identity.Fingerprint), target.Desktop.EngineId);
+        if (mode == "otherTag")
+        {
+            state["images"]!.AsArray().Add(new JsonObject { ["reference"] = "local/keep:manual", ["id"] = target.OldFinalImageId!, ["size"] = 1L, ["labels"] = new JsonObject() });
+            await File.WriteAllTextAsync(statePath, state.ToJsonString());
+        }
+        else if (mode == "idPinned")
+        {
+            await store.SaveAsync(otherKey, new(new() { PlatformVersion = "8.5.4.2072" }, []) { WorkingImage = oldPinned }, default);
+        }
+        else if (mode == "inUse")
+        {
+            state["imageContainer"] = true;
+            await File.WriteAllTextAsync(statePath, state.ToJsonString());
+            await store.SaveAsync(otherKey, new(new() { PlatformVersion = "8.5.4.2072" }, [])
+            { WorkingImage = oldPinned with { Image = oldPinned.Image with { Reference = "local/other:tag", Id = Id('e') } }, PreviousImage = oldPinned }, default);
+        }
+        var result = await new LocalImageApplication(store, registry!, Fixture, probeEnvironment: probe).SaveTagAsync(target, built, default);
+        Assert.True(result.Applied, result.Message);
+        Assert.False(result.Uncertain);
+        var client = new DockerClient(Fixture, target.Owner, probe);
+        Assert.Equal(target.OldFinalImageId, (await client.InspectAsync(target.Desktop.Identity.Context, target.OldFinalImageId!, default)).Id);
+        if (mode == "inUse") Assert.Equal(target.OldFinalImageId, store.Read(otherKey)!.PreviousImage!.Image.Id);
+    }
+
+    [Fact]
+    public async Task BuildForServerDoesNotDeleteImageWhenRebuiltIdMatchesOldId()
+    {
+        var (target, built, _, store, _, probe) = await Setup();
+        var sameIdTarget = target with { OldFinalImageId = built.Candidate!.Id };
+        await LocalDockerCommand.RunAsync(Fixture, registry!, target.Owner, target.Desktop, ["image", "tag", built.Candidate!.Id, target.FinalReference], default, probe);
+        var result = await new LocalImageApplication(store, registry!, Fixture, probeEnvironment: probe).SaveTagAsync(sameIdTarget, built, default);
+        Assert.True(result.Applied, result.Message);
+        Assert.False(result.Uncertain);
+        var client = new DockerClient(Fixture, target.Owner, probe);
+        Assert.Equal(built.Candidate!.Id, (await client.InspectAsync(target.Desktop.Identity.Context, built.Candidate!.Id, default)).Id);
+    }
+
+    [Fact]
+    public async Task BuildForServerClearsCrossProjectPreviousImageOnlyWhenOldImageDeleted()
+    {
+        var (target, built, _, store, _, probe) = await Setup();
+        var otherKey = new LocalProjectKey("other", Path.Combine(root, "other", "v8ci.yaml"));
+        var otherWorking = new LocalImageBinding(null, new DockerImage("local/other:tag", Id('e'), 1L,
+            target.Desktop.Identity.Context, target.Desktop.Identity.Endpoint, target.Desktop.Identity.Fingerprint), target.Desktop.EngineId);
+        var oldRollback = new LocalImageBinding(null, new DockerImage(target.OldFinalImageId!, target.OldFinalImageId!, 1L,
+            target.Desktop.Identity.Context, target.Desktop.Identity.Endpoint, target.Desktop.Identity.Fingerprint), target.Desktop.EngineId);
+        await store.SaveAsync(otherKey, new(new() { PlatformVersion = "8.5.4.2072" }, []) { WorkingImage = otherWorking, PreviousImage = oldRollback }, default);
+
+        var result = await new LocalImageApplication(store, registry!, Fixture, probeEnvironment: probe).SaveTagAsync(target, built, default);
+        Assert.True(result.Applied, result.Message);
+        Assert.Null(store.Read(otherKey)!.PreviousImage);
+        Assert.Equal(Id('e'), store.Read(otherKey)!.WorkingImage!.Image.Id);
     }
     [Theory]
     [InlineData(false)]
