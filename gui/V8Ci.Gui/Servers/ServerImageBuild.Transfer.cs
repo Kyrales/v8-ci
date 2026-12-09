@@ -322,6 +322,8 @@ public sealed partial class ServerImageBuild
             if [[ -n {{Quote(checkpoint.PreviousRemoteImageId??"")}} && $({{docker}} image inspect --format {{Quote("{{.Id}}")}} -- {{Quote(backup)}} 2>/dev/null || true) == {{Quote(checkpoint.PreviousRemoteImageId??"")}} ]]; then
               {{docker}} image rm --no-prune -- {{Quote(backup)}}
             fi
+            old={{Quote(checkpoint.RemoteTargetCaptured ? checkpoint.PreviousRemoteImageId ?? "" : "")}}; expected={{Quote(artifact.Image.Id)}}
+            {{OldImageRemovalScript(docker, "old", "expected", PinnedReplacementIds(profile, plan.Reference))}}
             rm -f -- "$op/promotion-started"
             """),TimeSpan.FromMinutes(2));
         if(cleanup.ExitCode!=0)throw new IOException("Не удалось завершить очистку временных тегов доставки.");

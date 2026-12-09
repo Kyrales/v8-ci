@@ -117,6 +117,57 @@ public sealed class LocalImageSettingsStore
         .Select(entry => Path.GetDirectoryName(entry.Key.ConfigurationPath) ?? entry.Key.ConfigurationPath)
         .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
+    internal bool HasPendingTargetConflict(LocalDesktopInfo desktop, string reference, Guid ownerOperationId)
+    {
+        var targetKey = DockerResourceIdentity.Key("local", reference);
+        return Load().State.Entries.Any(entry =>
+            entry.Value.PendingApply is { } pending &&
+            pending.OperationId != ownerOperationId &&
+            pending.Desktop.EngineId == desktop.EngineId &&
+            pending.Desktop.Identity.Endpoint == desktop.Identity.Endpoint &&
+            DockerResourceIdentity.Key("local", pending.FinalReference) == targetKey);
+    }
+
+    internal async Task ReplaceTagBindingsAsync(LocalDesktopInfo desktop, string reference, DockerImage replacement,
+        string? replacedImageId, CancellationToken ct, LocalProjectKey? activeProject = null)
+    {
+        Directory.CreateDirectory(directory);
+        await using var lease = await AcquireWriterAsync(ct).ConfigureAwait(false);
+        var loaded = Load();
+        var targetKey = DockerResourceIdentity.Key("local", reference);
+        var active = activeProject?.Canonical();
+        bool SameEngineAndTag(LocalImageBinding binding) =>
+            binding.EngineId == desktop.EngineId &&
+            binding.Image.Endpoint == desktop.Identity.Endpoint &&
+            DockerResourceIdentity.Key("local", binding.Image.Reference) == targetKey;
+        LocalImageBinding UpdateBinding(LocalImageBinding binding) =>
+            SameEngineAndTag(binding) ? binding with { Image = replacement with { Reference = binding.Image.Reference } } : binding;
+        var changed = false;
+        var entries = loaded.State.Entries.Select(entry =>
+        {
+            var isActive = active is not null && entry.Key.Canonical() == active;
+            if (entry.Value.PendingApply is not null && !isActive)
+                return entry;
+            var workingMatched = entry.Value.WorkingImage is { } currentWorking && SameEngineAndTag(currentWorking);
+            var working = entry.Value.WorkingImage is { } w ? UpdateBinding(w) : null;
+            var bindings = entry.Value.Bindings.Select(UpdateBinding).ToArray();
+            var clearPrevious = !isActive && replacedImageId != replacement.Id &&
+                entry.Value.PreviousImage is { } previous &&
+                previous.EngineId == desktop.EngineId &&
+                previous.Image.Endpoint == desktop.Identity.Endpoint &&
+                (DockerResourceIdentity.Key("local", previous.Image.Reference) == targetKey ||
+                    workingMatched && replacedImageId is not null && previous.Image.Id == replacedImageId);
+            var nextPrevious = clearPrevious ? null : entry.Value.PreviousImage;
+            if (working == entry.Value.WorkingImage &&
+                nextPrevious == entry.Value.PreviousImage &&
+                bindings.SequenceEqual(entry.Value.Bindings))
+                return entry;
+            changed = true;
+            return entry with { Value = Normalize(entry.Value with { WorkingImage = working, Bindings = bindings, PreviousImage = nextPrevious }) };
+        }).ToArray();
+        if (changed) await WriteAsync(new State(1, entries), loaded.Hash, ct).ConfigureAwait(false);
+    }
+
     internal async Task ClearDeletedImageAsync(LocalDesktopInfo desktop, DockerImage image, CancellationToken ct, bool imageIdRemoved = true)
     {
         Directory.CreateDirectory(directory);

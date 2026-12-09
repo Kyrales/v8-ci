@@ -109,6 +109,7 @@ public partial class ServersView
                 var application = new LocalImageApplication(Shell.LocalImages,Shell.Operations,DockerExecutable());
                 var applied = await application.SaveTagAsync(built.Target!,built,token);
                 if (!applied.Applied || applied.Uncertain) return applied;
+                _ = Dispatcher.BeginInvoke(() => { if (Shell.Documents == documents) Shell.Run?.ImageSelectionChanged(); });
                 var artifact = new LocalServerImageArtifact(built.BuildOperationId ?? owner.Id,desktop,
                     built.Candidate! with { Reference=target.FinalReference },built.Composition!,built.InputFingerprint!);
                 profile = UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with
@@ -221,8 +222,9 @@ public partial class ServersView
                     },new Progress<LocalBuildProgress>(session.Report),ct,
                         token=>LocalImageLayers.ReadAsync(artifact.Desktop,artifact.Image.Id,token));
                     var finalized=await FinalizeTransferredImageAsync(profile,session.ServerTransport!,key,checkpoint,imported,ct);
-                    // Verify and retry owned cleanup even when the first finalizer lost a cleanup acknowledgement.
-                    await service.ImportLocalAsync(checkpoint,(_,_,_)=>throw new IOException("Итоговый образ уже должен быть загружен."),null,ct);
+                    // Verify and retry owned cleanup using the latest profile snapshot so concurrent digest pins are respected.
+                    var latestProfile=store.Load(key).Single(item=>item.Id==profile.Id);
+                    await new ServerImageBuild(session.ServerTransport!,latestProfile).ImportLocalAsync(checkpoint,(_,_,_)=>throw new IOException("Итоговый образ уже должен быть загружен."),null,ct);
                     return finalized;
                 },ct);
                 await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);

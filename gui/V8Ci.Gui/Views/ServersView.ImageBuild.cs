@@ -733,9 +733,10 @@ public partial class ServersView
             await new GitLabMaintenance(provider,project,token,transport,MaintenanceLock(profile)).RecoverAsync(maintenance,Verify,ct);
         }
         if (pending is not null && nextConfirmed)
-            profile = profile with { WorkingImage = current!.Value,RollbackImage = SameImageTag(pending.PreviousReference,pending.NextReference)
-                    ? pending.PreviousReference[..pending.PreviousReference.LastIndexOf(':')]+"@"+pending.PreviousDigest : pending.PreviousReference,
-                RollbackImageId = pending.PreviousId,RollbackImageDigest = pending.PreviousDigest,ImageOperationId = null };
+            profile = SameImageTag(pending.PreviousReference, pending.NextReference)
+                ? profile with { WorkingImage = current!.Value, RollbackImage = null, RollbackImageId = null, RollbackImageDigest = null, ImageOperationId = null }
+                : profile with { WorkingImage = current!.Value, RollbackImage = pending.PreviousReference,
+                    RollbackImageId = pending.PreviousId, RollbackImageDigest = pending.PreviousDigest, ImageOperationId = null };
         SaveProfile(profile with { PendingMaintenance = null,PendingImageChange = null });
         inspection = await new ServerMaintenance(transport,profile.BinaryPath).InspectAsync(ct);
         ShowResult("Фактическое состояние проверено. Обслуживание завершено.");
