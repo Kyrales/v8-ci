@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace V8Ci.Gui.ProjectFiles;
 
-internal sealed record ProjectImageBinding(string Reference, string Id, bool Working);
+internal sealed record ProjectImageBinding(string Reference, string Id, bool Working, bool Confirmed = true);
 
 internal static class ProjectFilesImages
 {
@@ -20,7 +20,7 @@ internal static class ProjectFilesImages
                 var id = image.GetProperty("Id").GetString();
                 if (string.IsNullOrWhiteSpace(id)) continue;
                 var digests = Strings(image, "RepoDigests");
-                var owners = bindings.Where(pair => pair.Value.Any(binding => binding.Id == id || digests.Contains(binding.Id)))
+                var owners = bindings.Where(pair => pair.Value.Any(binding => binding.Confirmed && (binding.Id == id || digests.Contains(binding.Id))))
                     .Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
                 if (image.TryGetProperty("Config", out var config) && config.ValueKind == JsonValueKind.Object && config.TryGetProperty("Labels", out var metadata)
                     && metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty("v8-ci.project", out var label)
@@ -35,7 +35,7 @@ internal static class ProjectFilesImages
                 foreach (var reference in references)
                 {
                     var working = project == current && bindings.TryGetValue(current, out var projectBindings)
-                        && projectBindings.Any(binding => binding.Working && binding.Id == id && binding.Reference == reference);
+                        && projectBindings.Any(binding => binding.Working && (binding.Id == id || binding.Id.Length == 0) && binding.Reference == reference);
                     result.Add(new(reference, reference, ProjectFileKind.Image)
                     {
                         Owner = project, IsWorkingImage = working, IsUntaggedImage = tags.Length == 0,

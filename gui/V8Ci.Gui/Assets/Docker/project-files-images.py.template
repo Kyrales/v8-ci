@@ -44,6 +44,10 @@ else:
   try:
    row=json.loads(query(['image','inspect','--',value]))[0]
    if row['Id']!=value: raise ValueError('Image changed')
-   rows.append(row)
+   labels=(row.get('Config') or {}).get('Labels') or {}
+   projected={key:row.get(key) for key in ['Id','RepoTags','RepoDigests','Size','Created']}
+   projected['Metadata']={'LastTagTime':(row.get('Metadata') or {}).get('LastTagTime')}
+   projected['Config']={'Labels':{key:labels[key] for key in ['v8-ci.project','v8-ci.offline-recipe'] if isinstance(labels.get(key),str) and len(labels[key])<=256}}
+   rows.append(projected)
   except (ValueError,KeyError,IndexError,subprocess.SubprocessError): partial=True
  print(json.dumps(dict(EngineId=engine,Ids=p['Ids'],SharedIds=[],Images=rows,Partial=partial)))

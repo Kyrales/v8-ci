@@ -313,6 +313,57 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.Equal(250,Assert.Single(ProjectFilesTree.Build(last,false).Roots,node=>node.Kind==ProjectFileKind.Group).Bytes);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LocalArtifactOrOldDirectSelectionDoesNotProveRemoteEngineOwnership(bool direct)
+    {
+        var id="sha256:"+new string('a',64);const string reference="public/image:tag";
+        var artifact=new LocalServerImageArtifact(Guid.NewGuid(),new(new("desktop-linux","local-endpoint","fingerprint"),"local-engine","1"),
+            new(reference,id,100,"desktop-linux","local-endpoint","fingerprint"),new(),"fingerprint");
+        var profile=Profile with {LastLocalImage=direct?null:artifact,DirectImages=direct?new(){[ServerProjectProfiles.Key(Project)]=new(reference,id)}:[]};
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.Contains("docker-inspect"))throw new IOException();
+            using var payload=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            var list=payload.RootElement.GetProperty("Mode").GetString()=="list";
+            var rows=list?Array.Empty<object>():new object[]{new{Id=id,RepoTags=new[]{reference},Size=100}};
+            return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{EngineId="remote-engine",Ids=new[]{id},SharedIds=Array.Empty<string>(),Images=rows,Partial=false}),""));
+        });
+        ProjectFilesSnapshot? last=null;
+        await foreach(var snapshot in new ServerProjectFiles(profile,Project,ssh).ReadAsync(default))last=snapshot;
+        Assert.DoesNotContain(Flatten(last!.Roots),node=>node.Kind==ProjectFileKind.Image&&node.Path==reference);
+    }
+
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task RemoteDockerProbeProjectsMetadataBeforeCrossingSsh()
+    {
+        var source=V8Ci.Gui.Docker.DockerRecipeTemplate.Render("project-files-images.py",new Dictionary<string,string>(),false);
+        var harness="source="+JsonSerializer.Serialize(source)+"\n"+"""
+import base64,contextlib,io,json,subprocess,sys,types
+identity='sha256:'+'a'*64
+def run(args,**kwargs):
+ if 'info' in args: text='engine'
+ else: text=json.dumps([dict(Id=identity,RepoTags=['repo:tag'],RepoDigests=[],Size=100,Created='2026-01-01T00:00:00Z',Metadata={'LastTagTime':'2026-01-02T00:00:00Z'},Config={'Env':['PASSWORD=must-stay-remote'],'Labels':{'v8-ci.project':'known','unrelated.secret':'must-stay-remote'}},History=[{'CreatedBy':'sensitive-command'}])])
+ return types.SimpleNamespace(returncode=0,stdout=text,stderr='')
+subprocess.run=run
+sys.argv=['probe',base64.b64encode(json.dumps(dict(Mode='inspect',Ids=[identity],EngineId='engine',Config=None)).encode()).decode()]
+output=io.StringIO()
+with contextlib.redirect_stdout(output):exec(source,{'__name__':'__main__'})
+text=output.getvalue();rows=json.loads(text)['Images']
+assert len(rows)==1 and rows[0]['Size']==100
+assert rows[0]['Config']['Labels']['v8-ci.project']=='known'
+assert 'must-stay-remote' not in text and 'History' not in text and 'sensitive-command' not in text,text
+print('remote metadata projection verified')
+""";
+        using var process=Process.Start(new ProcessStartInfo("wsl.exe","-d Ubuntu --exec python3 -")
+        {RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,UseShellExecute=false,CreateNoWindow=true})!;
+        var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(harness);process.StandardInput.Close();await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(process.ExitCode==0,await error+await output);
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 

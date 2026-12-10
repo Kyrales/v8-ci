@@ -91,7 +91,7 @@ internal sealed class ServerProjectFiles
                 if (inputs.RunnerServerPath is { } runner) Add(runner, "Дистрибутив запуска");
             }
         }
-        roots.Add(new("Образы", null, ProjectFileKind.Images));
+        roots.Add(new("Образы", null, ProjectFileKind.Images) { Description = WorkingReference is null ? "Рабочий образ проекта не выбран" : "Проверяем рабочий образ проекта" });
         return new(owner, roots) { CleanupRules = Rules() };
     }
 
@@ -169,6 +169,7 @@ internal sealed class ServerProjectFiles
             return JsonSerializer.Deserialize<ImagesPackage>(result.Output, Json) ?? throw new IOException("Docker недоступен");
         }
         var catalog = await Read("list", [], null).ConfigureAwait(false);
+        var bindings = ImageBindings(catalog.EngineId);
         var nodes = new List<ProjectFileNode>();
         var partial = catalog.Partial;
         void PublishImages(ProjectFileMeasurement state)
@@ -177,7 +178,11 @@ internal sealed class ServerProjectFiles
             publish(current => current with
             {
                 Roots = current.Roots.Select(node => node.Kind == ProjectFileKind.Images
-                    ? node with { Children = ready, Measurement = state } : node).ToArray()
+                    ? node with { Children = ready, Measurement = state,
+                        Description = WorkingReference is null ? "Рабочий образ проекта не выбран"
+                            : ready.Any(image => image.IsWorkingImage) ? ""
+                            : state == ProjectFileMeasurement.Pending ? "Проверяем рабочий образ проекта"
+                            : "Выбранный рабочий образ отсутствует или его принадлежность не подтверждена" } : node).ToArray()
             });
         }
         PublishImages(ProjectFileMeasurement.Pending);
@@ -187,7 +192,7 @@ internal sealed class ServerProjectFiles
             {
                 var inspected = await Read("inspect", ids, catalog.EngineId).ConfigureAwait(false);
                 if (inspected.EngineId != catalog.EngineId) throw new IOException("Docker Engine изменился");
-                nodes.AddRange(ProjectFilesImages.Read(inspected.Images.GetRawText(), owner, ImageBindings(), ImageLabels(), catalog.SharedIds));
+                nodes.AddRange(ProjectFilesImages.Read(inspected.Images.GetRawText(), owner, bindings, ImageLabels(), catalog.SharedIds));
                 partial |= inspected.Partial;
                 PublishImages(ProjectFileMeasurement.Pending);
             }
@@ -196,17 +201,26 @@ internal sealed class ServerProjectFiles
         PublishImages(partial ? ProjectFileMeasurement.Partial : ProjectFileMeasurement.Complete);
     }
 
-    private IReadOnlyDictionary<string, IReadOnlyList<ProjectImageBinding>> ImageBindings()
+    private string? WorkingReference => ServerRunImages.Get(profile, project);
+
+    private IReadOnlyDictionary<string, IReadOnlyList<ProjectImageBinding>> ImageBindings(string engineId)
     {
         var result = new Dictionary<string, IReadOnlyList<ProjectImageBinding>>();
         foreach (var (key, saved) in projects)
         {
             var bindings = new List<ProjectImageBinding>();
+            var currentConfiguration = key == ServerProjectProfiles.Key(project);
             if (profile.DirectImages.TryGetValue(key, out var direct) && !string.IsNullOrEmpty(direct.Id))
-                bindings.Add(new(direct.Reference, direct.Id, string.IsNullOrEmpty(saved.CiProvider)));
-            if (saved.LastBuiltImage is { } built && saved.LastBuiltImageId is { } builtId) bindings.Add(new(built, builtId, saved.WorkingImage == built));
-            if (saved.RollbackImage is { } previous && (saved.RollbackImageId ?? saved.RollbackImageDigest) is { } previousId) bindings.Add(new(previous, previousId, false));
-            if (saved.LastLocalImage?.Image is { } local) bindings.Add(new(local.Reference, local.Id, saved.WorkingImage == local.Reference));
+                bindings.Add(new(direct.Reference, direct.Id, currentConfiguration && string.IsNullOrEmpty(saved.CiProvider), false));
+            if (saved.LastBuiltImage is { } built && saved.LastBuiltImageId is { } builtId)
+                bindings.Add(new(built, builtId, currentConfiguration && saved.WorkingImage == built, false));
+            if (saved.RollbackImage is { } previous && (saved.RollbackImageId ?? saved.RollbackImageDigest) is { } previousId)
+                bindings.Add(new(previous, previousId, false, false));
+            if (saved.LocalImageDelivery is { Stage: "delivered", DeliveredImage: { ImageId: { Length: > 0 } deliveredId } delivered, RemoteEngineId: { } deliveredEngine } checkpoint
+                && deliveredEngine == engineId && checkpoint.Matches(saved, checkpoint.Project))
+                bindings.Add(new(delivered.Reference, deliveredId, currentConfiguration && WorkingReference == delivered.Reference));
+            if (currentConfiguration && WorkingReference is { } reference && !bindings.Any(binding => binding.Reference == reference && binding.Working))
+                bindings.Add(new(reference, "", true, false));
             var projectOwner = ProjectId(key);
             result[projectOwner] = result.GetValueOrDefault(projectOwner, []).Concat(bindings).ToArray();
         }
