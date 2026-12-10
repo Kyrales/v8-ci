@@ -262,6 +262,14 @@ internal sealed class ServerProjectFiles
             if (response.ExitCode == 0)
             {
                 var text = JsonSerializer.Deserialize<string>(response.Output);
+                if (ServerProjectFilesTimers.DurableLockRoot(text) is { } locks)
+                {
+                    allowedRoots.Add(locks.TrimEnd('/'));
+                    var service = new ProjectFileNode("Общие блокировки CI", locks, ProjectFileKind.Directory)
+                    { Description = "Блокировки из политики v8-ci" };
+                    paths.Add(service);
+                    await publish(current => current with { Roots = WithInserted(current.Roots, service) });
+                }
                 foreach (var managed in ServerProjectFilesTimers.PolicyRoots(text))
                 {
                     allowedRoots.Add(managed.TrimEnd('/'));

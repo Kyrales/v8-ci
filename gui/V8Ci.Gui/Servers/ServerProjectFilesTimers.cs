@@ -71,4 +71,20 @@ internal static class ServerProjectFilesTimers
         catch (Exception error) when (error is YamlDotNet.Core.YamlException or InvalidCastException or KeyNotFoundException
             or InvalidOperationException or ArgumentException) { return []; }
     }
+
+    internal static string? DurableLockRoot(string? text)
+    {
+        if (text is null) return null;
+        try
+        {
+            var yaml = new YamlStream();
+            yaml.Load(new StringReader(text));
+            var root = (YamlMappingNode)yaml.Documents.Single().RootNode;
+            var continuation = (YamlMappingNode)root.Children[new YamlScalarNode("continuation")];
+            var path = ServerSsh.ValidateAbsolutePath(((YamlScalarNode)continuation.Children[new YamlScalarNode("durable_lock_root")]).Value ?? "");
+            return path == "/" ? null : path;
+        }
+        catch (Exception error) when (error is YamlDotNet.Core.YamlException or InvalidCastException or KeyNotFoundException
+            or InvalidOperationException or ArgumentException) { return null; }
+    }
 }

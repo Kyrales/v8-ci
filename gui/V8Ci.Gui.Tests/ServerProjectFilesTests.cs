@@ -457,6 +457,27 @@ with tempfile.TemporaryDirectory() as temp:
         }
     }
 
+    [Fact]
+    public async Task PolicyDurableLocksAreAddedAsMetadataOnlyServiceBranch()
+    {
+        var scanned=false;
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.StartsWith("# v8-ci-project-files-read",StringComparison.Ordinal))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            var data=json.RootElement;
+            if(data.GetProperty("Mode").GetString()=="policy")return Task.FromResult(new ServerCommandResult(0,
+                JsonSerializer.Serialize("continuation:\n  managed_state_roots: {primary: /data/ci}\n  durable_lock_root: /data/shared-locks\n"),""));
+            if(data.GetProperty("Mode").GetString()=="discover")return Task.FromResult(new ServerCommandResult(0,"{\"Nodes\":[],\"NextOffset\":null}",""));
+            if(data.GetProperty("Path").GetString()=="/data/shared-locks")scanned=data.GetProperty("Scan").GetBoolean();
+            throw new IOException();
+        });
+        ProjectFilesSnapshot? last=null;
+        await foreach(var snapshot in new ServerProjectFiles(Profile,Project,ssh).ReadAsync(default))last=snapshot;
+        Assert.Contains(Flatten(last!.Roots),node=>node.Path=="/data/shared-locks"&&node.Description.Contains("Блокировки"));
+        Assert.False(scanned);
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 
