@@ -37,19 +37,19 @@ public partial class ServersView
     }
     internal Button ProjectFilesButton(bool currentPc, Action open)
     {
-        var title = currentPc ? "Менеджер файлов на текущем ПК по проекту" : "Менеджер файлов на сервере по проекту";
-        var button = new Button { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0,4,0,10) };
+        var title = currentPc ? "Файлы проекта" : "Менеджер файлов на сервере по проекту";
+        var button = new Button { HorizontalAlignment = HorizontalAlignment.Left, Margin = currentPc ? new Thickness(0,0,8,4) : new Thickness(0,4,0,10) };
         var content = new StackPanel { Orientation = Orientation.Horizontal };
         var icon = new System.Windows.Shapes.Path
         {
-            Width = 28, Height = 24, Stretch = Stretch.Uniform, StrokeThickness = 1.5,
+            Width = currentPc ? 16 : 28, Height = currentPc ? 16 : 24, Stretch = Stretch.Uniform, StrokeThickness = 1.5,
             Data = Geometry.Parse(currentPc
-                ? "M1,3 H8 L10,5 H19 V13 H1 Z M5,13 V18 H10 M10,15 H27 V25 H10 Z M18,25 V28 M14,28 H23"
+                ? "M1,3 H6 L8,5 H15 V13 H1 Z"
                 : "M1,3 H8 L10,5 H19 V13 H1 Z M5,13 V18 H10 M11,15 H27 V21 H11 Z M11,23 H27 V29 H11 Z M14,18 H15 M14,26 H15")
         };
-        icon.SetResourceReference(Shape.StrokeProperty, "SuccessBrush");
+        icon.SetResourceReference(Shape.StrokeProperty, currentPc ? "TextBrush" : "SuccessBrush");
         content.Children.Add(icon);
-        content.Children.Add(new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(9,0,0,0) });
+        content.Children.Add(new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(currentPc ? 6 : 9,0,0,0) });
         button.Content = content;
         AutomationProperties.SetName(button, title);
         button.Click += (_, _) =>

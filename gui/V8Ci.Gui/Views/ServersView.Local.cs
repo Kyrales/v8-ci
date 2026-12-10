@@ -54,14 +54,13 @@ public partial class ServersView
                     Shell.Run?.ImageSelectionChanged();ShowResult("Предыдущий образ выбран для CI.");await ShowLocalCardAsync(ct);
                 },preferences.PendingApply is null&&Shell.Operations.CanUseProject(documents.Project)));
             ContentPanel.Children.Add(Row("Рабочий CI-образ", binding?.Image.Reference ?? (string.IsNullOrWhiteSpace(configuredImage)?"Образ для запуска не выбран":configuredImage), actions.ToArray()));
-            ContentPanel.Children.Add(ProjectFilesButton(true, OpenLocalProjectFiles));
             if (preferences.PendingApply is not null)
                 ContentPanel.Children.Add(Row("Незавершённое применение образа", "Проверьте состояние прежней операции перед новым запуском.", Button("Проверить результат", async () =>
                 {
                     var result = await new LocalImageApplication(Shell.LocalImages, Shell.Operations, DockerExecutable()).ReconcileAsync(key, documents, ct);
                     ShowResult(result.Message, !result.Uncertain); await ShowLocalCardAsync(ct);
                 })));
-            ContentPanel.Children.Add(Buttons(Button("История", () => { Shell.ReturnToLocal(); Shell.SelectedSection = 7; }),
+            ContentPanel.Children.Add(Buttons(ProjectFilesButton(true, OpenLocalProjectFiles), Button("История", () => { Shell.ReturnToLocal(); Shell.SelectedSection = 7; }),
                 Button("Запуск", () => { Shell.ReturnToLocal(); Shell.SelectedSection = 0; })));
         }
         catch (OperationCanceledException) { }
