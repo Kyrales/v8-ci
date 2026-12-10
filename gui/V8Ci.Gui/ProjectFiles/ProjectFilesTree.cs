@@ -36,7 +36,9 @@ public sealed record ProjectFileNode(string Name, string? Path, ProjectFileKind 
         ProjectFileCleanup.File => "Этот файл. " + CleanupRule, _ => "Автоочистка не подтверждена"
     };
     public string AccessibleLabel => Name + DescriptionSuffix + OtherProjectText + ". " + CleanupAccessibleLabel;
-    public string SizeText => Kind == ProjectFileKind.Images ? "" : ProjectFilesTree.FormatMeasurement(Bytes, Measurement);
+    public string SizeText => Kind == ProjectFileKind.Images ? "" : Measurement == ProjectFileMeasurement.Missing
+        ? Kind == ProjectFileKind.File ? "Файл отсутствует" : "Каталог отсутствует"
+        : ProjectFilesTree.FormatMeasurement(Bytes, Measurement);
     public string DateText => Kind == ProjectFileKind.Images ? "" : Modified?.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.GetCultureInfo("ru-RU"))
         ?? (Measurement == ProjectFileMeasurement.Pending ? "Проверяем…" : "—");
 }
@@ -122,6 +124,7 @@ public static class ProjectFilesTree
         foreach (var node in nodes)
         {
             if (node.Kind is ProjectFileKind.Image or ProjectFileKind.Images) continue;
+            if (node.Path is null && node.Measurement == ProjectFileMeasurement.Unknown) continue;
             if (node.Kind == ProjectFileKind.Group && node.Children.Count == 0) continue;
             if (node.Kind == ProjectFileKind.File || node.HasDirectMeasurement || node.Children.Count == 0)
                 yield return node;

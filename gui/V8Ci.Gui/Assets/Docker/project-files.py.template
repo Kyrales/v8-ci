@@ -173,7 +173,7 @@ def discover():
      except (OSError,ValueError,TypeError,AttributeError):
       if field=='identity': owners=[item['Owner'] for item in p['Projects'] if item['LegacyDirect']==path]
      if len(set(owners))!=1: continue
-     row=node(path,info,0);row['Owner']=owners[0];row['Description']='Операции сборки проекта' if field=='Scope' else 'Запуски проекта по SSH'
+     row=node(path,info,0);row['Owner']=owners[0];row['Description']='Исходные файлы для образа проекта' if field=='inputs' else 'Операции сборки проекта' if field=='Scope' else 'Запуски проекта по SSH'
      result.append(row)
     except OSError: continue
   finally: os.close(fd)

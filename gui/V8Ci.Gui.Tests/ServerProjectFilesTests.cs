@@ -23,8 +23,18 @@ public sealed class ServerProjectFilesTests
         Assert.Contains(nodes, node => node.Path == "/custom/state/direct");
         Assert.Contains(nodes, node => node.Path == "/srv/v8-ci/inputs/my project/base/base.dt");
         Assert.Contains(nodes, node => node.Path == "/srv/v8-ci/inputs/software/system" && node.Cleanup != ProjectFileCleanup.None);
+        Assert.Contains(nodes, node => node.Path == "/srv/v8-ci/locks/inputs.lock");
+        Assert.Contains(nodes, node => node.Path == "/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock");
         Assert.Equal(4, snapshot.CleanupRules.Count);
         Assert.Empty(ssh.Commands);
+    }
+
+    [Fact]
+    public void MissingBaseBindingHasExplicitUnknownNonCopyableRow()
+    {
+        var source=new ServerProjectFiles(Profile,Project,new FakeSsh((_,_)=>throw new IOException()));
+        Assert.Contains(Flatten(source.KnownPaths().Roots),node=>node.Description=="База для сборки образа"
+            &&node.Measurement==ProjectFileMeasurement.Unknown&&node.CopyValue is null);
     }
 
     [Fact]

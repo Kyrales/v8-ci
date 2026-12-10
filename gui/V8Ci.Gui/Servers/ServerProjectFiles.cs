@@ -51,12 +51,12 @@ internal sealed class ServerProjectFiles
         if (state != StorageRoot) roots.Add(new(state, state, ProjectFileKind.Directory));
         roots.Add(new("Отдельные пути", null, ProjectFileKind.Group));
         void Add(string path, string description, string? projectOwner = null, bool scan = false,
-            ProjectFileCleanup cleanup = ProjectFileCleanup.None, string rule = "")
+            ProjectFileCleanup cleanup = ProjectFileCleanup.None, string rule = "", ProjectFileKind? kind = null)
         {
             ServerSsh.ValidateAbsolutePath(path);
             var file = path == profile.BinaryPath || path == profile.PolicyPath || path.EndsWith(".dt", StringComparison.Ordinal)
                 || path.EndsWith(".1CD", StringComparison.OrdinalIgnoreCase) || path.EndsWith("/v8-runner", StringComparison.Ordinal);
-            var node = new ProjectFileNode(path.Split('/').Last(), path, file ? ProjectFileKind.File : ProjectFileKind.Directory)
+            var node = new ProjectFileNode(path.Split('/').Last(), path, kind ?? (file ? ProjectFileKind.File : ProjectFileKind.Directory))
             { Owner = projectOwner, Description = description, Cleanup = cleanup, CleanupRule = rule };
             Insert(roots, node);
             if (scan && !file) recursive.Add(path);
@@ -77,6 +77,9 @@ internal sealed class ServerProjectFiles
         Add(state + "/locks/direct", "Блокировки SSH-запусков", scan: true);
         Add(state + "/direct-locks", "Прежние блокировки SSH-запусков", scan: true);
         Add(StorageRoot + "/registry-client", "Клиентская конфигурация реестра, только метаданные");
+        foreach (var name in new[] { "inputs.lock", "system-inputs.lock", "software-manifest.lock", "layout.lock" })
+            Add(StorageRoot + "/locks/" + name, "Блокировка подготовки и публикации компонентов", kind: ProjectFileKind.File);
+        Add(StorageRoot + "/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock", "Блокировка обновления SonarScanner", kind: ProjectFileKind.File);
         Add(profile.BinaryPath, "Установленный v8-ci");
         Add(profile.PolicyPath, "Политика v8-ci");
         foreach (var (key, saved) in projects)
@@ -90,6 +93,13 @@ internal sealed class ServerProjectFiles
                     if (input.ExistingServerPath is { } path) Add(path, "Сохранённый дистрибутив", scan: false);
                 if (inputs.RunnerServerPath is { } runner) Add(runner, "Дистрибутив запуска");
             }
+        }
+        if (profile.ImageInputs?.Base.ExistingServerPath is null)
+        {
+            var unknown = new ProjectFileNode("База проекта", null, ProjectFileKind.File)
+            { Owner = owner, Description = "База для сборки образа", Measurement = ProjectFileMeasurement.Unknown };
+            roots[0] = roots[0] with { Children = roots[0].Children.Select(node => node.Path == StorageRoot + "/inputs"
+                ? node with { Children = node.Children.Append(unknown).ToArray() } : node).ToArray() };
         }
         roots.Add(new("Образы", null, ProjectFileKind.Images) { Description = WorkingReference is null ? "Рабочий образ проекта не выбран" : "Проверяем рабочий образ проекта" });
         return new(owner, roots) { CleanupRules = Rules() };
