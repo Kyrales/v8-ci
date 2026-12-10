@@ -22,14 +22,14 @@ internal static class ProjectFilesImages
                 var digests = Strings(image, "RepoDigests");
                 var owners = bindings.Where(pair => pair.Value.Any(binding => binding.Id == id || digests.Contains(binding.Id)))
                     .Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
-                if (image.TryGetProperty("Config", out var config) && config.TryGetProperty("Labels", out var metadata)
+                if (image.TryGetProperty("Config", out var config) && config.ValueKind == JsonValueKind.Object && config.TryGetProperty("Labels", out var metadata)
                     && metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty("v8-ci.project", out var label)
                     && label.GetString() is { } value && labels.TryGetValue(value, out var owner)) owners.Add(owner);
                 var shared = sharedIds.Contains(id);
                 if (!shared && owners.Count != 1) continue;
                 var project = shared ? null : owners.Single();
                 var created = Date(image, "Created");
-                var tagged = image.TryGetProperty("Metadata", out var tagging) ? Date(tagging, "LastTagTime") : null;
+                var tagged = image.TryGetProperty("Metadata", out var tagging) && tagging.ValueKind == JsonValueKind.Object ? Date(tagging, "LastTagTime") : null;
                 var tags = Strings(image, "RepoTags");
                 var references = tags.Length > 0 ? tags : digests.Length > 0 ? digests : [id];
                 foreach (var reference in references)

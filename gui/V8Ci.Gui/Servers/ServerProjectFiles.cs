@@ -120,16 +120,7 @@ internal sealed class ServerProjectFiles
         var tasks = new[]
         {
             Run(token => ReadFiles(snapshot, Publish, token)),
-            Run(async token =>
-            {
-                var command = "# v8-ci-project-files-docker-inspect\n" + DockerCommand + " image ls -aq --no-trunc | sort -u | xargs -r " + DockerCommand + " image inspect";
-                var response = await ssh.RunAsync(command, token, timeout: timeout).WaitAsync(token).ConfigureAwait(false);
-                if (response.ExitCode != 0) throw new IOException("Docker недоступен");
-                var imageJson = string.IsNullOrWhiteSpace(response.Output) ? "[]" : response.Output;
-                var images = ProjectFilesImages.Read(imageJson, owner, ImageBindings(), ImageLabels(), []);
-                Publish(current => current with { Roots = current.Roots.Select(node => node.Kind == ProjectFileKind.Images
-                    ? node with { Children = images, Measurement = ProjectFileMeasurement.Complete } : node).ToArray() });
-            }),
+            Run(token => ReadImages(Publish, token)),
             Run(async token =>
             {
                 var status = await ServerProjectFilesTimers.ReadAsync(ssh, profile, timeout, token).ConfigureAwait(false);
@@ -149,7 +140,45 @@ internal sealed class ServerProjectFiles
         };
     }
 
-    private string DockerCommand => profile.DockerConfigPath is { } path ? "docker --config " + ServerSsh.Quote(ServerSsh.ValidateAbsolutePath(path)) : "docker";
+    private sealed record ImagesPackage(string EngineId, string[] Ids, string[] SharedIds, JsonElement Images, bool Partial);
+
+    private async Task ReadImages(Action<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>> publish, CancellationToken ct)
+    {
+        var script = DockerRecipeTemplate.Render("project-files-images.py", new Dictionary<string, string>(), false);
+        async Task<ImagesPackage> Read(string mode, string[] ids, string? engine)
+        {
+            var payload = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new { Mode = mode, Ids = ids, EngineId = engine, Config = profile.DockerConfigPath }));
+            var result = await ssh.RunAsync("# v8-ci-project-files-docker-inspect\npython3 - " + ServerSsh.Quote(payload), ct, script, timeout).WaitAsync(ct).ConfigureAwait(false);
+            if (result.ExitCode != 0) throw new IOException("Docker недоступен");
+            return JsonSerializer.Deserialize<ImagesPackage>(result.Output, Json) ?? throw new IOException("Docker недоступен");
+        }
+        var catalog = await Read("list", [], null).ConfigureAwait(false);
+        var nodes = new List<ProjectFileNode>();
+        var partial = catalog.Partial;
+        void PublishImages(ProjectFileMeasurement state)
+        {
+            var ready = nodes.ToArray();
+            publish(current => current with
+            {
+                Roots = current.Roots.Select(node => node.Kind == ProjectFileKind.Images
+                    ? node with { Children = ready, Measurement = state } : node).ToArray()
+            });
+        }
+        PublishImages(ProjectFileMeasurement.Pending);
+        foreach (var ids in catalog.Ids.Chunk(16))
+        {
+            try
+            {
+                var inspected = await Read("inspect", ids, catalog.EngineId).ConfigureAwait(false);
+                if (inspected.EngineId != catalog.EngineId) throw new IOException("Docker Engine изменился");
+                nodes.AddRange(ProjectFilesImages.Read(inspected.Images.GetRawText(), owner, ImageBindings(), ImageLabels(), catalog.SharedIds));
+                partial |= inspected.Partial;
+                PublishImages(ProjectFileMeasurement.Pending);
+            }
+            catch (IOException) { partial = true; }
+        }
+        PublishImages(partial ? ProjectFileMeasurement.Partial : ProjectFileMeasurement.Complete);
+    }
 
     private IReadOnlyDictionary<string, IReadOnlyList<ProjectImageBinding>> ImageBindings()
     {

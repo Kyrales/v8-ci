@@ -32,7 +32,7 @@ public sealed class ServerProjectFilesTests
     {
         var wait = new TaskCompletionSource<ServerCommandResult>();
         var ssh = new FakeSsh((command, _) => command.Contains("docker-inspect")
-            ? Task.FromResult(new ServerCommandResult(0, "[]", ""))
+            ? Task.FromResult(new ServerCommandResult(0, "{\"EngineId\":\"engine\",\"Ids\":[],\"SharedIds\":[],\"Images\":[],\"Partial\":false}", ""))
             : wait.Task);
         var source = new ServerProjectFiles(Profile, Project, ssh, TimeSpan.FromMilliseconds(150));
         var results = new List<ProjectFilesSnapshot>();
@@ -135,6 +135,22 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.Contains("/ci-data", text);
         Assert.Contains("/custom/state/direct", text);
         Assert.DoesNotContain("/other-data", text);
+    }
+
+    [Fact]
+    public void SharedAndUntaggedImagesSurviveMissingConfigAndMalformedNeighbor()
+    {
+        const string data = """
+        [{"Id":"sha256:shared","RepoTags":["sonarsource/sonar-scanner-cli:latest"],"Config":null,"Size":50},
+         {"unexpected":true},
+         {"Id":"sha256:untagged","RepoTags":null,"Config":null,"Size":100}]
+        """;
+        var known = new Dictionary<string, IReadOnlyList<ProjectImageBinding>>
+        { ["current"] = [new("sha256:untagged", "sha256:untagged", false)] };
+        var nodes = ProjectFilesImages.Read(data, "current", known, new Dictionary<string,string>(), ["sha256:shared"]);
+        Assert.Equal(2, nodes.Count);
+        Assert.Contains(nodes, node => node.Owner is null && node.Path == "sonarsource/sonar-scanner-cli:latest");
+        Assert.Contains(nodes, node => node.IsUntaggedImage && node.CopyValue == "sha256:untagged");
     }
 
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
