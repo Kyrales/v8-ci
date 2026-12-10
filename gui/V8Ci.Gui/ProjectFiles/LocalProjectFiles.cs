@@ -25,6 +25,7 @@ internal sealed class LocalProjectFiles
     private readonly Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages;
     private readonly Func<Action<ProjectFileNode>, CancellationToken, Task>? readImageProgress;
     private readonly TimeSpan timeout;
+    private readonly TimeSpan? fileTimeout;
     private readonly Func<string, IEnumerable<string>> enumerate;
 
     internal LocalProjectFiles(LocalProjectFilesProject current, IReadOnlyList<LocalProjectFilesProject> others,
@@ -40,6 +41,7 @@ internal sealed class LocalProjectFiles
         this.readImages = readImages;
         this.readImageProgress = readImageProgress;
         this.timeout = timeout ?? TimeSpan.FromSeconds(45);
+        fileTimeout = timeout;
         this.enumerate = enumerate ?? Directory.EnumerateFileSystemEntries;
     }
 
@@ -55,8 +57,8 @@ internal sealed class LocalProjectFiles
 
     private static readonly string[] Rules =
     [
-        "1. Временные файлы операций. В cache\\temporary отдельные папки и файлы удаляет создавшая их операция при выходе, в том числе при обработанном сбое. Остатки оборванных операций без подтверждённого владельца показаны без отметки.",
-        "2. Управляемые дистрибутивы. В подтверждённых папках 01_AstraLinux–05_v8-runner прежние управляемые файлы удаляются после проверки и сохранения нового комплекта. Для 06_SonarScanner действует отдельная очистка временных файлов подготовки."
+        "1. Временные файлы удаляет создавшая их операция после завершения, включая обработанный сбой. Рабочие каталоги сборок Docker удаляются при подтверждённом результате. При неизвестном результате они сохраняются для проверки. Остатки прежних операций автоматически не очищаются.",
+        "2. Управляемые дистрибутивы. Прежние управляемые файлы удаляются после проверки и сохранения нового комплекта. Ниже перечислены только найденные пути; нажмите путь, чтобы скопировать его полностью."
     ];
 
     internal async IAsyncEnumerable<ProjectFilesSnapshot> ReadAsync([EnumeratorCancellation] CancellationToken ct)
@@ -64,10 +66,12 @@ internal sealed class LocalProjectFiles
         var snapshot = KnownPaths();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         stop.CancelAfter(timeout);
+        using var fileStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (fileTimeout is { } deadline) fileStop.CancelAfter(deadline);
         var channel = Channel.CreateUnbounded<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>>(new() { SingleReader = true });
-        async Task Run(Func<Task> action)
+        async Task Run(Func<Task> action, CancellationToken token)
         {
-            try { await action().WaitAsync(stop.Token).ConfigureAwait(false); }
+            try { await action().WaitAsync(token).ConfigureAwait(false); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or OperationCanceledException
                 or TimeoutException or JsonException or InvalidOperationException or ArgumentException) { }
         }
@@ -75,15 +79,15 @@ internal sealed class LocalProjectFiles
         {
             void ReadProjectAndPublish(LocalProjectFilesProject project)
             {
-                stop.Token.ThrowIfCancellationRequested();
+                fileStop.Token.ThrowIfCancellationRequested();
                 void Publish(ProjectFileNode root) => channel.Writer.TryWrite(value => value with
                 { Roots = value.Roots.Select(node => node.Owner == project.Project.Id ? root : node).ToArray() });
-                Publish(ReadProject(project, stop.Token, Publish));
+                Publish(ReadProject(project, fileStop.Token, Publish));
             }
             ReadProjectAndPublish(projects[0]);
             void PublishUser(ProjectFileNode user) => channel.Writer.TryWrite(value => value with
             { Roots = value.Roots.Select(node => node.Path == userRoot ? user : node).ToArray() });
-            PublishUser(Scan(userRoot, null, "Настройки текущего пользователя Windows", stop.Token, true, PublishUser));
+            PublishUser(Scan(userRoot, null, "Настройки текущего пользователя Windows", fileStop.Token, true, PublishUser));
             foreach (var project in projects.Skip(1)) ReadProjectAndPublish(project);
             foreach (var directory in distributionRoots)
             {
@@ -94,7 +98,7 @@ internal sealed class LocalProjectFiles
                 {
                     var path = Path.Combine(directory, component);
                     if (!Directory.Exists(path)) continue;
-                    components.Add(Scan(path, null, "Компоненты для сборки образа", stop.Token));
+                    components.Add(Scan(path, null, "Компоненты для сборки образа", fileStop.Token));
                 }
                 if (components.Count == 0) continue;
                 var root = new ProjectFileNode(directory, directory, ProjectFileKind.Directory)
@@ -103,7 +107,7 @@ internal sealed class LocalProjectFiles
                 { Roots = value.Roots.Where(node => node.Kind != ProjectFileKind.Images).Append(root)
                     .Concat(value.Roots.Where(node => node.Kind == ProjectFileKind.Images)).ToArray() });
             }
-        }, stop.Token));
+        }, fileStop.Token), fileStop.Token);
         var images = Run(async () =>
         {
             if (readImageProgress is not null)
@@ -116,16 +120,16 @@ internal sealed class LocalProjectFiles
             var result = await readImages(stop.Token).WaitAsync(stop.Token).ConfigureAwait(false);
             channel.Writer.TryWrite(value => value with { Roots = value.Roots.Select(node => node.Kind == ProjectFileKind.Images
                 ? node with { Children = result, Measurement = ProjectFileMeasurement.Complete } : node).ToArray() });
-        });
+        }, stop.Token);
         _ = Task.WhenAll(files, images).ContinueWith(_ => channel.Writer.TryComplete(), CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         await foreach (var update in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
         {
             snapshot = update(snapshot);
-            yield return snapshot;
+            yield return snapshot with { CleanupPaths = CleanupPaths(snapshot.Roots) };
         }
         ct.ThrowIfCancellationRequested();
-        yield return snapshot with { Roots = Finish(snapshot.Roots) };
+        yield return snapshot with { Roots = Finish(snapshot.Roots), CleanupPaths = CleanupPaths(snapshot.Roots) };
     }
 
     private ProjectFileNode ReadProject(LocalProjectFilesProject project, CancellationToken ct, Action<ProjectFileNode> progress)
@@ -229,9 +233,9 @@ internal sealed class LocalProjectFiles
         ct.ThrowIfCancellationRequested();
         var node = Metadata(path, owner, description, ProjectFileKind.Directory);
         if (node.Measurement != ProjectFileMeasurement.Complete || node.Kind != ProjectFileKind.Directory) return node;
-        // The protected store is represented by its folder only. Even entry names remain private.
+        // Only the aggregate metadata leaves the protected store; names and contents stay private.
         if (path.Equals(Path.Combine(userRoot, "security", "secrets"), StringComparison.OrdinalIgnoreCase))
-            return node with { Bytes = null, HasDirectMeasurement = true, Measurement = ProjectFileMeasurement.Unavailable };
+            return MeasureOpaque(node, ct);
         var children = new List<ProjectFileNode>();
         try
         {
@@ -263,6 +267,42 @@ internal sealed class LocalProjectFiles
         { return node with { Children = children, ChildrenComplete = false, Measurement = ProjectFileMeasurement.Unavailable }; }
     }
 
+    private ProjectFileNode MeasureOpaque(ProjectFileNode node, CancellationToken ct)
+    {
+        long bytes = 0;
+        var complete = true;
+        void Visit(string directory)
+        {
+            try
+            {
+                foreach (var path in enumerate(directory))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var entry = Metadata(path, null, "", ProjectFileKind.File);
+                    if (entry.Measurement != ProjectFileMeasurement.Complete) { complete = false; continue; }
+                    if (entry.Kind == ProjectFileKind.Directory) Visit(path);
+                    else bytes = checked(bytes + entry.Bytes!.Value);
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { complete = false; }
+        }
+        Visit(node.Path!);
+        return node with { Bytes = bytes, HasDirectMeasurement = true,
+            Measurement = complete ? ProjectFileMeasurement.Complete : ProjectFileMeasurement.Partial };
+    }
+
+    private IReadOnlyList<ProjectCleanupPath> CleanupPaths(IReadOnlyList<ProjectFileNode> roots)
+    {
+        IEnumerable<ProjectFileNode> All(IEnumerable<ProjectFileNode> nodes) => nodes.SelectMany(node => new[] { node }.Concat(All(node.Children)));
+        string Label(string path) => path.Equals(userRoot, StringComparison.OrdinalIgnoreCase) ? ".v8-ci"
+            : IsInside(path, userRoot) ? ".v8-ci\\" + Path.GetRelativePath(userRoot, path) : path;
+        return All(roots).Where(node => node.Path is not null && node.Measurement == ProjectFileMeasurement.Complete
+                && (node.Cleanup != ProjectFileCleanup.None || node.Path.Equals(Path.Combine(userRoot, "service", "workspaces", "docker-operations"), StringComparison.OrdinalIgnoreCase)))
+            .Select(node => new ProjectCleanupPath(Label(node.Path!), node.Path!, node.Cleanup != ProjectFileCleanup.None ? node.CleanupRule
+                : "Рабочие каталоги сборок Docker. После подтверждённого завершения удаляются; сохранённые остатки автоматически не очищаются."))
+            .DistinctBy(item => item.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
     private ProjectFileNode RecognizeCache(ProjectFileNode node)
     {
         if (!OfflineComponentCache.Components.Contains(node.Name)) return node;
@@ -279,7 +319,16 @@ internal sealed class LocalProjectFiles
                 || data.Retired.Any(string.IsNullOrEmpty)) return node;
             foreach (var file in data.Files.Concat(data.Derived))
                 _ = OfflineComponentCache.OwnedPath(node.Path!, file.RelativePath);
-            return node with { Cleanup = ProjectFileCleanup.Contents,
+            var owned = data.Files.Concat(data.Derived).Select(file => OfflineComponentCache.OwnedPath(node.Path!, file.RelativePath))
+                .Concat(data.Retired.Select(file => OfflineComponentCache.OwnedPath(node.Path!, file))).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            ProjectFileNode Mark(ProjectFileNode entry) => entry with
+            {
+                Children = entry.Children.Select(Mark).ToArray(),
+                Cleanup = entry.Kind == ProjectFileKind.File && owned.Contains(entry.Path!) ? ProjectFileCleanup.File : entry.Cleanup,
+                CleanupRule = entry.Kind == ProjectFileKind.File && owned.Contains(entry.Path!)
+                    ? "2. Прежний управляемый файл удаляется после проверки и сохранения нового комплекта" : entry.CleanupRule
+            };
+            return node with { Children = node.Children.Select(Mark).ToArray(), Cleanup = ProjectFileCleanup.Contents,
                 CleanupRule = "2. Прежние управляемые файлы удаляются после проверки и сохранения нового комплекта" };
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { return node; }
@@ -360,7 +409,14 @@ internal sealed class LocalProjectFiles
         "security" => "Политики и защищённое хранилище", "secrets" => "Защищённое хранилище, записи скрыты",
         "service" => "Служебные данные операций", "cache" => "Скачанные компоненты и временные файлы",
         "temporary" => "Временные файлы операций", "launches" => IsInside(path, Path.Combine(userRoot, "service")) ? "Записи о запусках" : "Прежние записи о запусках",
-        "image-files" => "Сохранённые служебные файлы образов", _ => "Пользовательские данные v8-ci"
+        "image-files" => "Сохранённые служебные файлы образов",
+        "workspaces" => "Рабочие каталоги подготовки и сборки",
+        "docker-operations" => "Контексты сборок Docker и подготовленные копии исходных файлов",
+        "context" => "Контекст сборки Docker", "payload" => "Подготовленная исходная база",
+        "Dockerfile" => "Инструкция сборки Docker-образа", "image-id.txt" => "Идентификатор собранного Docker-образа",
+        "downloads" => "Кеш загруженных дистрибутивов", "05_v8-runner" => "Дистрибутив запуска v8-runner",
+        ".v8-ci-manifest.json" => "Состав управляемого кеша",
+        _ => Path.GetExtension(path) == ".lock" ? "Файл блокировки совместного доступа" : ""
     };
     private static IReadOnlyList<ProjectFileNode> Finish(IReadOnlyList<ProjectFileNode> nodes) => nodes.Select(node => node with
     { Measurement = node.Measurement == ProjectFileMeasurement.Pending

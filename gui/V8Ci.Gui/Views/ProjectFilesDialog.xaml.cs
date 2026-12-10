@@ -84,6 +84,7 @@ public partial class ProjectFilesDialog : Window
         scroll?.ScrollToVerticalOffset(offset);
         TotalLabel.Text = "Суммарный размер файлов · " + ProjectFilesTree.FormatMeasurement(view.TotalBytes, view.Measurement);
         CleanupItems.ItemsSource = snapshot.CleanupRules;
+        CleanupPathItems.ItemsSource = snapshot.CleanupPaths;
         ContentsLegendLabel.Text = "Отдельные файлы внутри папки" + (snapshot.CleanupRules.Any(rule => rule.StartsWith("4.", StringComparison.Ordinal)) ? ", например system/" : "");
         NoticeLabel.Text = snapshot.Notice;
     }
@@ -115,6 +116,8 @@ public partial class ProjectFilesDialog : Window
                 if (focus) container.Focus();
                 return;
             }
+            container.IsExpanded = true;
+            container.UpdateLayout();
             RestoreSelection(container, selected, focus);
         }
     }
@@ -131,8 +134,7 @@ public partial class ProjectFilesDialog : Window
     {
         if (sender is not TreeViewItem { DataContext: ProjectFileNode node } item) return;
         var key = node.Path ?? node.Name;
-        item.IsExpanded = SearchBox.Text.Length > 0 || (expansion.TryGetValue(key, out var expanded)
-            ? expanded : node.Name is not ("service" or "security" or "preferences" or "cache" or "registry-client"));
+        item.IsExpanded = SearchBox.Text.Length > 0 || expansion.TryGetValue(key, out var expanded) && expanded;
     }
 
     private void RememberExpansion(object sender, RoutedEventArgs e)
@@ -167,11 +169,22 @@ public partial class ProjectFilesDialog : Window
         var copy = new MenuItem { Header = label };
         copy.Click += (_, _) =>
         {
-            try { copyText(node.CopyValue!); CopyStatus.Text = "Скопировано · " + node.CopyValue; }
-            catch (System.Runtime.InteropServices.COMException) { CopyStatus.Text = "Буфер обмена занят. Повторите копирование."; }
+            CopyPath(node.CopyValue!);
         };
         menu.Items.Add(copy);
         return true;
+    }
+
+    private void CopyCleanupPath(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Documents.Hyperlink { DataContext: ProjectCleanupPath path }) CopyPath(path.Path);
+        e.Handled = true;
+    }
+
+    private void CopyPath(string path)
+    {
+        try { copyText(path); CopyStatus.Text = "Скопировано · " + path; }
+        catch (System.Runtime.InteropServices.COMException) { CopyStatus.Text = "Буфер обмена занят. Повторите копирование."; }
     }
 
     private void TreeKeyDown(object sender, KeyEventArgs e)

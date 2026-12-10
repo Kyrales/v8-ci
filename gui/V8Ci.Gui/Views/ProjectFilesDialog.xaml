@@ -18,23 +18,23 @@
     <EventSetter Event="Collapsed" Handler="RememberExpansion"/>
     <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
     <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
-    <Setter Property="IsExpanded" Value="True"/>
+    <Setter Property="IsExpanded" Value="False"/>
     <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleLabel}"/>
     <Setter Property="Template">
      <Setter.Value>
       <ControlTemplate TargetType="TreeViewItem">
        <Grid>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="30"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <ToggleButton x:Name="Expand" IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}}"
-         Width="18" Height="24" Padding="0" Margin="0" Background="Transparent" BorderThickness="0" Foreground="{DynamicResource MutedBrush}"
+         Width="30" Height="30" FontSize="20" Padding="0" Margin="0" Background="Transparent" BorderThickness="0" Foreground="{DynamicResource MutedBrush}"
          Content="⌄" Focusable="False">
-         <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><TextBlock Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}" HorizontalAlignment="Center" VerticalAlignment="Center"/></ControlTemplate></ToggleButton.Template>
+         <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border Background="Transparent"><TextBlock Text="{TemplateBinding Content}" FontSize="{TemplateBinding FontSize}" Foreground="{TemplateBinding Foreground}" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border></ControlTemplate></ToggleButton.Template>
         </ToggleButton>
         <Border x:Name="RowBorder" Grid.Column="1" Background="Transparent" BorderBrush="Transparent" BorderThickness="3,0,0,0" Padding="4,5">
          <ContentPresenter ContentSource="Header" HorizontalAlignment="Stretch"/>
         </Border>
-        <ItemsPresenter x:Name="ChildrenPresenter" Grid.Row="1" Grid.ColumnSpan="2" Margin="20,0,0,0"/>
+        <ItemsPresenter x:Name="ChildrenPresenter" Grid.Row="1" Grid.ColumnSpan="2" Margin="30,0,0,0"/>
        </Grid>
        <ControlTemplate.Triggers>
         <Trigger Property="HasItems" Value="False"><Setter TargetName="Expand" Property="Visibility" Value="Hidden"/></Trigger>
@@ -105,7 +105,12 @@
   </WrapPanel>
   <Expander x:Name="CleanupExpander" Grid.Row="6" IsExpanded="False" Margin="0,0,0,12">
    <ScrollViewer MaxHeight="170" VerticalScrollBarVisibility="Auto">
-    <ItemsControl x:Name="CleanupItems" Margin="20,8,0,0"><ItemsControl.ItemTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,8"/></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+    <StackPanel Margin="20,8,0,0">
+     <ItemsControl x:Name="CleanupItems"><ItemsControl.ItemTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,8"/></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+     <ItemsControl x:Name="CleanupPathItems"><ItemsControl.ItemTemplate><DataTemplate>
+      <StackPanel Margin="0,0,0,8"><TextBlock TextWrapping="Wrap"><Hyperlink Click="CopyCleanupPath" ToolTip="{Binding Path}" Foreground="{DynamicResource AccentBrush}"><Run Text="{Binding Label, Mode=OneWay}"/></Hyperlink></TextBlock><TextBlock Text="{Binding Explanation}" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" FontSize="12"/></StackPanel>
+     </DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+    </StackPanel>
    </ScrollViewer>
   </Expander>
   <DockPanel Grid.Row="7">

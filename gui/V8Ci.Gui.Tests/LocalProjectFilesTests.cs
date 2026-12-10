@@ -67,6 +67,39 @@ public sealed class LocalProjectFilesTests : IDisposable
     }
 
     [Fact]
+    public async Task HiddenSecretStoreContributesExactSizeWithoutExposingEntries()
+    {
+        Write("repo/v8ci.yaml");
+        Write("user/.v8-ci/security/secrets/private-name", "secret");
+        var snapshot = await Read(Source());
+        var view = ProjectFilesTree.Build(snapshot, false);
+        var user = Assert.Single(view.Roots, node => node.Path == Path.GetFullPath(Path.Combine(root, "user/.v8-ci")));
+        Assert.Equal(6, user.Bytes);
+        Assert.Equal(ProjectFileMeasurement.Complete, user.Measurement);
+        Assert.DoesNotContain("private-name", System.Text.Json.JsonSerializer.Serialize(snapshot));
+    }
+
+    [Fact]
+    public async Task WorkspaceDescriptionsAreSpecificAndCleanupMentionsOnlyExistingPaths()
+    {
+        Write("repo/v8ci.yaml");
+        Write("user/.v8-ci/service/workspaces/docker-operations/old/context/Dockerfile");
+        var manifest = Write("user/.v8-ci/cache/downloads/05_v8-runner/.v8-ci-manifest.json",
+            "{\"Identity\":\"" + new string('a',64) + "\",\"Files\":[{\"RelativePath\":\"runner\"}],\"Derived\":[],\"Retired\":[]}");
+        Write("user/.v8-ci/cache/downloads/05_v8-runner/runner", "binary");
+        var snapshot = await Read(Source());
+        var nodes = All(snapshot.Roots).ToArray();
+        Assert.Contains(nodes, node => node.Name == "workspaces" && node.Description.Contains("Рабочие каталоги"));
+        Assert.Contains(nodes, node => node.Name == "docker-operations" && node.Description.Contains("Docker"));
+        Assert.DoesNotContain(nodes, node => node.Description == "Пользовательские данные v8-ci");
+        Assert.DoesNotContain(snapshot.CleanupRules, rule => rule.Contains("01_AstraLinux") || rule.Contains("06_SonarScanner"));
+        Assert.Contains(snapshot.CleanupPaths, item => item.Label == ".v8-ci\\cache\\downloads\\05_v8-runner\\runner"
+            && item.Path == Path.Combine(Path.GetDirectoryName(manifest)!, "runner"));
+        Assert.All(snapshot.CleanupPaths, item => Assert.True(File.Exists(item.Path) || Directory.Exists(item.Path)));
+        Assert.DoesNotContain(snapshot.CleanupPaths, item => item.Label.Contains("01_AstraLinux") || item.Label.Contains("06_SonarScanner"));
+    }
+
+    [Fact]
     public async Task UnresolvedRunnerPathStaysUnknownAndDoesNotEnumerateArbitraryFiles()
     {
         Write("repo/v8ci.yaml", "project: ${RUNNER_CONFIG}\n"); Write("repo/v8project.yaml", "tests: {}\n");
@@ -303,6 +336,22 @@ public sealed class LocalProjectFilesTests : IDisposable
             Assert.DoesNotContain(nodes,node=>node.Name=="params.json");
         }
         finally { Directory.Delete(junction);Directory.Delete(nested); }
+    }
+
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task ActualUserStoreHasExactAggregateWithoutExposingSecrets()
+    {
+        var store = Environment.GetEnvironmentVariable("V8CI_GUI_FILE_MANAGER_STORE") ?? throw new InvalidOperationException("Set user store path");
+        var config = Write("repo/v8ci.yaml");
+        var source = new LocalProjectFiles(new(new("current", Path.GetFullPath(Path.Combine(root, "repo"))), config), [], store, []);
+        var snapshot = await Read(source);
+        var user = Assert.Single(ProjectFilesTree.Build(snapshot, false).Roots, node => node.Path == Path.GetFullPath(store));
+        Assert.Equal(ProjectFileMeasurement.Complete, user.Measurement);
+        Assert.DoesNotContain(All(user.Children), node => node.Path is not null && node.Path.StartsWith(Path.Combine(store,"security","secrets") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+        Assert.All(snapshot.CleanupPaths, item => Assert.True(File.Exists(item.Path) || Directory.Exists(item.Path)));
+        Assert.DoesNotContain(snapshot.CleanupPaths, item => item.Label.Contains("01_AstraLinux") || item.Label.Contains("06_SonarScanner"));
+        Assert.True(user.Bytes > 0);
     }
 
     [Fact]

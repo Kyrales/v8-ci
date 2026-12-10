@@ -44,6 +44,7 @@ public sealed class LocalImageBuild
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
         string? workspace = null;
+        IDisposable? workspaceCleanup = null;
         var reserved = false; var uncertain = false; var verified = false;
         DockerImage? candidate = null;
         LocalApplyResult? applied = null;
@@ -62,6 +63,8 @@ public sealed class LocalImageBuild
                 throw new IOException("Итоговый тег изменился перед сборкой.");
             var reference = "v8-ci-current-pc:" + target.Owner.Id.ToString("N");
             workspace = ComponentImageRecipe.CreateWorkspace();
+            workspaceCleanup = Storage.TemporaryCleanup.Track(workspace, ProjectFiles.ProjectFileCleanup.Directory,
+                "1. Рабочий каталог сборки Docker удаляется после подтверждённого завершения; при неизвестном результате сохраняется для проверки");
             Stage("validate", "Проверка файлов на ПК");
             var hashes = target.Owner.FileHashes.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
             var sourcePaths = new[] { inputs.Base.LocalPath, inputs.Platform.LocalPath, inputs.Edt?.LocalPath }.OfType<string>()
@@ -187,6 +190,7 @@ public sealed class LocalImageBuild
         }
         finally
         {
+            workspaceCleanup?.Dispose();
             if (reserved) registry.FinishComponentOperation(target.Owner.Id, applied?.Applied == true && !uncertain ? 0 : 1, uncertain);
             if (!uncertain && workspace is not null)
                 await BuildContext.ClearPreparedAsync(workspace, registry.GetLockedPaths(), CancellationToken.None);

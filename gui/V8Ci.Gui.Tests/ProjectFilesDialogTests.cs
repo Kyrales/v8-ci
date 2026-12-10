@@ -23,6 +23,45 @@ public sealed class ProjectFilesDialogTests
     private static async IAsyncEnumerable<ProjectFilesSnapshot> Empty([EnumeratorCancellation] CancellationToken ct)
     { await Task.CompletedTask; ct.ThrowIfCancellationRequested(); yield break; }
 
+    [Fact]
+    public void FoldersStartCollapsedAndExpanderHasFullHitArea() => Sta.Run(() =>
+    {
+        var dialog = new ProjectFilesDialog("Менеджер файлов на текущем ПК по проекту", "project", Snapshot, Empty)
+            { Left = -20000, Top = -20000, ShowInTaskbar = false, ShowActivated = false };
+        try
+        {
+            dialog.Show(); dialog.UpdateLayout();
+            var tree = (TreeView)dialog.FindName("FilesTree");
+            var row = (TreeViewItem)tree.ItemContainerGenerator.ContainerFromIndex(0);
+            Assert.False(row.IsExpanded);
+            var toggle = (System.Windows.Controls.Primitives.ToggleButton)row.Template.FindName("Expand", row);
+            Assert.True(toggle.ActualWidth >= 28 && toggle.ActualHeight >= 28);
+            Assert.IsType<Border>(VisualTreeHelper.GetChild(toggle, 0));
+        }
+        finally { dialog.Close(); }
+    });
+
+    [Fact]
+    public void CleanupLinkDisplaysRelativePathAndCopiesAbsolutePath() => Sta.Run(() =>
+    {
+        const string relative = ".v8-ci\\cache\\downloads\\05_v8-runner\\runner";
+        const string absolute = "C:\\Users\\Example\\.v8-ci\\cache\\downloads\\05_v8-runner\\runner";
+        string? copied = null;
+        var dialog = new ProjectFilesDialog("Менеджер файлов на текущем ПК по проекту", "project",
+            Snapshot with { CleanupPaths = [new(relative, absolute, "Удаляется после замены комплекта")] }, Empty, copyText: text => copied = text)
+            { Left = -20000, Top = -20000, ShowInTaskbar = false, ShowActivated = false };
+        try
+        {
+            ((Expander)dialog.FindName("CleanupExpander")).IsExpanded = true;
+            dialog.Show(); dialog.UpdateLayout();
+            var link = Assert.Single(Walk(dialog).OfType<TextBlock>().SelectMany(text => text.Inlines.OfType<System.Windows.Documents.Hyperlink>()));
+            Assert.Equal(relative, Assert.Single(link.Inlines.OfType<System.Windows.Documents.Run>()).Text);
+            link.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
+            Assert.Equal(absolute, copied);
+        }
+        finally { dialog.Close(); }
+    });
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -75,6 +114,7 @@ public sealed class ProjectFilesDialogTests
             var load=dialog.LoadSnapshotAsync();dialog.Show();dialog.UpdateLayout();
             var tree=(TreeView)dialog.FindName("FilesTree");
             var parent=(TreeViewItem)tree.ItemContainerGenerator.ContainerFromIndex(0);
+            parent.IsExpanded=true;dialog.UpdateLayout();
             var row=(TreeViewItem)parent.ItemContainerGenerator.ContainerFromIndex(0);row.IsSelected=true;
             release.SetResult();await load;dialog.UpdateLayout();
             Assert.Equal("/srv/file",(tree.SelectedItem as ProjectFileNode)?.Path);

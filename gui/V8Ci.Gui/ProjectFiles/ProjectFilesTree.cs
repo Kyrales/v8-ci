@@ -46,8 +46,11 @@ public sealed record ProjectFileNode(string Name, string? Path, ProjectFileKind 
 public sealed record ProjectFilesSnapshot(string CurrentProject, IReadOnlyList<ProjectFileNode> Roots)
 {
     public IReadOnlyList<string> CleanupRules { get; init; } = [];
+    public IReadOnlyList<ProjectCleanupPath> CleanupPaths { get; init; } = [];
     public string Notice { get; init; } = "";
 }
+
+public sealed record ProjectCleanupPath(string Label, string Path, string Explanation);
 
 public sealed record ProjectFilesView(IReadOnlyList<ProjectFileNode> Roots, long? TotalBytes, ProjectFileMeasurement Measurement);
 
