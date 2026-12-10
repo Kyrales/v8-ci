@@ -1,4 +1,4 @@
-import base64,datetime,json,os,pathlib,stat,sys
+import base64,datetime,json,os,pathlib,re,stat,sys
 p=json.loads(base64.b64decode(sys.argv[1]))
 mounts=set()
 with open('/proc/self/mountinfo',encoding='utf-8') as stream:
@@ -33,6 +33,36 @@ def node(path,info=None,state=1):
  return dict(Name=path.rsplit('/',1)[-1],Path=path,Kind=0 if directory else 1,Measurement=state,
   Bytes=info.st_size if regular and state==1 else None,
   Modified=datetime.datetime.fromtimestamp(info.st_mtime,datetime.timezone.utc).isoformat() if info else None)
+
+def decorate(row):
+ path=row['Path'];name=row['Name'];folder=str(pathlib.PurePosixPath(path).parent)
+ meanings={'build.log':'Журнал сборки образа','load.log':'Журнал загрузки образа','scanner.log':'Журнал SonarScanner',
+  'status':'Состояние операции','finished-at':'Время завершения операции','operation.json':'Идентификатор и принадлежность операции',
+  '.project.json':'Принадлежность проекта','scanner.tar':'Временный архив SonarScanner','context':'Временный контекст сборки'}
+ row['Description']=meanings.get(name,'')
+ if row['Measurement']==3: return row
+ try:
+  if path.startswith('/srv/v8-ci/offline-cache/files/') and re.fullmatch(r'[0-9a-f]{64}(?:\.manifest(?:\.[0-9a-f]{32})?|\.[0-9a-f]{32}\.partial)?',name):
+   row['Cleanup']=3;row['CleanupRule']='2. Управляемая запись прежнего кеша, очищается при штатном обслуживании без активных потребителей'
+  operation=pathlib.PurePosixPath(folder)
+  scanner_attempt=re.fullmatch(r'scanner-[0-9a-f]{32}',operation.name)
+  if scanner_attempt: operation=operation.parent
+  if not str(operation).startswith('/srv/v8-ci/ci-image-builds/'): return row
+  try: recognized=record(str(operation/'operation.json')).get('Version')==1
+  except (OSError,ValueError,TypeError,AttributeError): recognized=re.fullmatch(r'[0-9a-f]{32}',operation.name) is not None
+  if not recognized: return row
+  state=text_record(str(operation/'status')).split('\t',1)[0]
+  if state not in ['staging','running','failed','succeeded','ready']: return row
+  if (not scanner_attempt and name=='scanner.tar') or (scanner_attempt and (name in ['scanner.tar','scanner.py','scanner.json','scanner-installed.json','scanner-installed.json.tmp'] or re.fullmatch(r'scanner\.tar\.[0-9a-f]{32}\.partial',name))):
+   row['Cleanup']=3;row['CleanupRule']='2. Временный файл SonarScanner, очищается при штатном обслуживании завершённых операций'
+  elif not scanner_attempt and name in ['context','builder','runner-out','overlay','system']:
+   try:
+    fd=open_physical(str(operation/'import.json'));os.close(fd);imported=True
+   except FileNotFoundError: imported=False
+   if not imported:
+    row['Cleanup']=1;row['CleanupRule']='2. Временная папка операции, очищается при штатном обслуживании после завершения или прекращения активности'
+ except (OSError,ValueError,TypeError,AttributeError): pass
+ return row
 
 def text_record(path):
  with os.fdopen(open_physical(path),'r',encoding='utf-8') as stream:
@@ -85,7 +115,7 @@ def metadata():
  try:
   info=os.fstat(fd)
   if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode): return dict(Nodes=[node(path,state=3)],NextOffset=None)
-  row=node(path,info)
+  row=decorate(node(path,info))
   children=[];next_offset=None
   if stat.S_ISDIR(info.st_mode) and p['Scan']:
    # Each response is bounded independently. Completed packages survive a later SSH failure.
@@ -95,7 +125,7 @@ def metadata():
     try:
      entry=os.stat(name,dir_fd=fd,follow_symlinks=False)
      safe=stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)
-     children.append(node(child,entry,1 if safe and child not in mounts else 3))
+     children.append(decorate(node(child,entry,1 if safe and child not in mounts else 3)))
     except OSError: children.append(node(child,state=3))
    if offset+128<len(names): next_offset=offset+128
    if not names: row['Bytes']=0
