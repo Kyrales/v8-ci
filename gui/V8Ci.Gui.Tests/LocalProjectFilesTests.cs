@@ -1,0 +1,85 @@
+using System.IO;
+using V8Ci.Gui.ProjectFiles;
+using V8Ci.Gui.Projects;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class LocalProjectFilesTests : IDisposable
+{
+    private readonly string root = Path.Combine(Path.GetTempPath(), "v8-ci-file-manager-" + Guid.NewGuid().ToString("N"));
+    public LocalProjectFilesTests() => Directory.CreateDirectory(root);
+    private string Write(string relative, string text = "")
+    {
+        var path = Path.Combine(root, relative); Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, text); return path;
+    }
+    private LocalProjectFiles Source(Func<CancellationToken,Task<IReadOnlyList<ProjectFileNode>>>? docker = null, TimeSpan? timeout = null)
+        => new(new LocalProjectFilesProject(new ProjectIdentity("current", Path.GetFullPath(Path.Combine(root, "repo"))), Path.GetFullPath(Path.Combine(root, "repo/v8ci.yaml"))), [],
+            Path.GetFullPath(Path.Combine(root, "user/.v8-ci")), [], docker, timeout);
+    private static IEnumerable<ProjectFileNode> All(IEnumerable<ProjectFileNode> nodes) => nodes.SelectMany(node => new[] { node }.Concat(All(node.Children)));
+    private static async Task<ProjectFilesSnapshot> Read(LocalProjectFiles source)
+    { var last = source.KnownPaths(); await foreach (var snapshot in source.ReadAsync(default)) last = snapshot; return last; }
+
+    [Fact]
+    public async Task ConfigurationsAcrossProfilesExternalFilesAndBuildAreReadWithoutWriting()
+    {
+        Write("repo/v8ci.yaml", "project: v8project.yaml\nprofiles:\n  alternate:\n    project: configs/alternate.yaml\nsonar:\n  properties_file: sonar-project.properties\n");
+        Write("repo/v8project.yaml", "tests:\n  va:\n    params_path: tools/VAParams.json\n");
+        Write("repo/configs/alternate.yaml", "tests:\n  va:\n    params_path: ../../outside/params.json\n  yaxunit:\n    timeouts: {}\n");
+        Write("repo/configs/v8project.local.yaml", "infobases: {}\n");
+        Write("repo/tools/VAParams.json", "{}"); Write("outside/params.json", "{}"); Write("outside/unrelated.json", "private");
+        Write("repo/sonar-project.properties"); Write("repo/unused.yaml"); Write("repo/source.bsl"); Write("repo/.env", "SECRET=hidden");
+        Write("repo/.v8-ci/gui/docker.json", "{}"); Write("repo/build/hidden.bin", new string('a', 12345));
+        var before = Directory.GetFiles(root, "*", SearchOption.AllDirectories).ToDictionary(path => path, File.ReadAllText);
+        var snapshot = await Read(Source());
+        var nodes = All(snapshot.Roots).ToArray();
+        Assert.Contains(nodes, node => node.Path == Path.GetFullPath(Path.Combine(root, "repo/configs/alternate.yaml")));
+        Assert.Contains(nodes, node => node.Path == Path.GetFullPath(Path.Combine(root, "repo/configs/v8project.local.yaml")));
+        Assert.Contains(nodes, node => node.Path == Path.GetFullPath(Path.Combine(root, "repo/tools/VAParams.json")));
+        Assert.Contains(nodes, node => node.Path == Path.GetFullPath(Path.Combine(root, "outside/params.json")));
+        Assert.DoesNotContain(nodes, node => node.Path?.EndsWith("unused.yaml") == true || node.Path?.EndsWith("source.bsl") == true || node.Path?.EndsWith("unrelated.json") == true);
+        var build = Assert.Single(nodes, node => node.Path == Path.GetFullPath(Path.Combine(root, "repo/build")));
+        Assert.Equal(12345, ProjectFilesTree.Build(new("current", [build]), false).TotalBytes);
+        Assert.DoesNotContain("SECRET=hidden", System.Text.Json.JsonSerializer.Serialize(snapshot));
+        Assert.Equal(before.Keys.Order(), Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order());
+        Assert.All(before, pair => Assert.Equal(pair.Value, File.ReadAllText(pair.Key)));
+    }
+
+    [Fact]
+    public async Task UserStoreKeepsDescriptionsAndHidesSecretEntriesWhileDockerIsUnavailable()
+    {
+        Write("repo/v8ci.yaml", "project: missing.yaml\n");
+        Write("user/.v8-ci/projects.json", "[]"); Write("user/.v8-ci/security/secrets/private-name", "secret");
+        Write("user/.v8-ci/cache/temporary/unowned-file", "residue");
+        var snapshot = await Read(Source(_ => throw new IOException("Docker offline")));
+        var nodes = All(snapshot.Roots).ToArray();
+        Assert.Contains(nodes, node => node.Name == "projects.json" && node.Description.Length > 0);
+        Assert.Contains(nodes, node => node.Path == Path.GetFullPath(Path.Combine(root, "user/.v8-ci/security/secrets")));
+        Assert.DoesNotContain(nodes, node => node.Name == "private-name");
+        Assert.Contains(nodes, node => node.Name == "unowned-file" && node.Cleanup == ProjectFileCleanup.None);
+        Assert.Contains(nodes, node => node.Name == "build" && node.Measurement == ProjectFileMeasurement.Missing);
+        Assert.Contains(snapshot.Roots, node => node.Kind == ProjectFileKind.Images && node.Measurement == ProjectFileMeasurement.Unavailable);
+        Assert.False(Directory.Exists(Path.GetFullPath(Path.Combine(root, "repo/build"))));
+        Assert.Equal(2, snapshot.CleanupRules.Count);
+    }
+
+    [Fact]
+    public async Task UnresolvedRunnerPathStaysUnknownAndDoesNotEnumerateArbitraryFiles()
+    {
+        Write("repo/v8ci.yaml", "project: ${RUNNER_CONFIG}\n"); Write("repo/v8project.yaml", "tests: {}\n");
+        var nodes = All((await Read(Source())).Roots).ToArray();
+        Assert.Contains(nodes, node => node.Measurement == ProjectFileMeasurement.Unknown && node.Description.Contains("runner"));
+        Assert.DoesNotContain(nodes, node => node.Name == "v8project.yaml");
+    }
+
+    [Fact]
+    public async Task DeadlineEndsWaitingForNonCooperativeDocker()
+    {
+        Write("repo/v8ci.yaml", "project: v8project.yaml\n");
+        var blocked = new TaskCompletionSource<IReadOnlyList<ProjectFileNode>>();
+        var result = await Read(Source(_ => blocked.Task, TimeSpan.FromMilliseconds(100))).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Contains(result.Roots, node => node.Kind == ProjectFileKind.Images && node.Measurement == ProjectFileMeasurement.Unavailable);
+        blocked.SetResult([]);
+    }
+
+    public void Dispose() => Directory.Delete(root, true);
+}

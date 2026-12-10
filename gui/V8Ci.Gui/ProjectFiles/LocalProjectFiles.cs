@@ -1,0 +1,350 @@
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading.Channels;
+using V8Ci.Gui.Projects;
+using V8Ci.Gui.Docker;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Servers;
+using YamlDotNet.RepresentationModel;
+
+namespace V8Ci.Gui.ProjectFiles;
+
+internal sealed record LocalProjectFilesProject(ProjectIdentity Project, string ConfigurationPath);
+
+internal sealed class LocalProjectFiles
+{
+    private readonly LocalProjectFilesProject current;
+    private readonly LocalProjectFilesProject[] projects;
+    private readonly string userRoot;
+    private readonly string[] distributionRoots;
+    private readonly Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages;
+    private readonly TimeSpan timeout;
+
+    internal LocalProjectFiles(LocalProjectFilesProject current, IReadOnlyList<LocalProjectFilesProject> others,
+        string userRoot, IReadOnlyList<string> distributionRoots,
+        Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages = null, TimeSpan? timeout = null)
+    {
+        this.current = current;
+        projects = new[] { current }.Concat(others.Where(other => other.Project.Id != current.Project.Id)).ToArray();
+        this.userRoot = Path.GetFullPath(userRoot);
+        this.distributionRoots = distributionRoots.Where(path => !string.IsNullOrWhiteSpace(path)).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        this.readImages = readImages;
+        this.timeout = timeout ?? TimeSpan.FromSeconds(45);
+    }
+
+    internal ProjectFilesSnapshot KnownPaths() => new(current.Project.Id,
+        projects.Select(project => ProjectNode(project, [
+            new("build", Path.Combine(project.Project.RepositoryPath, "build"), ProjectFileKind.Directory) { Description = "Результаты сборок и запусков" },
+            new(Path.GetFileName(project.ConfigurationPath), project.ConfigurationPath, ProjectFileKind.File) { Description = "Настройки v8-ci" }
+        ])).Concat(new[]
+        {
+            new ProjectFileNode(userRoot, userRoot, ProjectFileKind.Directory) { Description = "Настройки текущего пользователя Windows" },
+            new ProjectFileNode("Образы", null, ProjectFileKind.Images)
+        }).ToArray()) { CleanupRules = Rules };
+
+    private static readonly string[] Rules =
+    [
+        "1. Временные файлы операций. В cache\\temporary отдельные папки и файлы удаляет создавшая их операция при выходе, в том числе при обработанном сбое. Остатки оборванных операций без подтверждённого владельца показаны без отметки.",
+        "2. Управляемые дистрибутивы. В подтверждённых папках 01_AstraLinux–05_v8-runner прежние управляемые файлы удаляются после проверки и сохранения нового комплекта. Для 06_SonarScanner действует отдельная очистка временных файлов подготовки."
+    ];
+
+    internal async IAsyncEnumerable<ProjectFilesSnapshot> ReadAsync([EnumeratorCancellation] CancellationToken ct)
+    {
+        var snapshot = KnownPaths();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        stop.CancelAfter(timeout);
+        var channel = Channel.CreateUnbounded<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>>(new() { SingleReader = true });
+        async Task Run(Func<Task> action)
+        {
+            try { await action().WaitAsync(stop.Token).ConfigureAwait(false); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or OperationCanceledException
+                or TimeoutException or JsonException or InvalidOperationException or ArgumentException) { }
+        }
+        var files = Run(() => Task.Run(() =>
+        {
+            foreach (var project in projects)
+            {
+                stop.Token.ThrowIfCancellationRequested();
+                var root = ReadProject(project, stop.Token);
+                channel.Writer.TryWrite(value => value with { Roots = value.Roots.Select(node => node.Owner == project.Project.Id ? root : node).ToArray() });
+            }
+            var user = Scan(userRoot, null, "Настройки текущего пользователя Windows", stop.Token, true);
+            channel.Writer.TryWrite(value => value with { Roots = value.Roots.Select(node => node.Path == userRoot ? user : node).ToArray() });
+            foreach (var directory in distributionRoots)
+            {
+                if (directory.Equals(userRoot, StringComparison.OrdinalIgnoreCase) || IsInside(directory, userRoot)) continue;
+                var components = new List<ProjectFileNode>();
+                foreach (var component in OfflineComponentCache.Components.Append("06_SonarScanner"))
+                {
+                    var path = Path.Combine(directory, component);
+                    if (!Directory.Exists(path)) continue;
+                    components.Add(Scan(path, null, "Компоненты для сборки образа", stop.Token));
+                }
+                if (components.Count == 0) continue;
+                var root = new ProjectFileNode(directory, directory, ProjectFileKind.Directory)
+                { Description = "Каталог файлов для образа на текущем ПК", Children = components };
+                channel.Writer.TryWrite(value => value with { Roots = value.Roots.Where(node => node.Kind != ProjectFileKind.Images)
+                    .Append(root).Concat(value.Roots.Where(node => node.Kind == ProjectFileKind.Images)).ToArray() });
+            }
+        }, stop.Token));
+        var images = Run(async () =>
+        {
+            if (readImages is null) return;
+            var result = await readImages(stop.Token).WaitAsync(stop.Token).ConfigureAwait(false);
+            channel.Writer.TryWrite(value => value with { Roots = value.Roots.Select(node => node.Kind == ProjectFileKind.Images
+                ? node with { Children = result, Measurement = ProjectFileMeasurement.Complete } : node).ToArray() });
+        });
+        _ = Task.WhenAll(files, images).ContinueWith(_ => channel.Writer.TryComplete(), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        await foreach (var update in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+        {
+            snapshot = update(snapshot);
+            yield return snapshot;
+        }
+        ct.ThrowIfCancellationRequested();
+        yield return snapshot with { Roots = Finish(snapshot.Roots) };
+    }
+
+    private ProjectFileNode ReadProject(LocalProjectFilesProject project, CancellationToken ct)
+    {
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var unknown = new List<ProjectFileNode>();
+        void Add(string? reference, string basis, string description)
+        {
+            if (string.IsNullOrWhiteSpace(reference)) return;
+            if (reference.Contains("${", StringComparison.Ordinal))
+            {
+                unknown.Add(new("Путь пока не определён", null, ProjectFileKind.File)
+                { Owner = project.Project.Id, Description = description, Measurement = ProjectFileMeasurement.Unknown });
+                return;
+            }
+            try { files.TryAdd(Path.GetFullPath(reference, basis), description); }
+            catch (Exception error) when (error is ArgumentException or NotSupportedException) { }
+        }
+        var basis = Path.GetDirectoryName(project.ConfigurationPath)!;
+        Add(project.ConfigurationPath, basis, "Настройки v8-ci");
+        var yaml = ReadYaml(project.ConfigurationPath);
+        var runners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Runner(YamlNode? config, bool useDefault)
+        {
+            var reference = Scalar(config, "project") ?? (useDefault ? "v8project.yaml" : null);
+            Add(reference, basis, "Настройки v8-runner-rust, включая YAxUnit");
+            if (reference is not null && !reference.Contains("${", StringComparison.Ordinal))
+                try { runners.Add(Path.GetFullPath(reference, basis)); } catch (ArgumentException) { }
+            Add(Scalar(config, "sonar", "properties_file") ?? (Find(config, "sonar") is not null ? "sonar-project.properties" : null),
+                project.Project.RepositoryPath, "Настройки SonarQube");
+            Add(Scalar(config, "env_file"), basis, "Переменные окружения, только метаданные");
+            Add(Scalar(config, "policy"), basis, "Политика v8-ci");
+            Add(Scalar(config, "syntax", "exception_file"), project.Project.RepositoryPath, "Исключения синтаксической проверки");
+        }
+        Runner(yaml, true);
+        if (Find(yaml, "profiles") is YamlMappingNode profiles)
+            foreach (var profile in profiles.Children.Values) Runner(profile, false);
+        foreach (var runner in runners)
+        {
+            ct.ThrowIfCancellationRequested();
+            var runnerBasis = Path.GetDirectoryName(runner)!;
+            var local = Path.Combine(runnerBasis, "v8project.local.yaml");
+            if (File.Exists(local)) Add(local, runnerBasis, "Локальные настройки v8-runner-rust");
+            foreach (var config in new[] { ReadYaml(runner), File.Exists(local) ? ReadYaml(local) : null })
+            {
+                Add(Scalar(config, "tests", "va", "params_path"), runnerBasis, "Параметры Vanessa Automation");
+                Add(Scalar(config, "syntax_check", "exceptions_file"), runnerBasis, "Исключения синтаксической проверки");
+            }
+        }
+        foreach (var (relative, description) in new[] { (".env", "Переменные окружения, только метаданные"),
+            (".v8-ci/gui/docker.json", "Настройки прежнего режима Docker (Legacy)") })
+        {
+            var path = Path.Combine(project.Project.RepositoryPath, relative.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(path)) Add(path, project.Project.RepositoryPath, description);
+        }
+        var children = new List<ProjectFileNode>();
+        foreach (var (path, description) in files)
+        {
+            var node = Metadata(path, project.Project.Id, description, ProjectFileKind.File);
+            if (IsInside(path, project.Project.RepositoryPath)) Insert(children, project.Project.RepositoryPath, node);
+            else children.Add(node with { Name = path });
+        }
+        var build = Scan(Path.Combine(project.Project.RepositoryPath, "build"), project.Project.Id, "Результаты сборок и запусков", ct);
+        children.RemoveAll(node => node.Path?.Equals(build.Path, StringComparison.OrdinalIgnoreCase) == true);
+        children.Insert(0, build);
+        children.AddRange(unknown);
+        return ProjectNode(project, children);
+    }
+
+    private static ProjectFileNode ProjectNode(LocalProjectFilesProject project, IReadOnlyList<ProjectFileNode> children) =>
+        new(project.Project.RepositoryPath, project.Project.RepositoryPath, ProjectFileKind.Directory)
+        { Owner = project.Project.Id, Description = "Файлы настроек проекта и результаты сборок", Children = children };
+
+    private ProjectFileNode Scan(string path, string? owner, string description, CancellationToken ct, bool userStore = false)
+    {
+        ct.ThrowIfCancellationRequested();
+        var node = Metadata(path, owner, description, ProjectFileKind.Directory);
+        if (node.Measurement != ProjectFileMeasurement.Complete || node.Kind != ProjectFileKind.Directory) return node;
+        // The protected store is represented by its folder only. Even entry names remain private.
+        if (path.Equals(Path.Combine(userRoot, "security", "secrets"), StringComparison.OrdinalIgnoreCase))
+            return node with { Bytes = null, HasDirectMeasurement = true, Measurement = ProjectFileMeasurement.Unavailable };
+        var children = new List<ProjectFileNode>();
+        try
+        {
+            foreach (var child in Directory.EnumerateFileSystemEntries(path))
+            {
+                ct.ThrowIfCancellationRequested();
+                var childDescription = userStore ? UserDescription(child) : "";
+                var metadata = Metadata(child, owner, childDescription, ProjectFileKind.File);
+                children.Add(metadata.Kind == ProjectFileKind.Directory
+                    ? Scan(child, owner, childDescription, ct, userStore) : metadata);
+            }
+            var complete = node with { Children = children, ChildrenComplete = true,
+                Bytes = children.Count == 0 ? 0 : null, HasDirectMeasurement = children.Count == 0 };
+            return RecognizeCache(complete);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { return node with { Children = children, ChildrenComplete = false, Measurement = ProjectFileMeasurement.Unavailable }; }
+    }
+
+    private static ProjectFileNode RecognizeCache(ProjectFileNode node)
+    {
+        if (!OfflineComponentCache.Components.Contains(node.Name)) return node;
+        var manifest = Path.Combine(node.Path!, ".v8-ci-manifest.json");
+        try
+        {
+            if (!Physical(manifest) || new FileInfo(manifest).Length > 1024 * 1024) return node;
+            var data = JsonSerializer.Deserialize<OfflineCacheManifest>(File.ReadAllText(manifest));
+            if (data?.Identity is not { Length: 64 } || data.Files is null || data.Derived is null || data.Retired is null) return node;
+            foreach (var file in data.Files.Concat(data.Derived))
+                _ = OfflineComponentCache.OwnedPath(node.Path!, file.RelativePath);
+            return node with { Cleanup = ProjectFileCleanup.Contents,
+                CleanupRule = "2. Прежние управляемые файлы удаляются после проверки и сохранения нового комплекта" };
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { return node; }
+    }
+
+    private static ProjectFileNode Metadata(string path, string? owner, string description, ProjectFileKind expected)
+    {
+        var node = new ProjectFileNode(Path.GetFileName(path), path, expected) { Owner = owner, Description = description };
+        try
+        {
+            if (!Physical(path)) return node with { Measurement = ProjectFileMeasurement.Unavailable };
+            var attributes = File.GetAttributes(path);
+            var directory = attributes.HasFlag(FileAttributes.Directory);
+            return node with { Kind = directory ? ProjectFileKind.Directory : ProjectFileKind.File,
+                Bytes = directory ? null : new FileInfo(path).Length, HasDirectMeasurement = !directory,
+                Modified = new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero), Measurement = ProjectFileMeasurement.Complete };
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        { return node with { Measurement = ProjectFileMeasurement.Missing }; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { return node with { Measurement = ProjectFileMeasurement.Unavailable }; }
+    }
+
+    internal static bool Physical(string path)
+    {
+        for (var current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
+        {
+            try { if (File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint)) return false; }
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+        }
+        return true;
+    }
+
+    private static YamlNode? ReadYaml(string path)
+    {
+        try
+        {
+            if (!Physical(path) || !File.Exists(path) || new FileInfo(path).Length > 10 * 1024 * 1024) return null;
+            var yaml = new YamlStream(); using var input = File.OpenText(path); yaml.Load(input);
+            return yaml.Documents.Single().RootNode;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or YamlDotNet.Core.YamlException or InvalidOperationException) { return null; }
+    }
+    private static YamlNode? Find(YamlNode? node, params string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            if (node is not YamlMappingNode mapping || !mapping.Children.TryGetValue(new YamlScalarNode(key), out node)) return null;
+        }
+        return node;
+    }
+    private static string? Scalar(YamlNode? node, params string[] keys) => (Find(node, keys) as YamlScalarNode)?.Value;
+    private static bool IsInside(string path, string root) => path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    private static void Insert(List<ProjectFileNode> children, string root, ProjectFileNode node)
+    {
+        var relative = Path.GetRelativePath(root, node.Path!);
+        var separator = relative.IndexOf(Path.DirectorySeparatorChar);
+        if (separator < 0) { children.Add(node); return; }
+        var parentPath = Path.Combine(root, relative[..separator]);
+        var index = children.FindIndex(child => child.Path == parentPath);
+        var parent = index < 0 ? new ProjectFileNode(relative[..separator], parentPath, ProjectFileKind.Directory) : children[index];
+        var nested = parent.Children.ToList(); Insert(nested, parentPath, node);
+        parent = parent with { Children = nested };
+        if (index < 0) children.Add(parent); else children[index] = parent;
+    }
+    private string UserDescription(string path) => Path.GetFileName(path) switch
+    {
+        "projects.json" => "Каталог проектов", "servers.json" => "Серверы и их привязки", "local-images.json" => "Настройки сборки и выбранные образы",
+        "registry-logins.json" => "История входов в реестры Docker", "preferences" => "Пользовательские настройки",
+        "security" => "Политики и защищённое хранилище", "secrets" => "Защищённое хранилище, записи скрыты",
+        "service" => "Служебные данные операций", "cache" => "Скачанные компоненты и временные файлы",
+        "temporary" => "Временные файлы операций", "launches" => IsInside(path, Path.Combine(userRoot, "service")) ? "Записи о запусках" : "Прежние записи о запусках",
+        "image-files" => "Сохранённые служебные файлы образов", _ => "Пользовательские данные v8-ci"
+    };
+    private static IReadOnlyList<ProjectFileNode> Finish(IReadOnlyList<ProjectFileNode> nodes) => nodes.Select(node => node with
+    { Measurement = node.Measurement == ProjectFileMeasurement.Pending ? ProjectFileMeasurement.Unavailable : node.Measurement, Children = Finish(node.Children) }).ToArray();
+
+    internal static async Task<IReadOnlyList<ProjectFileNode>> ReadImagesAsync(string executable, OperationSnapshot operation,
+        LocalDesktopInfo desktop, IReadOnlyList<LocalProjectFilesProject> projects, string current,
+        LocalImageSettingsStore store, CancellationToken ct)
+    {
+        var client = new DockerClient(executable, operation);
+        var runtime = new DockerRuntime(executable);
+        async Task Verify()
+        {
+            var identity = await client.InspectContextAsync(desktop.Identity.Context, ct).ConfigureAwait(false);
+            using var info = JsonDocument.Parse(await runtime.ProbeAsync(operation,
+                ["--context", desktop.Identity.Context, "info", "--format", "{{json .}}"], ct).ConfigureAwait(false));
+            if (identity != desktop.Identity || info.RootElement.GetProperty("ID").GetString() != desktop.EngineId)
+                throw new IOException("Docker Engine изменился");
+        }
+        await Verify().ConfigureAwait(false);
+        var bindings = new Dictionary<string, IReadOnlyList<ProjectImageBinding>>();
+        var labelOwners = new Dictionary<string, HashSet<string>>();
+        foreach (var project in projects)
+        {
+            var saved = store.Read(new(project.Project.Id, project.ConfigurationPath));
+            if (saved is null) continue;
+            bindings[project.Project.Id] = saved.Bindings.Concat(new[] { saved.WorkingImage, saved.PreviousImage }.OfType<LocalImageBinding>())
+                .Where(binding => binding.EngineId == desktop.EngineId && binding.Image.Endpoint == desktop.Identity.Endpoint)
+                .Select(binding => new ProjectImageBinding(binding.Image.Reference, binding.Image.Id,
+                    saved.WorkingImage?.Image.Reference == binding.Image.Reference && saved.WorkingImage.Image.Id == binding.Image.Id)).Distinct().ToArray();
+            if (saved.Composition.ProjectName is not { Length: > 0 } name) continue;
+            var label = ProjectImages.Identity(name);
+            if (!labelOwners.TryGetValue(label, out var owners)) labelOwners[label] = owners = [];
+            owners.Add(project.Project.Id);
+        }
+        var labels = labelOwners.Where(pair => pair.Value.Count == 1).ToDictionary(pair => pair.Key, pair => pair.Value.Single());
+        var listed = await client.ListImageReferencesAsync(desktop.Identity.Context, ct).ConfigureAwait(false);
+        var rows = new List<JsonObject>();
+        foreach (var image in listed.GroupBy(image => image.Id, StringComparer.Ordinal))
+        {
+            try
+            {
+                var text = await runtime.ProbeAsync(operation,
+                    ["--context", desktop.Identity.Context, "image", "inspect", image.Key, "--format", LocalImageCatalog.MetadataFormat], ct).ConfigureAwait(false);
+                var row = JsonNode.Parse(text)?.AsObject() ?? throw new JsonException();
+                if (row["Id"]?.GetValue<string>() != image.Key) continue;
+                row["RepoTags"] = new JsonArray(image.Where(item => item.Reference != item.Id).Select(item => (JsonNode?)JsonValue.Create(item.Reference)).ToArray());
+                row["Config"] = new JsonObject { ["Labels"] = row["Labels"]?.DeepClone() };
+                rows.Add(row);
+            }
+            catch (Exception error) when (error is IOException or JsonException or InvalidOperationException) { }
+        }
+        await Verify().ConfigureAwait(false);
+        var scannerUsed = projects.Any(project => Find(ReadYaml(project.ConfigurationPath), "sonar") is not null);
+        var scannerIds = rows.Where(row => scannerUsed && row["RepoTags"]?.AsArray().Any(tag => tag?.GetValue<string>() == SonarScannerDownload.Reference) == true)
+            .Select(row => row["Id"]!.GetValue<string>()).ToArray();
+        return ProjectFilesImages.Read(JsonSerializer.Serialize(rows), current, bindings, labels, scannerIds);
+    }
+}
