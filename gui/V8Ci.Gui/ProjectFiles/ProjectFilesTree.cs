@@ -23,6 +23,7 @@ public sealed record ProjectFileNode(string Name, string? Path, ProjectFileKind 
     public ProjectFileCleanup Cleanup { get; init; }
     public string CleanupRule { get; init; } = "";
     public string? RetentionRoot { get; init; }
+    public DateTimeOffset? RetentionTimestamp { get; init; }
     public string? CopyValue => Path;
     public string DescriptionSuffix => Kind == ProjectFileKind.Images && Measurement != ProjectFileMeasurement.Complete
         ? Measurement == ProjectFileMeasurement.Pending ? " · Проверяем…" : " · Часть сведений недоступна"

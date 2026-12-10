@@ -55,6 +55,7 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
      root_id=args[args.index('--root-id')+1] if '--root-id' in args else None
      policy=read(p['PolicyPath'])
     elif len(args)==2 and args[0]=='/usr/bin/python3' and re.fullmatch(r'/etc/v8-ci/(?:v8-ci-direct-clean-[a-f0-9]{16}|direct-clean)\.py',args[1]):
+     if directives(checked('systemctl','cat',service,'--no-pager'),'User')!=[p.get('Username')]: continue
      text=read(args[1]);lines=text.splitlines(keepends=True)
      if len(lines)<4 or ''.join(lines[3:]).strip()!=p['Sweep'].strip(): continue
      if not lines[0].startswith('ROOT=') or not lines[1].startswith('BINARY=') or not lines[2].startswith('DAYS='): continue

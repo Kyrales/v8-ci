@@ -364,6 +364,67 @@ print('remote metadata projection verified')
         Assert.True(process.ExitCode==0,await error+await output);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConfirmedTimerMarksOnlyRunsOlderThanItsActualRetention(bool old)
+    {
+        var path="/custom/state/direct/project/run";
+        var timestamp=DateTimeOffset.UtcNow.AddDays(old?-10:-1);
+        var run=new ProjectFileNode("run",path,ProjectFileKind.Directory){Owner=Project.ProjectId,Bytes=0,
+            Measurement=ProjectFileMeasurement.Complete,RetentionRoot="/custom/state/direct",RetentionTimestamp=timestamp};
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(command.Contains("project-files-timers"))return Task.FromResult(new ServerCommandResult(0,
+                "[{\"Unit\":\"direct.timer\",\"Retention\":\"3 дн.\",\"Calendar\":\"*-*-* 06:00:00 UTC\",\"Next\":\"2026-12-11 06:00:00 UTC\",\"Active\":true,\"Root\":\"/custom/state/direct\"}]",""));
+            if(!command.StartsWith("# v8-ci-project-files-read\n",StringComparison.Ordinal))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            var mode=json.RootElement.GetProperty("Mode").GetString();
+            if(mode=="discover"||json.RootElement.GetProperty("Path").GetString()==path)
+                return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{Nodes=new[]{run},NextOffset=(int?)null}),""));
+            throw new IOException();
+        });
+        ProjectFilesSnapshot? last=null;
+        await foreach(var snapshot in new ServerProjectFiles(Profile,Project,ssh).ReadAsync(default))last=snapshot;
+        Assert.Equal(old?ProjectFileCleanup.Directory:ProjectFileCleanup.None,Assert.Single(Flatten(last!.Roots),node=>node.Path==path).Cleanup);
+    }
+
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task ActualRetentionProbeRejectsNestedLookalikeAndValidatesSubmission()
+    {
+        var source=V8Ci.Gui.Docker.DockerRecipeTemplate.Render("project-files.py",new Dictionary<string,string>(),false);
+        var harness="source="+JsonSerializer.Serialize(source)+"\n"+"""
+import base64,contextlib,fcntl,hashlib,io,json,pathlib,sys,tempfile,uuid
+with tempfile.TemporaryDirectory() as temp:
+ root=pathlib.Path(temp);owner=hashlib.sha256(b'C:\\REPO').hexdigest();project=root/'direct'/owner
+ run=project/'2020-01-01_06-00-00';(run/'workspace').mkdir(parents=True)
+ config=run/'workspace/v8ci.yaml';config.write_text('version: 2');policy=run/'policy.json';policy.write_text('{}')
+ data=dict(Version=1,Id=str(uuid.uuid4()),Root=str(run),SubmittedUnixMs=0,ConfigurationPath=str(config),PolicyPath=str(policy))
+ (run/'submission.json').write_text(json.dumps(data));(run/'exit.txt').write_text('0')
+ def probe(path):
+  payload=dict(Mode='metadata',Path=str(path),Scan=False,Offset=0,State=str(root),ExpectedOwner=owner,CiProjects=[],ManagedRoots=[],AllowedRoots=[str(root)])
+  sys.argv=['probe',base64.b64encode(json.dumps(payload).encode()).decode()];output=io.StringIO()
+  with contextlib.redirect_stdout(output):exec(source,{'__name__':'__main__'})
+  return json.loads(output.getvalue())['Nodes'][0]
+ assert probe(run).get('RetentionRoot')==str(root/'direct')
+ with open(run/'worker.lock','w') as worker:
+  fcntl.flock(worker,fcntl.LOCK_EX|fcntl.LOCK_NB)
+  assert probe(run).get('RetentionRoot') is None
+ lookalike=run/'nested';lookalike.mkdir();(lookalike/'exit.txt').write_text('0')
+ (lookalike/'submission.json').write_text(json.dumps(dict(Version=1,Root=str(lookalike))))
+ assert probe(lookalike).get('RetentionRoot') is None
+ data['Id']='invalid';(run/'submission.json').write_text(json.dumps(data))
+ assert probe(run).get('RetentionRoot') is None
+ print('retention eligibility verified')
+""";
+        using var process=Process.Start(new ProcessStartInfo("wsl.exe","-d Ubuntu --exec python3 -")
+        {RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,UseShellExecute=false,CreateNoWindow=true})!;
+        var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(harness);process.StandardInput.Close();await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(process.ExitCode==0,await error+await output);
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 
