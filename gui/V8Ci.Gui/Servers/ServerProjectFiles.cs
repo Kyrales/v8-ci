@@ -222,6 +222,8 @@ internal sealed class ServerProjectFiles
     private async Task ReadFiles(ProjectFilesSnapshot initial, Action<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>> publish, CancellationToken ct)
     {
         var script = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string, string>(), false);
+        var allowedRoots = new HashSet<string>(StringComparer.Ordinal)
+        { StorageRoot, profile.StateRoot.TrimEnd('/'), profile.BinaryPath, profile.PolicyPath };
         var paths = Flatten(initial.Roots).Where(node => node.Path is not null).ToList();
         try
         {
@@ -232,6 +234,7 @@ internal sealed class ServerProjectFiles
                 var text = JsonSerializer.Deserialize<string>(response.Output);
                 foreach (var managed in ServerProjectFilesTimers.PolicyRoots(text))
                 {
+                    allowedRoots.Add(managed.TrimEnd('/'));
                     var identities = projects.Where(pair => pair.Value.ProjectUrl is { } url && V8Ci.Gui.Runs.ManagedHistoryIdentity.ValidProject(url))
                         .GroupBy(pair => pair.Value.ProjectUrl!, StringComparer.Ordinal)
                         .Where(group => group.Select(pair => ProjectId(pair.Key)).Distinct().Count() == 1);
@@ -262,7 +265,7 @@ internal sealed class ServerProjectFiles
             LegacyDirect = profile.StateRoot.TrimEnd('/') + "/direct/" + ProjectId(pair.Key)
         }).ToArray();
         Package discovered;
-        try { discovered = await ReadPackage(new { Mode = "discover", State = profile.StateRoot, Projects = discovery }, script, ct).ConfigureAwait(false); }
+        try { discovered = await ReadPackage(new { Mode = "discover", State = profile.StateRoot, Projects = discovery, AllowedRoots = allowedRoots.ToArray() }, script, ct).ConfigureAwait(false); }
         catch (IOException) { discovered = new([], null); }
         foreach (var node in discovered.Nodes)
         {
@@ -287,7 +290,7 @@ internal sealed class ServerProjectFiles
             }
             try
             {
-                var response = await ReadPackage(new { Mode = "metadata", request.Node.Path, request.Scan, request.Offset, State = profile.StateRoot }, script, ct).ConfigureAwait(false);
+                var response = await ReadPackage(new { Mode = "metadata", request.Node.Path, request.Scan, request.Offset, State = profile.StateRoot, AllowedRoots = allowedRoots.ToArray() }, script, ct).ConfigureAwait(false);
                 foreach (var measured in response.Nodes)
                 {
                     if (measured.Path != request.Node.Path) continue;

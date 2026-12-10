@@ -9,10 +9,15 @@ with open('/proc/self/mountinfo',encoding='utf-8') as stream:
 
 def open_physical(path,directory=False):
  if not path.startswith('/') or '..' in path.split('/'): raise ValueError('Invalid path')
+ roots=[root.rstrip('/') or '/' for root in p.get('AllowedRoots',[]) if path==root.rstrip('/') or path.startswith(root.rstrip('/')+'/')]
+ boundary=max(roots,key=len) if roots else path
  fd=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
  try:
   parts=[part for part in path.split('/') if part]
+  current=''
   for index,part in enumerate(parts):
+   current+='/'+part
+   if current in mounts and current!=boundary and current.startswith(boundary.rstrip('/')+'/'): raise ValueError('Unapproved nested mount')
    flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
    if index<len(parts)-1 or directory: flags|=os.O_DIRECTORY
    nextfd=os.open(part,flags,dir_fd=fd)

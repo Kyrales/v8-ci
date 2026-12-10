@@ -87,10 +87,11 @@ with tempfile.TemporaryDirectory() as temp:
  for index in range(140): (folder/str(index)).write_bytes(b'123')
  (folder/'linked').symlink_to(outside,target_is_directory=True)
  (root/'redirect').symlink_to(folder,target_is_directory=True)
- def probe(path,offset=0,inject_mount=False):
-  payload=base64.b64encode(json.dumps(dict(Mode='metadata',Path=str(path),Scan=True,Offset=offset)).encode()).decode()
+ def probe(path,offset=0,inject_mount=False,mounted_path=None,allowed=None):
+  payload=base64.b64encode(json.dumps(dict(Mode='metadata',Path=str(path),Scan=True,Offset=offset,AllowedRoots=allowed or [str(root)])).encode()).decode()
   code=source
   if inject_mount: code=code.replace('def open_physical(',"mounts.add("+repr(str(folder/'0'))+")\n\ndef open_physical(")
+  if mounted_path: code=code.replace('def open_physical(',"mounts.add("+repr(str(mounted_path))+")\n\ndef open_physical(")
   output=io.StringIO();sys.argv=['project-files',payload]
   with contextlib.redirect_stdout(output): exec(code,{'__name__':'__main__'})
   return json.loads(output.getvalue())
@@ -105,6 +106,9 @@ with tempfile.TemporaryDirectory() as temp:
  mounted=probe(folder,inject_mount=True)['Nodes'][0]['Children']
  assert next(row for row in mounted if row['Name']=='0')['Measurement']==3
  assert before=={str(item):item.read_bytes() for item in folder.iterdir() if item.is_file()}
+ nested=folder/'nested';nested.mkdir();(nested/'file').write_text('inside')
+ assert probe(nested/'file',mounted_path=nested)['Nodes'][0]['Measurement']==3
+ assert probe(nested/'file',mounted_path=nested,allowed=[str(nested)])['Nodes'][0]['Bytes']==6
  print('metadata read-only, links, mount boundaries and pagination verified')
 """;
         using var process = Process.Start(new ProcessStartInfo("wsl.exe", "-d Ubuntu --exec python3 -")
