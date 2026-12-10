@@ -112,7 +112,7 @@
     <StackPanel Margin="20,8,0,0">
      <ItemsControl x:Name="CleanupItems"><ItemsControl.ItemTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,8"/></DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
      <ItemsControl x:Name="CleanupPathItems"><ItemsControl.ItemTemplate><DataTemplate>
-      <StackPanel Margin="0,0,0,8"><TextBlock TextWrapping="Wrap"><Hyperlink Click="CopyCleanupPath" ToolTip="{Binding Path}" Foreground="{DynamicResource AccentBrush}"><Run Text="{Binding Label, Mode=OneWay}"/></Hyperlink></TextBlock><TextBlock Text="{Binding Explanation}" TextWrapping="Wrap" Foreground="{DynamicResource MutedBrush}" FontSize="12"/></StackPanel>
+      <TextBlock TextWrapping="Wrap" Margin="0,0,0,8"><Hyperlink Click="CopyCleanupPath" ToolTip="{Binding Path}" Foreground="{DynamicResource AccentBrush}"><Run Text="{Binding Label, Mode=OneWay}"/></Hyperlink></TextBlock>
      </DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
     </StackPanel>
    </ScrollViewer>

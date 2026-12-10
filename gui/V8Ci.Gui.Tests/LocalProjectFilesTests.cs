@@ -107,8 +107,11 @@ public sealed class LocalProjectFilesTests : IDisposable
         Assert.Contains(nodes, node => node.Name == "docker-operations" && node.Description.Contains("Docker"));
         Assert.DoesNotContain(nodes, node => node.Description == "Пользовательские данные v8-ci");
         Assert.DoesNotContain(snapshot.CleanupRules, rule => rule.Contains("01_AstraLinux") || rule.Contains("06_SonarScanner"));
-        Assert.Contains(snapshot.CleanupPaths, item => item.Label == ".v8-ci\\cache\\downloads\\05_v8-runner\\runner"
-            && item.Path == Path.Combine(Path.GetDirectoryName(manifest)!, "runner"));
+        Assert.Contains(snapshot.CleanupPaths, item => item.Label == ".v8-ci\\cache\\downloads\\05_v8-runner"
+            && item.Path == Path.GetDirectoryName(manifest));
+        Assert.DoesNotContain(snapshot.CleanupPaths, item => File.Exists(item.Path));
+        Assert.All(snapshot.CleanupPaths, item => Assert.Equal("", item.Explanation));
+        Assert.DoesNotContain(snapshot.CleanupRules, rule => rule.Contains("Ниже перечислены") || rule.Contains("нажмите путь"));
         Assert.All(snapshot.CleanupPaths, item => Assert.True(File.Exists(item.Path) || Directory.Exists(item.Path)));
         Assert.DoesNotContain(snapshot.CleanupPaths, item => item.Label.Contains("01_AstraLinux") || item.Label.Contains("06_SonarScanner"));
     }

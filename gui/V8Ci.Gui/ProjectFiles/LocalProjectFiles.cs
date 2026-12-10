@@ -58,7 +58,7 @@ internal sealed class LocalProjectFiles
     private static readonly string[] Rules =
     [
         "1. Временные файлы удаляет создавшая их операция после завершения, включая обработанный сбой. Рабочие каталоги сборок Docker удаляются при подтверждённом результате. При неизвестном результате они сохраняются для проверки. Остатки прежних операций автоматически не очищаются.",
-        "2. Управляемые дистрибутивы. Прежние управляемые файлы удаляются после проверки и сохранения нового комплекта. Ниже перечислены только найденные пути; нажмите путь, чтобы скопировать его полностью."
+        "2. Управляемые дистрибутивы. Прежние управляемые файлы удаляются после проверки и сохранения нового комплекта."
     ];
 
     internal async IAsyncEnumerable<ProjectFilesSnapshot> ReadAsync([EnumeratorCancellation] CancellationToken ct)
@@ -303,11 +303,15 @@ internal sealed class LocalProjectFiles
         IEnumerable<ProjectFileNode> All(IEnumerable<ProjectFileNode> nodes) => nodes.SelectMany(node => new[] { node }.Concat(All(node.Children)));
         string Label(string path) => path.Equals(userRoot, StringComparison.OrdinalIgnoreCase) ? ".v8-ci"
             : IsInside(path, userRoot) ? ".v8-ci\\" + Path.GetRelativePath(userRoot, path) : path;
-        return All(roots).Where(node => node.Path is not null && node.Measurement == ProjectFileMeasurement.Complete
-                && (node.Cleanup != ProjectFileCleanup.None || node.Path.Equals(Path.Combine(userRoot, "service", "workspaces", "docker-operations"), StringComparison.OrdinalIgnoreCase)))
-            .Select(node => new ProjectCleanupPath(Label(node.Path!), node.Path!, node.Cleanup != ProjectFileCleanup.None ? node.CleanupRule
-                : "Рабочие каталоги сборок Docker. После подтверждённого завершения удаляются; сохранённые остатки автоматически не очищаются."))
-            .DistinctBy(item => item.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+        var directories = All(roots).Where(node => node.Path is not null && node.Measurement == ProjectFileMeasurement.Complete)
+            .Select(node => node.Cleanup == ProjectFileCleanup.File ? Path.GetDirectoryName(node.Path!)
+                : node.Cleanup == ProjectFileCleanup.Directory
+                    || node.Cleanup == ProjectFileCleanup.Contents && OfflineComponentCache.Components.Contains(node.Name)
+                    || node.Path!.Equals(Path.Combine(userRoot, "service", "workspaces", "docker-operations"), StringComparison.OrdinalIgnoreCase)
+                    ? node.Path : null)
+            .OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+        return directories.Where(path => !directories.Any(parent => IsInside(path, parent)))
+            .Select(path => new ProjectCleanupPath(Label(path), path, "")).ToArray();
     }
 
     private ProjectFileNode RecognizeCache(ProjectFileNode node)
