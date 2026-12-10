@@ -265,5 +265,21 @@ public sealed class LocalProjectFilesTests : IDisposable
         Assert.Contains(after,node=>node.Path==temporary&&node.Cleanup==ProjectFileCleanup.None);
     }
 
+    [Fact]
+    public async Task SelectedExternalEnvironmentAndPolicyShowMetadataWithoutEnumeratingParents()
+    {
+        Write("repo/v8ci.yaml","project: v8project.yaml\n");
+        var env=Write("external/selected.env","TOKEN=hidden");var policy=Write("external/policy.yaml","{}");
+        Write("external/unrelated.txt","ignored");
+        var project=new LocalProjectFilesProject(new("current",Path.GetFullPath(Path.Combine(root,"repo"))),Path.GetFullPath(Path.Combine(root,"repo/v8ci.yaml")))
+        { AdditionalSettings=new Dictionary<string,string>{{env,"Выбранный файл окружения"},{policy,"Действующая политика v8-ci"}} };
+        var source=new LocalProjectFiles(project,[],Path.GetFullPath(Path.Combine(root,"user/.v8-ci")),[]);
+        var snapshot=await Read(source);var nodes=All(snapshot.Roots).ToArray();
+        Assert.Contains(nodes,node=>node.Path==env&&node.Description=="Выбранный файл окружения");
+        Assert.Contains(nodes,node=>node.Path==policy);
+        Assert.DoesNotContain(nodes,node=>node.Name=="unrelated.txt");
+        Assert.DoesNotContain("TOKEN=hidden",System.Text.Json.JsonSerializer.Serialize(snapshot));
+    }
+
     public void Dispose() => Directory.Delete(root, true);
 }

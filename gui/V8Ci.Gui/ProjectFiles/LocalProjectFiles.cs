@@ -11,7 +11,10 @@ using YamlDotNet.RepresentationModel;
 
 namespace V8Ci.Gui.ProjectFiles;
 
-internal sealed record LocalProjectFilesProject(ProjectIdentity Project, string ConfigurationPath);
+internal sealed record LocalProjectFilesProject(ProjectIdentity Project, string ConfigurationPath)
+{
+    internal IReadOnlyDictionary<string,string> AdditionalSettings { get; init; } = new Dictionary<string,string>();
+}
 
 internal sealed class LocalProjectFiles
 {
@@ -153,6 +156,8 @@ internal sealed class LocalProjectFiles
             catch (Exception error) when (error is ArgumentException or NotSupportedException) { }
         }
         var basis = Path.GetDirectoryName(project.ConfigurationPath)!;
+        foreach (var setting in project.AdditionalSettings)
+            if (!IsInside(setting.Key, userRoot)) Add(setting.Key, basis, setting.Value);
         Add(project.ConfigurationPath, basis, "Настройки v8-ci");
         var yaml = ReadConfiguration(project.ConfigurationPath);
         var runners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

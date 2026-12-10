@@ -60,7 +60,12 @@ public partial class ServersView
     private void OpenLocalProjectFiles()
     {
         if (Shell.Documents is not { } documents) return;
-        var current = new LocalProjectFilesProject(documents.Project, documents.ConfigurationPath);
+        var current = new LocalProjectFilesProject(documents.Project, documents.ConfigurationPath)
+        {
+            AdditionalSettings = documents.Documents.Where(document => document.Role is DocumentRole.Environment or DocumentRole.HostPolicy)
+                .ToDictionary(document => document.Path, document => document.Role == DocumentRole.Environment
+                    ? "Выбранный файл окружения, только метаданные" : "Действующая политика v8-ci", StringComparer.OrdinalIgnoreCase)
+        };
         var others = new List<LocalProjectFilesProject>();
         var known = Window.GetWindow(this) is MainWindow main ? main.Projects.ToArray() : new ProjectCatalog().Projects.ToArray();
         foreach (var project in known.Where(project => project.Id != documents.Project.Id))
