@@ -21,10 +21,12 @@ internal sealed class LocalProjectFiles
     private readonly string[] distributionRoots;
     private readonly Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages;
     private readonly TimeSpan timeout;
+    private readonly Func<string, IEnumerable<string>> enumerate;
 
     internal LocalProjectFiles(LocalProjectFilesProject current, IReadOnlyList<LocalProjectFilesProject> others,
         string userRoot, IReadOnlyList<string> distributionRoots,
-        Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages = null, TimeSpan? timeout = null)
+        Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages = null, TimeSpan? timeout = null,
+        Func<string, IEnumerable<string>>? enumerate = null)
     {
         this.current = current;
         projects = new[] { current }.Concat(others.Where(other => other.Project.Id != current.Project.Id)).ToArray();
@@ -32,6 +34,7 @@ internal sealed class LocalProjectFiles
         this.distributionRoots = distributionRoots.Where(path => !string.IsNullOrWhiteSpace(path)).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         this.readImages = readImages;
         this.timeout = timeout ?? TimeSpan.FromSeconds(45);
+        this.enumerate = enumerate ?? Directory.EnumerateFileSystemEntries;
     }
 
     internal ProjectFilesSnapshot KnownPaths() => new(current.Project.Id,
@@ -67,11 +70,13 @@ internal sealed class LocalProjectFiles
             foreach (var project in projects)
             {
                 stop.Token.ThrowIfCancellationRequested();
-                var root = ReadProject(project, stop.Token);
-                channel.Writer.TryWrite(value => value with { Roots = value.Roots.Select(node => node.Owner == project.Project.Id ? root : node).ToArray() });
+                void Publish(ProjectFileNode root) => channel.Writer.TryWrite(value => value with
+                { Roots = value.Roots.Select(node => node.Owner == project.Project.Id ? root : node).ToArray() });
+                Publish(ReadProject(project, stop.Token, Publish));
             }
-            var user = Scan(userRoot, null, "Настройки текущего пользователя Windows", stop.Token, true);
-            channel.Writer.TryWrite(value => value with { Roots = value.Roots.Select(node => node.Path == userRoot ? user : node).ToArray() });
+            void PublishUser(ProjectFileNode user) => channel.Writer.TryWrite(value => value with
+            { Roots = value.Roots.Select(node => node.Path == userRoot ? user : node).ToArray() });
+            PublishUser(Scan(userRoot, null, "Настройки текущего пользователя Windows", stop.Token, true, PublishUser));
             foreach (var directory in distributionRoots)
             {
                 if (directory.Equals(userRoot, StringComparison.OrdinalIgnoreCase) || IsInside(directory, userRoot)) continue;
@@ -107,7 +112,7 @@ internal sealed class LocalProjectFiles
         yield return snapshot with { Roots = Finish(snapshot.Roots) };
     }
 
-    private ProjectFileNode ReadProject(LocalProjectFilesProject project, CancellationToken ct)
+    private ProjectFileNode ReadProject(LocalProjectFilesProject project, CancellationToken ct, Action<ProjectFileNode> progress)
     {
         var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var unknown = new List<ProjectFileNode>();
@@ -167,10 +172,17 @@ internal sealed class LocalProjectFiles
             if (IsInside(path, project.Project.RepositoryPath)) Insert(children, project.Project.RepositoryPath, node);
             else children.Add(node with { Name = path });
         }
-        var build = Scan(Path.Combine(project.Project.RepositoryPath, "build"), project.Project.Id, "Результаты сборок и запусков", ct);
-        children.RemoveAll(node => node.Path?.Equals(build.Path, StringComparison.OrdinalIgnoreCase) == true);
-        children.Insert(0, build);
         children.AddRange(unknown);
+        var buildPath = Path.Combine(project.Project.RepositoryPath, "build");
+        children.RemoveAll(node => node.Path?.Equals(buildPath, StringComparison.OrdinalIgnoreCase) == true);
+        children.Insert(0, new("build", buildPath, ProjectFileKind.Directory) { Owner = project.Project.Id, Description = "Результаты сборок и запусков" });
+        progress(ProjectNode(project, children.ToArray()));
+        void PublishBuild(ProjectFileNode value)
+        {
+            children[0] = value;
+            progress(ProjectNode(project, children.ToArray()));
+        }
+        PublishBuild(Scan(buildPath, project.Project.Id, "Результаты сборок и запусков", ct, progress: PublishBuild));
         return ProjectNode(project, children);
     }
 
@@ -178,7 +190,8 @@ internal sealed class LocalProjectFiles
         new(project.Project.RepositoryPath, project.Project.RepositoryPath, ProjectFileKind.Directory)
         { Owner = project.Project.Id, Description = "Файлы настроек проекта и результаты сборок", Children = children };
 
-    private ProjectFileNode Scan(string path, string? owner, string description, CancellationToken ct, bool userStore = false)
+    private ProjectFileNode Scan(string path, string? owner, string description, CancellationToken ct, bool userStore = false,
+        Action<ProjectFileNode>? progress = null)
     {
         ct.ThrowIfCancellationRequested();
         var node = Metadata(path, owner, description, ProjectFileKind.Directory);
@@ -189,13 +202,15 @@ internal sealed class LocalProjectFiles
         var children = new List<ProjectFileNode>();
         try
         {
-            foreach (var child in Directory.EnumerateFileSystemEntries(path))
+            foreach (var child in enumerate(path))
             {
                 ct.ThrowIfCancellationRequested();
                 var childDescription = userStore ? UserDescription(child) : "";
                 var metadata = Metadata(child, owner, childDescription, ProjectFileKind.File);
                 children.Add(metadata.Kind == ProjectFileKind.Directory
                     ? Scan(child, owner, childDescription, ct, userStore) : metadata);
+                if (children.Count == 1 || children.Count % 128 == 0)
+                    progress?.Invoke(node with { Children = children.ToArray(), ChildrenComplete = false, Measurement = ProjectFileMeasurement.Unavailable });
             }
             var complete = node with { Children = children, ChildrenComplete = true,
                 Bytes = children.Count == 0 ? 0 : null, HasDirectMeasurement = children.Count == 0 };

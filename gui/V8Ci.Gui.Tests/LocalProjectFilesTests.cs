@@ -81,5 +81,47 @@ public sealed class LocalProjectFilesTests : IDisposable
         blocked.SetResult([]);
     }
 
+    [Fact]
+    public async Task BlockedEnumerationPreservesMeasuredLowerBoundAndEndsAtDeadline()
+    {
+        Write("repo/v8ci.yaml", "project: v8project.yaml\n");
+        var first = Write("repo/build/first.bin", new string('a', 100));
+        using var release = new ManualResetEventSlim();
+        IEnumerable<string> Enumerate(string path)
+        {
+            if (path == Path.GetDirectoryName(first))
+            {
+                yield return first;
+                release.Wait();
+            }
+            else foreach (var item in Directory.EnumerateFileSystemEntries(path)) yield return item;
+        }
+        var source = new LocalProjectFiles(new(new("current", Path.GetFullPath(Path.Combine(root, "repo"))), Path.GetFullPath(Path.Combine(root, "repo/v8ci.yaml"))),
+            [], Path.GetFullPath(Path.Combine(root, "user/.v8-ci")), [], timeout: TimeSpan.FromMilliseconds(300), enumerate: Enumerate);
+        try
+        {
+            var snapshot = await Read(source).WaitAsync(TimeSpan.FromSeconds(3));
+            var build = Assert.Single(All(ProjectFilesTree.Build(snapshot, false).Roots), node => node.Path == Path.GetDirectoryName(first));
+            Assert.Equal(100, build.Bytes);
+            Assert.Equal(ProjectFileMeasurement.Partial, build.Measurement);
+        }
+        finally { release.Set(); }
+    }
+
+    [Fact]
+    public async Task OnlyConfiguredManagedComponentManifestAddsCleanupAnnotation()
+    {
+        Write("repo/v8ci.yaml", "project: v8project.yaml\n");
+        Write("components/01_AstraLinux/.v8-ci-manifest.json", "{\"Identity\":\"" + new string('a',64) + "\",\"Files\":[],\"Derived\":[],\"Retired\":[]}");
+        Write("components/05_v8-runner/runner", "binary");
+        Write("components/06_SonarScanner/cache", "archive");
+        var source = new LocalProjectFiles(new(new("current", Path.GetFullPath(Path.Combine(root,"repo"))),Path.GetFullPath(Path.Combine(root,"repo/v8ci.yaml"))),
+            [], Path.GetFullPath(Path.Combine(root,"user/.v8-ci")), [Path.GetFullPath(Path.Combine(root,"components"))]);
+        var nodes = All((await Read(source)).Roots).ToArray();
+        Assert.Contains(nodes, node => node.Name == "01_AstraLinux" && node.Cleanup == ProjectFileCleanup.Contents);
+        Assert.Contains(nodes, node => node.Name == "05_v8-runner" && node.Cleanup == ProjectFileCleanup.None);
+        Assert.Contains(nodes, node => node.Name == "06_SonarScanner" && node.Cleanup == ProjectFileCleanup.None);
+    }
+
     public void Dispose() => Directory.Delete(root, true);
 }
