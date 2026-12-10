@@ -346,6 +346,15 @@ internal sealed class ServerProjectFiles
         for (var index = 0; index < roots.Count; index++)
         {
             var node = roots[index];
+            if (node.Kind == ProjectFileKind.Group && node.Path is null
+                && node.Children.Any(child => child.Path == value.Path || child.Path is not null
+                    && value.Path!.StartsWith(child.Path.TrimEnd('/') + "/", StringComparison.Ordinal)))
+            {
+                var grouped = node.Children.ToList();
+                Insert(grouped, value);
+                roots[index] = node with { Children = grouped };
+                return;
+            }
             if (node.Path == value.Path)
             {
                 roots[index] = value with

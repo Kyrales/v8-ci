@@ -282,6 +282,33 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.True(process.ExitCode==0,await error+await output);
     }
 
+    [Fact]
+    public async Task ExternalManagedRootKeepsDescendantsInsideItsProjectBranch()
+    {
+        const string url="https://git.example/team/repo";
+        var ciPath="/external/ci/"+Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(url)));
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.StartsWith("# v8-ci-project-files-read",StringComparison.Ordinal))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            var data=json.RootElement;var mode=data.GetProperty("Mode").GetString();
+            if(mode=="policy")return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize("continuation:\n  managed_state_roots:\n    primary: /external/ci\n"),""));
+            if(mode=="discover")return Task.FromResult(new ServerCommandResult(0,"{\"Nodes\":[],\"NextOffset\":null}",""));
+            var path=data.GetProperty("Path").GetString()!;
+            if(path!=ciPath)throw new IOException();
+            var node=new ProjectFileNode("repo",path,ProjectFileKind.Directory){Measurement=ProjectFileMeasurement.Complete,
+                Children=[new("artifact",path+"/artifact",ProjectFileKind.File){Bytes=250,Measurement=ProjectFileMeasurement.Complete}]};
+            return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{Nodes=new[]{node},NextOffset=(int?)null}),""));
+        });
+        ProjectFilesSnapshot? last=null;
+        await foreach(var snapshot in new ServerProjectFiles(Profile with{ProjectUrl=url},Project,ssh).ReadAsync(default))last=snapshot;
+        var separate=Assert.Single(last!.Roots,node=>node.Kind==ProjectFileKind.Group);
+        var project=Assert.Single(separate.Children,node=>node.Path==ciPath);
+        Assert.Contains(project.Children,node=>node.Path==ciPath+"/artifact");
+        Assert.DoesNotContain(separate.Children,node=>node.Path==ciPath+"/artifact");
+        Assert.Equal(250,Assert.Single(ProjectFilesTree.Build(last,false).Roots,node=>node.Kind==ProjectFileKind.Group).Bytes);
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 
