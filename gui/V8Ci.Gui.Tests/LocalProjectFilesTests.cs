@@ -281,5 +281,55 @@ public sealed class LocalProjectFilesTests : IDisposable
         Assert.DoesNotContain("TOKEN=hidden",System.Text.Json.JsonSerializer.Serialize(snapshot));
     }
 
+    [Fact]
+    public async Task WindowsJunctionInConfigurationChainAndBuildIsNotTraversed()
+    {
+        Write("repo/v8ci.yaml","project: linked/runner.yaml\n");
+        var target=Path.GetFullPath(Path.Combine(root,"outside"));
+        Write("outside/runner.yaml","tests:\n  va:\n    params_path: params.json\n");Write("outside/params.json","{}");
+        var junction=Path.GetFullPath(Path.Combine(root,"repo/linked"));
+        var build=Path.GetFullPath(Path.Combine(root,"repo/build"));Directory.CreateDirectory(build);
+        var nested=Path.Combine(build,"foreign");
+        using var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("powershell.exe")
+        {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
+            ArgumentList={"-NoProfile","-NonInteractive","-Command",
+                "New-Item -ItemType Junction -Path '"+junction.Replace("'","''")+"' -Target '"+target.Replace("'","''")+"' | Out-Null; New-Item -ItemType Junction -Path '"+nested.Replace("'","''")+"' -Target '"+target.Replace("'","''")+"' | Out-Null"}})!;
+        await process.WaitForExitAsync();Assert.Equal(0,process.ExitCode);
+        try
+        {
+            var nodes=All((await Read(Source())).Roots).ToArray();
+            Assert.Contains(nodes,node=>node.Path==Path.Combine(junction,"runner.yaml")&&node.Measurement==ProjectFileMeasurement.Unavailable);
+            Assert.Contains(nodes,node=>node.Path==nested&&node.Measurement==ProjectFileMeasurement.Unavailable&&node.Children.Count==0);
+            Assert.DoesNotContain(nodes,node=>node.Name=="params.json");
+        }
+        finally { Directory.Delete(junction);Directory.Delete(nested); }
+    }
+
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task ActualDesktopFileManagerReadsRawImageMetadataWithoutOperations()
+    {
+        var executable=Environment.GetEnvironmentVariable("V8CI_GUI_DOCKER_ACCEPTANCE")??throw new InvalidOperationException("Set Docker executable");
+        var config=Write("repo/v8ci.yaml","project: v8project.yaml\n");
+        var host=Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+            .ToDictionary(pair=>(string)pair.Key,pair=>(string)pair.Value!,StringComparer.OrdinalIgnoreCase);
+        var project=ProjectCatalog.Resolve(Path.Combine(root,"repo"));
+        var owner=new OperationSnapshot(Guid.NewGuid(),project,OperationKind.Plan,executable,[],project.RepositoryPath,host,[],[]);
+        using var operations=new OperationRegistry(Path.Combine(root,"operations"));
+        using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var desktop=await new LocalDesktop(executable,operations).ProbeAsync(owner,stop.Token);
+        var runtime=new DockerRuntime(executable);
+        var listed=await new DockerClient(executable,owner).ListImageReferencesAsync(desktop.Identity.Context,stop.Token);
+        if(listed.Count==0)return;
+        var expected=listed[0];
+        var store=new LocalImageSettingsStore(Path.Combine(root,"settings"));
+        await store.SaveAsync(new(project.Id,config),new(new(),[]){WorkingImage=new(null,expected,desktop.EngineId)},stop.Token);
+        var before=Directory.GetFiles(Path.Combine(root,"settings"),"*",SearchOption.AllDirectories).ToDictionary(path=>path,File.ReadAllBytes);
+        var nodes=await LocalProjectFiles.ReadImagesAsync(executable,owner,desktop,[new(project,config)],project.Id,store,stop.Token);
+        Assert.Contains(nodes,node=>node.IsWorkingImage&&node.Path==expected.Reference&&node.Bytes>=0);
+        Assert.Empty(operations.Records);
+        Assert.All(before,pair=>Assert.Equal(pair.Value,File.ReadAllBytes(pair.Key)));
+    }
+
     public void Dispose() => Directory.Delete(root, true);
 }

@@ -205,7 +205,24 @@ public sealed class ProjectFilesDialogTests
             new("sonarsource/sonar-scanner-cli:latest","sonarsource/sonar-scanner-cli:latest",ProjectFileKind.Image)
             { Description="Общий образ v8-ci",Bytes=650_000_000,Modified=date,Measurement=ProjectFileMeasurement.Complete }] }])
         { CleanupRules=["1. Автоматически очищать старые данные v8-ci. Срок хранения 3 дня. Расписание *-*-* 06,18:00:00 Europe/Moscow.","4. Не хранить системные дистрибутивы для образа на сервере"] };
-        var dialog = new ProjectFilesDialog(server?"Менеджер файлов на сервере по проекту":"Менеджер файлов на текущем ПК по проекту", "Сервер · Ubuntu · 192.168.1.88     Проект · v8_ci_gitlab",data,Empty)
+        if(!server)
+        {
+            const string userRoot="C:\\Users\\Oleg\\.v8-ci";
+            data=data with{Roots=[new(rootPath,rootPath,ProjectFileKind.Directory){Owner="current",Children=[
+                new("build",rootPath+"\\build",ProjectFileKind.Directory){Children=[File("results.xml",rootPath+"\\build\\results.xml",25_000_000)]},
+                File("v8ci.yaml",rootPath+"\\v8ci.yaml",7000) with{Description="Настройки v8-ci"},
+                File("v8project.yaml",rootPath+"\\v8project.yaml",12000) with{Description="Настройки v8-runner-rust и YAxUnit"},
+                File("v8project.local.yaml",rootPath+"\\v8project.local.yaml",4000),
+                new("tools",rootPath+"\\tools",ProjectFileKind.Directory){Children=[File("VAParams.json",rootPath+"\\tools\\VAParams.json",1200)]}]},
+                new(userRoot,userRoot,ProjectFileKind.Directory){Description="Настройки текущего пользователя Windows",Children=[
+                    File("projects.json",userRoot+"\\projects.json",2000) with{Description="Каталог проектов"},
+                    File("servers.json",userRoot+"\\servers.json",7000) with{Description="Серверы и привязки проектов"},
+                    new("cache",userRoot+"\\cache",ProjectFileKind.Directory){Bytes=190_000_000,HasDirectMeasurement=true,Measurement=ProjectFileMeasurement.Complete,Description="Скачанные компоненты и временные файлы"},
+                    new("security",userRoot+"\\security",ProjectFileKind.Directory){Bytes=8000,HasDirectMeasurement=true,Measurement=ProjectFileMeasurement.Complete,Description="Политики и защищённое хранилище"}]},data.Roots[^1]],
+                CleanupRules=["1. Временные файлы удаляет создавшая их операция, включая обработанный сбой.","2. Прежние управляемые файлы компонентов удаляются после проверки нового комплекта."]};
+        }
+        var context=server?"Сервер · Ubuntu · 192.168.1.88     Проект · v8_ci_gitlab":"Текущий ПК     Проект · v8_ci_gitlab";
+        var dialog = new ProjectFilesDialog(server?"Менеджер файлов на сервере по проекту":"Менеджер файлов на текущем ПК по проекту",context,data,Empty)
         { Width=width,Height=height,Left=-20000,Top=-20000,ShowInTaskbar=false };
         try
         {
