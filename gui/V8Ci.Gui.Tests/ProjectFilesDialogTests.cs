@@ -124,6 +124,51 @@ public sealed class ProjectFilesDialogTests
         finally{dialog.Close();}
     });
 
+    [Fact]
+    public Task LocalOpenSearchAndOtherProjectsDoNotChangeFixtureFiles() => Sta.RunAsync(async () =>
+    {
+        var root=Directory.CreateTempSubdirectory("project-files-readonly-ui-").FullName;
+        Directory.CreateDirectory(System.IO.Path.Combine(root,"current"));Directory.CreateDirectory(System.IO.Path.Combine(root,"other"));
+        System.IO.File.WriteAllText(System.IO.Path.Combine(root,"current/v8ci.yaml"),"project: v8project.yaml\n");
+        System.IO.File.WriteAllText(System.IO.Path.Combine(root,"other/v8ci.yaml"),"project: v8project.yaml\n");
+        var before=Directory.GetFiles(root,"*",SearchOption.AllDirectories).ToDictionary(path=>path,System.IO.File.ReadAllBytes);
+        var source=new LocalProjectFiles(new(new("current",System.IO.Path.Combine(root,"current")),System.IO.Path.Combine(root,"current/v8ci.yaml")),
+            [new(new("other",System.IO.Path.Combine(root,"other")),System.IO.Path.Combine(root,"other/v8ci.yaml"))],System.IO.Path.Combine(root,"user/.v8-ci"),[]);
+        var dialog=new ProjectFilesDialog("Менеджер файлов на текущем ПК по проекту","current",source.KnownPaths(),source.ReadAsync);
+        try
+        {
+            await dialog.LoadSnapshotAsync();
+            ((TextBox)dialog.FindName("SearchBox")).Text="v8ci";
+            ((CheckBox)dialog.FindName("OtherProjects")).IsChecked=true;
+            Assert.Equal(before.Keys.Order(),Directory.GetFiles(root,"*",SearchOption.AllDirectories).Order());
+            Assert.All(before,pair=>Assert.Equal(pair.Value,System.IO.File.ReadAllBytes(pair.Key)));
+            Assert.False(Directory.Exists(System.IO.Path.Combine(root,"user")));
+        }
+        finally{dialog.Close();Directory.Delete(root,true);}
+    });
+
+    [Fact]
+    public Task SavedPathNoticeAndKnownRowsSurviveUnavailableMetadata() => Sta.RunAsync(async () =>
+    {
+        var initial=Snapshot with{Notice="Показаны сохранённые пути сервера"};
+        async IAsyncEnumerable<ProjectFilesSnapshot> Read([EnumeratorCancellation] CancellationToken ct)
+        {
+            await Task.CompletedTask;
+            yield return initial with{Roots=initial.Roots.Select(node=>node.Kind==ProjectFileKind.Images
+                ?node with{Measurement=ProjectFileMeasurement.Unavailable}:node).ToArray()};
+        }
+        var dialog=new ProjectFilesDialog("Менеджер файлов на сервере по проекту","current",initial,Read);
+        try
+        {
+            await dialog.LoadSnapshotAsync();
+            Assert.Equal(initial.Notice,dialog.NoticeText);
+            var tree=(TreeView)dialog.FindName("FilesTree");
+            Assert.Contains(tree.Items.OfType<ProjectFileNode>(),node=>node.Kind==ProjectFileKind.Images&&node.Measurement==ProjectFileMeasurement.Unavailable);
+            Assert.Contains(tree.Items.OfType<ProjectFileNode>(),node=>node.Path=="/srv");
+        }
+        finally{dialog.Close();}
+    });
+
     [Theory]
     [InlineData(ProjectFileKind.File,false,"C:\\project with spaces\\config.yaml","Копировать полный путь")]
     [InlineData(ProjectFileKind.Image,false,"registry.example/project:tag","Копировать имя образа с тегом")]
