@@ -154,6 +154,7 @@ def text_record(path):
 def discover():
  result=[]
  for base,field,marker in [('/srv/v8-ci/inputs','inputs','.v8-ci-owner'),('/srv/v8-ci/ci-image-builds','Scope','.project.json'),(p['State'].rstrip('/')+'/direct','identity','.project.json')]:
+  if p.get('DiscoverRoots') is not None and base not in p['DiscoverRoots']: continue
   try: fd=open_physical(base,True)
   except (OSError,ValueError): continue
   try:
@@ -178,6 +179,7 @@ def discover():
     except OSError: continue
   finally: os.close(fd)
  for path in sorted(set(item['LegacyBuild'] for item in p['Projects'])):
+  if p.get('DiscoverRoots') is not None and not any(path.startswith(root.rstrip('/')+'/') for root in p['DiscoverRoots']): continue
   owners=[item['Owner'] for item in p['Projects'] if item['LegacyBuild']==path]
   if len(set(owners))!=1: continue
   try:

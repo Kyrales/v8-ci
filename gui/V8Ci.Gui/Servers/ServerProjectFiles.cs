@@ -17,11 +17,16 @@ internal sealed class ServerProjectFiles
     private readonly IServerSsh ssh;
     private readonly TimeSpan timeout;
     private readonly string owner;
+    private readonly string? projectName;
     private readonly Dictionary<string, ServerProfile> projects;
     private readonly HashSet<string> recursive = new(StringComparer.Ordinal);
+    private HashSet<string> knownAllowed = [];
+    private HashSet<string> knownManaged = [];
+    private IReadOnlyList<ServerProjectFilesTimers.RetentionRule> knownRetention = [];
+    private ProjectFilesSnapshot? knownLayout;
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
 
-    internal ServerProjectFiles(ServerProfile profile, LocalProjectKey project, IServerSsh ssh, TimeSpan? timeout = null)
+    internal ServerProjectFiles(ServerProfile profile, LocalProjectKey project, IServerSsh ssh, TimeSpan? timeout = null, string? projectName = null)
     {
         // Deep-copy persisted collections as well as the selected profile before background work starts.
         this.profile = JsonSerializer.Deserialize<ServerProfile>(JsonSerializer.Serialize(profile))! with { ProjectScope = profile.ProjectScope };
@@ -29,6 +34,7 @@ internal sealed class ServerProjectFiles
         this.ssh = ssh;
         this.timeout = timeout ?? TimeSpan.FromSeconds(45);
         owner = project.ProjectId;
+        this.projectName = projectName;
         var currentKey = ServerProjectProfiles.Key(project);
         projects = [];
         foreach (var key in profile.ProjectBindings.Keys.Append(currentKey).Distinct())
@@ -104,7 +110,7 @@ internal sealed class ServerProjectFiles
             roots = roots.Select(AddUnknown).ToList();
         }
         roots.Add(new("Образы", null, ProjectFileKind.Images) { Description = WorkingReference is null ? "Рабочий образ проекта не выбран" : "Проверяем рабочий образ проекта" });
-        return new(owner, roots) { CleanupRules = Rules() };
+        return knownLayout = new(owner, roots) { CleanupRules = Rules() };
     }
 
     private IReadOnlyList<string> Rules()
@@ -122,6 +128,7 @@ internal sealed class ServerProjectFiles
     internal async IAsyncEnumerable<ProjectFilesSnapshot> ReadAsync([EnumeratorCancellation] CancellationToken ct)
     {
         var snapshot = KnownPaths();
+        knownRetention = [];
         IReadOnlyList<ServerProjectFilesTimers.RetentionRule> retentionRoots = [];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         stop.CancelAfter(timeout);
@@ -157,6 +164,7 @@ internal sealed class ServerProjectFiles
                 await Publish(current =>
                 {
                     retentionRoots = status.Rules;
+                    knownRetention = status.Rules;
                     var roots = current.Roots;
                     foreach (var service in services) roots = WithInserted(roots, service);
                     return current with { Roots = roots, CleanupRules = new[] { status.Description }.Concat(current.CleanupRules.Skip(1)).ToArray() };
@@ -239,7 +247,10 @@ internal sealed class ServerProjectFiles
             {
                 var inspected = await Read("inspect", ids, catalog.EngineId).ConfigureAwait(false);
                 if (inspected.EngineId != catalog.EngineId) throw new IOException("Docker Engine изменился");
-                nodes.AddRange(ProjectFilesImages.Read(inspected.Images.GetRawText(), owner, bindings, ImageLabels(), catalog.SharedIds));
+                nodes.AddRange(ProjectFilesImages.Read(inspected.Images.GetRawText(), owner, bindings, ImageLabels(), catalog.SharedIds,
+                    projectName is null ? null : projects.GroupBy(pair => ProjectId(pair.Key)).ToDictionary(group => group.Key,
+                        group => group.Key == owner ? projectName : group.First().Value.ImageInputs?.ProjectName ?? System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(JsonSerializer.Deserialize<string[]>(group.First().Key)![1])) ?? "")));
+                nodes = nodes.DistinctBy(node => node.Path, StringComparer.Ordinal).ToList();
                 partial |= inspected.Partial;
                 await PublishImages(ProjectFileMeasurement.Pending);
             }
@@ -354,7 +365,61 @@ internal sealed class ServerProjectFiles
             paths.Add(node);
             await publish(current => current with { Roots = WithInserted(current.Roots, node) });
         }
-        var queue = new Queue<(ProjectFileNode Node, bool Scan, int Offset)>(paths.Select(node => (node, recursive.Contains(node.Path!), 0)));
+        knownAllowed = allowedRoots; knownManaged = managedRoots;
+        await ReadFileQueue(paths.Select(node => (node, recursive.Contains(node.Path!))), allowedRoots, managedRoots, publish, ct).ConfigureAwait(false);
+    }
+
+    internal async Task<ProjectFilesSnapshot> RefreshDirectoryAsync(ProjectFilesSnapshot snapshot, ProjectFileNode directory, CancellationToken ct)
+    {
+        if (directory.Path is not { } path || directory.Kind != ProjectFileKind.Directory) return snapshot;
+        var original = Flatten(snapshot.Roots).Single(node => node.Path == path);
+        bool Inside(string child, string parent) => child == parent || child.StartsWith(parent.TrimEnd('/') + "/", StringComparison.Ordinal);
+        var scoped = new[] { StorageRoot + "/inputs", StorageRoot + "/ci-image-builds", profile.StateRoot.TrimEnd('/') + "/direct" }
+            .Concat(knownManaged).Where(root => Inside(root, path)).ToArray();
+        var traverse = recursive.Any(root => Inside(path, root));
+        var branch = traverse ? original with { Children = [], Bytes = null, HasDirectMeasurement = false } : original;
+        if (scoped.Length > 0)
+        {
+            ProjectFileNode ClearScoped(ProjectFileNode node) => scoped.Contains(node.Path)
+                ? node with { Children = knownLayout is null ? [] : Flatten(knownLayout.Roots).FirstOrDefault(known => known.Path == node.Path)?.Children ?? [], Bytes = 0, HasDirectMeasurement = false }
+                : node with { Children = node.Children.Select(ClearScoped).ToArray() };
+            branch = ClearScoped(branch);
+        }
+        var working = snapshot with { Roots = [branch] };
+        var script = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string,string>(), false);
+        var discovered = scoped.Length == 0 ? new Package([], null) : await ReadPackage(new
+        {
+            Mode = "discover", State = profile.StateRoot, AllowedRoots = knownAllowed.ToArray(), DiscoverRoots = scoped,
+            Projects = projects.Select(pair => new
+            {
+                Owner = ProjectId(pair.Key), ProjectId = ProjectId(pair.Key), Scope = pair.Value.ProjectScope ?? pair.Value.ProjectUrl ?? BuildScope(pair.Value),
+                InputScopes = new[] { Hash(BuildScope(pair.Value)), Hash(BuildScope(pair.Value) + "/" + pair.Key), pair.Value.ImageInputs?.Base.StorageScope }.OfType<string>().ToArray(),
+                LegacyBuild = StorageRoot + "/ci-image-builds/" + BuildScope(pair.Value),
+                LegacyDirect = profile.StateRoot.TrimEnd('/') + "/direct/" + ProjectId(pair.Key)
+            }).ToArray()
+        }, script, ct).ConfigureAwait(false);
+        foreach (var node in discovered.Nodes.Where(node => node.Path is not null && Inside(node.Path, path)
+            && node.Owner is not null && projects.Keys.Any(key => ProjectId(key) == node.Owner)))
+        { recursive.Add(node.Path!); working = working with { Roots = WithInserted(working.Roots, node) }; }
+        // The known CI project branch remains valid even when it does not yet exist.
+        foreach (var node in Flatten(original.Children).Where(node => node.Owner is not null && node.Path is not null
+            && knownManaged.Any(root => node.Path[..node.Path.LastIndexOf('/')] == root)))
+            working = working with { Roots = WithInserted(working.Roots, node with { Children = [] }) };
+        var requests = traverse ? new[] { (branch, true) }
+            : Flatten(working.Roots).Where(node => node.Path is not null).Select(node => (node, recursive.Contains(node.Path!))).ToArray();
+        ValueTask Publish(Func<ProjectFilesSnapshot, ProjectFilesSnapshot> update) { working = update(working); return ValueTask.CompletedTask; }
+        await ReadFileQueue(requests, knownAllowed, knownManaged, Publish, ct).ConfigureAwait(false);
+        var updated = ApplyRetention(Finish(working.Roots), knownRetention).Single(node => node.Path == path);
+        var roots = ProjectFilesTree.ReplaceBranch(snapshot.Roots, updated);
+        return snapshot with { Roots = roots, CleanupPaths = CleanupPaths(roots, knownRetention) };
+    }
+
+    private async Task ReadFileQueue(IEnumerable<(ProjectFileNode Node, bool Scan)> requests,
+        HashSet<string> allowedRoots, HashSet<string> managedRoots,
+        Func<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>, ValueTask> publish, CancellationToken ct)
+    {
+        var script = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string, string>(), false);
+        var queue = new Queue<(ProjectFileNode Node, bool Scan, int Offset)>(requests.Select(request => (request.Node, request.Scan, 0)));
         var visited = new Dictionary<string, bool>(StringComparer.Ordinal);
         while (queue.TryDequeue(out var request))
         {

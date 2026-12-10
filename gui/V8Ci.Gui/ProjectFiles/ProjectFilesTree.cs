@@ -56,6 +56,9 @@ public sealed record ProjectFilesView(IReadOnlyList<ProjectFileNode> Roots, long
 
 public static class ProjectFilesTree
 {
+    internal static IReadOnlyList<ProjectFileNode> ReplaceBranch(IReadOnlyList<ProjectFileNode> nodes, ProjectFileNode branch) =>
+        nodes.Select(node => node.Path == branch.Path ? branch : node with { Children = ReplaceBranch(node.Children, branch) }).ToArray();
+
     public static ProjectFilesView Build(ProjectFilesSnapshot snapshot, bool showOtherProjects)
     {
         var scoped = Scope(snapshot.Roots, snapshot.CurrentProject, showOtherProjects, null);

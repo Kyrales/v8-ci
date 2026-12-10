@@ -118,7 +118,10 @@
    </ScrollViewer>
   </Expander>
   <DockPanel Grid.Row="7">
-   <Button Content="Закрыть" DockPanel.Dock="Right" Click="CloseDialog" IsCancel="True" MinWidth="100"/>
+   <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+    <Button x:Name="RefreshButton" Content="Обновить" Click="RefreshAll" MinWidth="100" Margin="0,0,8,0"/>
+    <Button Content="Закрыть" Click="CloseDialog" IsCancel="True" MinWidth="100"/>
+   </StackPanel>
    <StackPanel VerticalAlignment="Center"><TextBlock Text="ПКМ по строке → копировать полный путь или имя образа с тегом" Foreground="{DynamicResource MutedBrush}" FontSize="12"/>
     <TextBlock x:Name="CopyStatus" Foreground="{DynamicResource SuccessBrush}" FontSize="12"/></StackPanel>
   </DockPanel>

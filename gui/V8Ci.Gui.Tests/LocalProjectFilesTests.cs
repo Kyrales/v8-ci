@@ -24,6 +24,64 @@ public sealed class LocalProjectFilesTests : IDisposable
     { var last = source.KnownPaths(); await foreach (var snapshot in source.ReadAsync(default)) last = snapshot; return last; }
 
     [Fact]
+    public async Task ConfiguredImageAndCustomRepositoryAreShownBeforeTheyHaveBindings()
+    {
+        Write("repo/v8ci.yaml","project: v8project.yaml\n");
+        var id="sha256:"+new string('a',64);var configured="sha256:"+new string('b',64);
+        var state=Write("docker-state.json",new JsonObject{["components"]=true,["context"]="desktop-linux",["endpoint"]="npipe:////./pipe/dockerDesktopLinuxEngine",
+            ["targetReference"]="custom/target:one",["candidateId"]=id,["scenario"]="success",["images"]=new JsonArray(
+                new JsonObject{["reference"]="custom/target:one",["id"]=id,["size"]=100,["labels"]=new JsonObject()},
+                new JsonObject{["reference"]="other/run:active",["id"]=configured,["size"]=200,["labels"]=new JsonObject()})}.ToJsonString());
+        var probe=new Dictionary<string,string>{["V8CI_TEST_DOCKER_STATE"]=state};
+        var executable=Path.Combine(AppContext.BaseDirectory,"TestProcess","V8Ci.Gui.TestProcess.exe");
+        var project=ProjectCatalog.Resolve(Path.Combine(root,"repo"));
+        var owner=new OperationSnapshot(Guid.NewGuid(),project,OperationKind.Plan,executable,[],project.RepositoryPath,probe,[],[]);
+        using var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        var desktop=await new LocalDesktop(executable,registry,probe).ProbeAsync(owner,default);
+        var store=new LocalImageSettingsStore(Path.Combine(root,"settings"));
+        await store.SaveAsync(new(project.Id,Path.Combine(project.RepositoryPath,"v8ci.yaml")),new(new(){TargetRepository="custom/target"},[]),default);
+        var rows=await LocalProjectFiles.ReadImagesAsync(executable,owner,desktop,[new(project,Path.Combine(project.RepositoryPath,"v8ci.yaml"))],project.Id,store,
+            default,probeEnvironment:probe,configuredImage:"other/run:active");
+        Assert.Contains(rows,node=>node.Path=="custom/target:one");
+        Assert.Contains(rows,node=>node.Path=="other/run:active"&&node.IsWorkingImage);
+    }
+
+    [Fact]
+    public async Task RefreshFilteredSettingsBranchRetainsOtherConfiguredFiles()
+    {
+        Write("repo/v8ci.yaml","project: v8project.yaml\nsyntax:\n  exception_file: tools/exceptions.txt\n");
+        Write("repo/v8project.yaml","tests:\n  va:\n    params_path: tools/VAParams.json\n");
+        Write("repo/tools/VAParams.json","{}");Write("repo/tools/exceptions.txt","known");Write("repo/tools/unrelated.txt","hidden");
+        var source=Source();var initial=await Read(source);
+        var branch=Assert.Single(All(initial.Roots),node=>node.Name=="tools");
+        var updated=await source.RefreshDirectoryAsync(initial,branch with{Children=branch.Children.Take(1).ToArray()},default);
+        Assert.Equal(2,Assert.Single(All(updated.Roots),node=>node.Name=="tools").Children.Count);
+        Assert.DoesNotContain(All(updated.Roots),node=>node.Name=="unrelated.txt");
+    }
+
+    [Fact]
+    public async Task RefreshDirectoryOnlyEnumeratesItsBranchAndRecalculatesParents()
+    {
+        Write("repo/v8ci.yaml");
+        var old = Write("repo/build/one/old", "abc");
+        Write("repo/build/two/unchanged", "12345");
+        var enumerated = new List<string>(); var imageReads = 0;
+        IEnumerable<string> Enumerate(string path) { enumerated.Add(path); return Directory.EnumerateFileSystemEntries(path); }
+        var source = new LocalProjectFiles(new(new("current",Path.Combine(root,"repo")),Path.Combine(root,"repo/v8ci.yaml")), [],
+            Path.Combine(root,"user/.v8-ci"), [], _ => { imageReads++; return Task.FromResult<IReadOnlyList<ProjectFileNode>>([]); }, enumerate: Enumerate);
+        var initial = await Read(source);
+        enumerated.Clear(); File.Delete(old); Write("repo/build/one/new", "abcdefg");
+        var branch = Assert.Single(All(initial.Roots), node => node.Name == "one");
+        var updated = await source.RefreshDirectoryAsync(initial, branch, default);
+        Assert.All(enumerated, path => Assert.Equal(branch.Path,path));
+        Assert.Equal(1,imageReads);
+        Assert.DoesNotContain(All(updated.Roots),node=>node.Path==old);
+        var view = ProjectFilesTree.Build(updated,false);
+        Assert.Equal(12,Assert.Single(All(view.Roots),node=>node.Name=="build").Bytes);
+        Assert.Equal(5,Assert.Single(All(view.Roots),node=>node.Name=="two").Bytes);
+    }
+
+    [Fact]
     public async Task DirectoryProgressIsCoalescedWithoutLosingFinalFilesOrBytes()
     {
         Write("repo/v8ci.yaml");

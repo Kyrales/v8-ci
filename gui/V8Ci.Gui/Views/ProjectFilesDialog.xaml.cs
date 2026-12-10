@@ -14,8 +14,12 @@ public partial class ProjectFilesDialog : Window
     private readonly CancellationTokenSource stop;
     private readonly Func<CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>> read;
     private readonly Action<string> copyText;
+    private readonly Func<CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>> refreshAll;
+    private readonly Func<ProjectFileNode, CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>>? refreshDirectory;
     private ProjectFilesSnapshot snapshot;
     private bool started;
+    private bool loading;
+    private readonly bool showInitialProgress;
     private readonly Dictionary<string, bool> expansion = new(StringComparer.Ordinal);
     internal string TotalText => TotalLabel.Text;
     internal string NoticeText => NoticeLabel.Text;
@@ -23,13 +27,20 @@ public partial class ProjectFilesDialog : Window
 
     public ProjectFilesDialog(string title, string context, ProjectFilesSnapshot initial,
         Func<CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>> read, CancellationToken contextToken = default,
-        Action<string>? copyText = null)
+        Action<string>? copyText = null,
+        Func<CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>>? refreshAll = null,
+        Func<ProjectFileNode, CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>>? refreshDirectory = null,
+        bool showInitialProgress = true)
     {
         snapshot = initial;
         this.read = read;
         this.copyText = copyText ?? Clipboard.SetText;
+        this.refreshAll = refreshAll ?? read;
+        this.refreshDirectory = refreshDirectory;
+        this.showInitialProgress = showInitialProgress;
         stop = CancellationTokenSource.CreateLinkedTokenSource(contextToken);
         InitializeComponent();
+        LoadingPanel.Visibility = showInitialProgress ? Visibility.Visible : Visibility.Collapsed;
         Title = title;
         ContextLabel.Text = context;
         CleanupExpander.Header = title.Contains("текущем ПК", StringComparison.Ordinal)
@@ -43,6 +54,15 @@ public partial class ProjectFilesDialog : Window
     {
         if (started || stop.IsCancellationRequested) return;
         started = true;
+        await ReadSnapshotAsync(read, showInitialProgress);
+    }
+
+    private async Task ReadSnapshotAsync(Func<CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>> reader, bool progress = true)
+    {
+        if (loading || stop.IsCancellationRequested) return;
+        loading = true;
+        RefreshButton.IsEnabled = false;
+        LoadingPanel.Visibility = progress ? Visibility.Visible : Visibility.Collapsed;
         // Let the known paths and progress indicator paint before starting any reader.
         await Dispatcher.Yield(DispatcherPriority.Background);
         var updates = Channel.CreateBounded<ProjectFilesSnapshot>(new BoundedChannelOptions(1)
@@ -51,7 +71,7 @@ public partial class ProjectFilesDialog : Window
         {
             try
             {
-                await foreach (var update in read(stop.Token).WithCancellation(stop.Token).ConfigureAwait(false))
+                await foreach (var update in reader(stop.Token).WithCancellation(stop.Token).ConfigureAwait(false))
                 {
                     stop.Token.ThrowIfCancellationRequested();
                     updates.Writer.TryWrite(update);
@@ -79,9 +99,11 @@ public partial class ProjectFilesDialog : Window
         }
         catch (OperationCanceledException) { }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
-        { if (!stop.IsCancellationRequested) NoticeLabel.Text = "Часть данных недоступна. Закройте и снова откройте окно для повторной проверки."; }
-        finally { refresh.Stop(); LoadingPanel.Visibility = Visibility.Collapsed; }
+        { if (!stop.IsCancellationRequested) NoticeLabel.Text = "Часть данных недоступна. Нажмите «Обновить» для повторной проверки."; }
+        finally { refresh.Stop(); loading = false; RefreshButton.IsEnabled = true; LoadingPanel.Visibility = Visibility.Collapsed; }
     }
+
+    private async void RefreshAll(object sender, RoutedEventArgs e) => await ReadSnapshotAsync(refreshAll);
 
     private void FilterChanged(object sender, RoutedEventArgs e)
     { if (FilesTree is not null) Render(sender is CheckBox); }
@@ -191,6 +213,12 @@ public partial class ProjectFilesDialog : Window
             CopyPath(node.CopyValue!);
         };
         menu.Items.Add(copy);
+        if (node.Kind == ProjectFileKind.Directory && refreshDirectory is not null)
+        {
+            var refresh = new MenuItem { Header = "Обновить", IsEnabled = !loading };
+            refresh.Click += async (_, _) => await ReadSnapshotAsync(ct => refreshDirectory(node, ct));
+            menu.Items.Add(refresh);
+        }
         return true;
     }
 

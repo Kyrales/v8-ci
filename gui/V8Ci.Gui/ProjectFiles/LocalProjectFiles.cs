@@ -61,6 +61,35 @@ internal sealed class LocalProjectFiles
         "2. Управляемые дистрибутивы. Прежние управляемые файлы удаляются после проверки и сохранения нового комплекта."
     ];
 
+    internal async Task<ProjectFilesSnapshot> RefreshDirectoryAsync(ProjectFilesSnapshot snapshot, ProjectFileNode directory, CancellationToken ct)
+    {
+        if (directory.Path is null || directory.Kind != ProjectFileKind.Directory) return snapshot;
+        var path = Path.GetFullPath(directory.Path);
+        IEnumerable<ProjectFileNode> All(IEnumerable<ProjectFileNode> nodes) => nodes.SelectMany(node => new[] { node }.Concat(All(node.Children)));
+        directory = All(snapshot.Roots).Single(node => string.Equals(node.Path, path, StringComparison.OrdinalIgnoreCase));
+        var project = projects.FirstOrDefault(value => value.Project.RepositoryPath.Equals(path, StringComparison.OrdinalIgnoreCase));
+        var branch = await Task.Run(() =>
+        {
+            if (project is not null) return ReadProject(project, ct, _ => { });
+            var userStore = path.Equals(userRoot, StringComparison.OrdinalIgnoreCase) || IsInside(path, userRoot);
+            var fullTree = userStore || projects.Any(value => path.Equals(Path.Combine(value.Project.RepositoryPath,"build"), StringComparison.OrdinalIgnoreCase)
+                || IsInside(path, Path.Combine(value.Project.RepositoryPath,"build")))
+                || distributionRoots.Any(root => path.Equals(root, StringComparison.OrdinalIgnoreCase) || IsInside(path, root));
+            if (fullTree) return Scan(path, directory.Owner, directory.Description, ct, userStore);
+            // A settings-only branch must not expand the scope to unrelated repository files.
+            ProjectFileNode Listed(ProjectFileNode value)
+            {
+                if (value.Path is null) return value;
+                var metadata = Metadata(value.Path, value.Owner, value.Description, value.Kind);
+                return value.Kind == ProjectFileKind.Directory && metadata.Measurement == ProjectFileMeasurement.Complete
+                    ? metadata with { Children = value.Children.Select(Listed).ToArray() } : metadata;
+            }
+            return Listed(directory);
+        }, ct).ConfigureAwait(false);
+        var roots = ProjectFilesTree.ReplaceBranch(snapshot.Roots, branch);
+        return snapshot with { Roots = roots, CleanupPaths = CleanupPaths(roots) };
+    }
+
     internal async IAsyncEnumerable<ProjectFilesSnapshot> ReadAsync([EnumeratorCancellation] CancellationToken ct)
     {
         var snapshot = KnownPaths();
@@ -437,7 +466,7 @@ internal sealed class LocalProjectFiles
     internal static async Task<IReadOnlyList<ProjectFileNode>> ReadImagesAsync(string executable, OperationSnapshot operation,
         LocalDesktopInfo desktop, IReadOnlyList<LocalProjectFilesProject> projects, string current,
         LocalImageSettingsStore store, CancellationToken ct, Action<ProjectFileNode>? progress = null,
-        IReadOnlyDictionary<string,string>? probeEnvironment = null)
+        IReadOnlyDictionary<string,string>? probeEnvironment = null, string? configuredImage = null)
     {
         var client = new DockerClient(executable, operation, probeEnvironment);
         var runtime = new DockerRuntime(executable, probeEnvironment);
@@ -460,12 +489,17 @@ internal sealed class LocalProjectFiles
                 .Where(binding => binding.EngineId == desktop.EngineId && binding.Image.Endpoint == desktop.Identity.Endpoint)
                 .Select(binding => new ProjectImageBinding(binding.Image.Reference, binding.Image.Id,
                     saved.WorkingImage?.Image.Reference == binding.Image.Reference && saved.WorkingImage.Image.Id == binding.Image.Id)).Distinct().ToArray();
+            if (saved.Composition.TargetRepository is { Length: > 0 } repository)
+                bindings[project.Project.Id] = bindings[project.Project.Id].Append(new(repository, "", false, false)).ToArray();
             if (saved.Composition.ProjectName is not { Length: > 0 } name) continue;
             var label = ProjectImages.Identity(name);
             if (!labelOwners.TryGetValue(label, out var owners)) labelOwners[label] = owners = [];
             owners.Add(project.Project.Id);
         }
         var labels = labelOwners.Where(pair => pair.Value.Count == 1).ToDictionary(pair => pair.Key, pair => pair.Value.Single());
+        if (configuredImage is { Length: > 0 })
+            bindings[current] = bindings.GetValueOrDefault(current, []).Append(new(configuredImage, "",
+                store.Read(new(current, projects.First(project => project.Project.Id == current).ConfigurationPath))?.WorkingImage is null, false)).ToArray();
         var listed = await client.ListImageReferencesAsync(desktop.Identity.Context, ct).ConfigureAwait(false);
         var rows = new List<JsonObject>();
         var scannerReferences = new HashSet<string>(StringComparer.Ordinal);
@@ -484,7 +518,7 @@ internal sealed class LocalProjectFiles
             progress?.Invoke(new("Образы", null, ProjectFileKind.Images)
             {
                 Children = result.ToArray(), Measurement = measurement,
-                Description = working is null ? "Рабочий образ проекта не выбран"
+                Description = working is null && configuredImage is null ? "Рабочий образ проекта не выбран"
                     : result.Any(node => node.IsWorkingImage) ? ""
                     : measurement == ProjectFileMeasurement.Pending ? "Проверяем рабочий образ проекта"
                     : "Выбранный рабочий образ отсутствует или недоступен"
@@ -505,7 +539,8 @@ internal sealed class LocalProjectFiles
                 var tags = row["RepoTags"]?.AsArray().Select(value => value?.GetValue<string>()).OfType<string>() ?? [];
                 var digests = row["RepoDigests"]?.AsArray().Select(value => value?.GetValue<string>()).OfType<string>() ?? [];
                 var scanner = tags.Concat(digests).Any(scannerReferences.Contains);
-                var nodes = ProjectFilesImages.Read("[" + row.ToJsonString() + "]", current, bindings, labels, scanner ? [image.Key] : []);
+                var nodes = ProjectFilesImages.Read("[" + row.ToJsonString() + "]", current, bindings, labels, scanner ? [image.Key] : [],
+                    projects.GroupBy(project => project.Project.Id).ToDictionary(group => group.Key, group => group.First().Project.Name));
                 result.AddRange(nodes.Select(node => node.Owner is null && scanner
                     ? node with { Description = "SonarScanner · проверяется и обновляется при обновлении CI-образа" } : node));
                 Publish(ProjectFileMeasurement.Pending);

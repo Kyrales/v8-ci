@@ -23,6 +23,44 @@ public sealed class ProjectFilesDialogTests
     private static async IAsyncEnumerable<ProjectFilesSnapshot> Empty([EnumeratorCancellation] CancellationToken ct)
     { await Task.CompletedTask; ct.ThrowIfCancellationRequested(); yield break; }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task ReopenUsesCacheAndBothRefreshActionsUseTheirOwnReader(bool server) => Sta.RunAsync(async () =>
+    {
+        var full=0;var folders=0;
+        async IAsyncEnumerable<ProjectFilesSnapshot> Read([EnumeratorCancellation] CancellationToken ct)
+        { await Task.Yield();ct.ThrowIfCancellationRequested();full++;yield return Snapshot with{Notice="read "+full}; }
+        var session=new ProjectFilesSession(Snapshot,Read,(value,node,ct)=>
+        { ct.ThrowIfCancellationRequested();folders++;Assert.Equal("/srv",node.Path);return Task.FromResult(value with{Notice="folder"}); });
+        ProjectFilesDialog Create()=>new(server?"Менеджер файлов на сервере по проекту":"Менеджер файлов на текущем ПК по проекту","project",
+            session.Snapshot,session.Observe,refreshAll:session.Refresh,refreshDirectory:session.RefreshDirectory,showInitialProgress:session.NeedsRead)
+            {Left=-20000,Top=-20000,ShowInTaskbar=false,ShowActivated=false};
+        var first=Create();await first.LoadSnapshotAsync();first.Close();
+        Assert.Equal(1,full);
+        var dialog=Create();
+        try
+        {
+            Assert.Equal(Visibility.Collapsed,((StackPanel)dialog.FindName("LoadingPanel")).Visibility);
+            await dialog.LoadSnapshotAsync();dialog.Show();dialog.UpdateLayout();Assert.Equal(1,full);
+            var refresh=(Button)dialog.FindName("RefreshButton");
+            var buttons=((StackPanel)refresh.Parent).Children.OfType<Button>().ToArray();
+            Assert.Equal("Обновить",buttons[0].Content);Assert.Equal("Закрыть",buttons[1].Content);
+            refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            while(!refresh.IsEnabled)await System.Windows.Threading.Dispatcher.Yield();
+            Assert.Equal(2,full);
+            dialog.UpdateLayout();var tree=(TreeView)dialog.FindName("FilesTree");
+            ((TreeViewItem)tree.ItemContainerGenerator.ContainerFromIndex(0)).IsSelected=true;
+            typeof(ProjectFilesDialog).GetMethod("PrepareContextMenu",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(dialog,null);
+            var actions=tree.ContextMenu.Items.OfType<MenuItem>().ToArray();
+            Assert.Equal(2,actions.Length);Assert.Equal("Обновить",actions[1].Header);
+            actions[1].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            while(!refresh.IsEnabled)await System.Windows.Threading.Dispatcher.Yield();
+            Assert.Equal(1,folders);Assert.Equal(2,full);Assert.Equal("folder",dialog.NoticeText);
+        }
+        finally{dialog.Close();session.Dispose();}
+    });
+
     [Fact]
     public Task OpeningKeepsDispatcherResponsiveDuringSynchronousMetadataRead() => Sta.RunAsync(async () =>
     {

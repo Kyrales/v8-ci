@@ -12,6 +12,131 @@ public sealed class ServerProjectFilesTests
     private static ServerProfile Profile => new() { StateRoot = "/custom/state", BinaryPath = "/opt/bin/v8-ci", PolicyPath = "/policy/current.yaml" };
 
     [Fact]
+    public void OverlappingProjectNamesAndDigestSelectionKeepWorkingTaggedImage()
+    {
+        const string data="""[{"Id":"sha256:a","RepoTags":["registry/foo-bar:tag"],"RepoDigests":["registry/foo-bar@sha256:a"],"Size":100}]""";
+        var bindings=new Dictionary<string,IReadOnlyList<ProjectImageBinding>>{["current"]=[new("registry/foo-bar@sha256:a","",true,false)]};
+        var rows=ProjectFilesImages.Read(data,"current",bindings,new Dictionary<string,string>(),[],
+            new Dictionary<string,string>{["current"]="foo-bar",["other"]="foo"});
+        var image=Assert.Single(rows);Assert.True(image.IsWorkingImage);Assert.Equal("current",image.Owner);Assert.Equal("registry/foo-bar:tag",image.Path);
+    }
+
+    [Fact]
+    public async Task RefreshInputsPreservesExplicitBaseWithoutDiscoveryMarker()
+    {
+        const string file="/srv/v8-ci/inputs/base.dt";
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.StartsWith("# v8-ci-project-files-read\n",StringComparison.Ordinal))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            if(json.RootElement.GetProperty("Mode").GetString()=="discover")return Task.FromResult(new ServerCommandResult(0,"{\"Nodes\":[],\"NextOffset\":null}",""));
+            var path=json.RootElement.GetProperty("Path").GetString()!;
+            var node=new ProjectFileNode(path.Split('/').Last(),path,path==file?ProjectFileKind.File:ProjectFileKind.Directory){Bytes=path==file?12:0,Measurement=ProjectFileMeasurement.Complete};
+            return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{Nodes=new[]{node},NextOffset=(int?)null}),""));
+        });
+        var source=new ServerProjectFiles(Profile with{ImageInputs=new(){Base=new("base.dt",file)}},Project,ssh);
+        var initial=source.KnownPaths();await foreach(var value in source.ReadAsync(default))initial=value;
+        var updated=await source.RefreshDirectoryAsync(initial,Assert.Single(Flatten(initial.Roots),node=>node.Path=="/srv/v8-ci/inputs"),default);
+        Assert.Equal(12,Assert.Single(Flatten(updated.Roots),node=>node.Path==file).Bytes);
+    }
+
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task ActualSavedServerWorkingImageMatchesImageListAndFolderRefreshIsScoped()
+    {
+        var host=Environment.GetEnvironmentVariable("V8CI_FILE_MANAGER_SAVED_SERVER")??throw new InvalidOperationException("Set saved server host");
+        var identity=V8Ci.Gui.Projects.ProjectCatalog.Resolve("F:\\1C\\Projects\\v8_ci_gitlab");
+        var key=new LocalProjectKey(identity.Id,Path.Combine(identity.RepositoryPath,"v8ci.yaml"));
+        var store=new ServerProfileStore();var profile=Assert.Single(store.Load(key),value=>value.Host==host);
+        var transport=new ServerSsh(profile,store);
+        var commands=new List<string>();
+        var ssh=new RecordingSsh(transport,commands);
+        var source=new ServerProjectFiles(profile,key,ssh,projectName:identity.Name);
+        ProjectFilesSnapshot snapshot=source.KnownPaths();
+        await foreach(var value in source.ReadAsync(default))snapshot=value;
+        var images=Assert.Single(snapshot.Roots,node=>node.Kind==ProjectFileKind.Images).Children;
+        var working=ServerRunImages.Get(profile,key);
+        Assert.False(string.IsNullOrEmpty(working));
+        Assert.Contains(images,image=>image.Path==working&&image.IsWorkingImage);
+        Assert.Single(images,image=>image.Path=="sonarsource/sonar-scanner-cli:latest");
+        Assert.DoesNotContain(images,image=>image.Path!.StartsWith("sonarsource/sonar-scanner-cli@",StringComparison.Ordinal));
+        var expected=await new ServerRegistry(transport,profile.Registry,working,profile.DockerConfigPath).ListImagesAsync(default);
+        foreach(var image in expected.Where(image=>ProjectImages.Matches(image,identity.Name,[working])))
+            Assert.Contains(images,row=>row.Path==image.Reference);
+        commands.Clear();
+        var directory=Assert.Single(Flatten(snapshot.Roots),node=>node.Path=="/srv/v8-ci/inputs/software/platform");
+        await source.RefreshDirectoryAsync(snapshot,directory,default);
+        Assert.All(commands,command=>Assert.StartsWith("# v8-ci-project-files-read\n",command));
+        foreach(var command in commands)
+        {
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            Assert.StartsWith(directory.Path!,json.RootElement.GetProperty("Path").GetString());
+        }
+    }
+
+    private sealed class RecordingSsh(IServerSsh transport,List<string> commands):IServerSsh
+    {
+        public Task<ServerCommandResult> RunAsync(string command,CancellationToken ct,string? standardInput=null,TimeSpan? timeout=null)
+        {lock(commands)commands.Add(command);return transport.RunAsync(command,ct,standardInput,timeout);}
+        public Task UploadAsync(Stream source,string path,CancellationToken ct)=>throw new InvalidOperationException("Read-only");
+        public Task DownloadAsync(string path,Stream target,CancellationToken ct)=>throw new InvalidOperationException("Read-only");
+    }
+
+    [Fact]
+    public void WorkingTagUsesSameProjectMatchingAsServerImageList()
+    {
+        const string reference="registry.example/v8_ci_gitlab:current";
+        const string data="""[{"Id":"sha256:actual","RepoTags":["registry.example/v8_ci_gitlab:current"],"Size":100}]""";
+        var rows=ProjectFilesImages.Read(data,"project",new Dictionary<string,IReadOnlyList<ProjectImageBinding>>
+            { ["project"]=[new(reference,"sha256:old",true,false)] },new Dictionary<string,string>(),[],
+            new Dictionary<string,string>{["project"]="v8_ci_gitlab"});
+        var image=Assert.Single(rows);Assert.True(image.IsWorkingImage);Assert.Equal(reference,image.Path);
+    }
+
+    [Fact]
+    public async Task DirectoryRefreshDoesNotReadDockerPolicyOrOtherBranches()
+    {
+        const string directory="/srv/v8-ci/inputs/software/platform";
+        var version=1;
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.StartsWith("# v8-ci-project-files-read\n",StringComparison.Ordinal))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            if(json.RootElement.GetProperty("Mode").GetString()=="discover")return Task.FromResult(new ServerCommandResult(0,"{\"Nodes\":[],\"NextOffset\":null}",""));
+            var path=json.RootElement.GetProperty("Path").GetString()!;
+            var node=new ProjectFileNode(path.Split('/').Last(),path,ProjectFileKind.Directory){Measurement=ProjectFileMeasurement.Complete,Bytes=0};
+            if(path==directory)node=node with{Bytes=null,Children=[new("file"+version,directory+"/file"+version,ProjectFileKind.File){Bytes=version,Measurement=ProjectFileMeasurement.Complete}]};
+            return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{Nodes=new[]{node},NextOffset=(int?)null}),""));
+        });
+        var source=new ServerProjectFiles(Profile,Project,ssh);
+        ProjectFilesSnapshot snapshot=source.KnownPaths();
+        await foreach(var value in source.ReadAsync(default))snapshot=value;
+        ssh.Commands.Clear();version=2;
+        var updated=await source.RefreshDirectoryAsync(snapshot,Assert.Single(Flatten(snapshot.Roots),node=>node.Path==directory),default);
+        Assert.Single(ssh.Commands);
+        using var request=JsonDocument.Parse(Convert.FromBase64String(ssh.Commands[0].Split('\n')[1].Split(' ').Last().Trim('\'')));
+        Assert.Equal(directory,request.RootElement.GetProperty("Path").GetString());
+        var branch=Assert.Single(Flatten(ProjectFilesTree.Build(updated,false).Roots),node=>node.Path==directory);
+        Assert.Equal(2,branch.Bytes);Assert.Single(branch.Children);Assert.Equal("file2",branch.Children[0].Name);
+    }
+
+    [Fact]
+    public void SameImageTagAndDigestAreOneRowWhileDistinctTagsRemain()
+    {
+        const string data = """
+        [{"Id":"sha256:a","RepoTags":["scanner:latest","scanner:latest"],"RepoDigests":["scanner@sha256:a"],"Size":5},
+         {"Id":"sha256:a","RepoTags":[],"RepoDigests":["scanner@sha256:a"],"Size":5},
+         {"Id":"sha256:b","RepoTags":["repo:one","repo:two"],"Size":6}]
+        """;
+        var result = ProjectFilesImages.Read(data,"current",new Dictionary<string,IReadOnlyList<ProjectImageBinding>>
+            { ["current"] = [new("repo:one","sha256:b",true)] },new Dictionary<string,string>(),["sha256:a"]);
+        Assert.Equal(3,result.Count);
+        Assert.Single(result,node=>node.Path=="scanner:latest");
+        Assert.DoesNotContain(result,node=>node.Path!.Contains('@'));
+        Assert.Contains(result,node=>node.Path=="repo:two");
+    }
+
+    [Fact]
     [Trait("Category", "Workstation")]
     public async Task ActualServerTreeReadsContainersAndLockContentsWithoutMutations()
     {

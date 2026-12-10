@@ -16,6 +16,25 @@ namespace V8Ci.Gui.Views;
 
 public partial class ServersView
 {
+    private readonly Dictionary<string, (string Signature, ProjectFilesSession Session)> fileSessions = [];
+
+    private ProjectFilesSession FileSession(string key, DocumentSet documents, object settings, CancellationToken token,
+        Func<ProjectFilesSession> create)
+    {
+        var signature = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Settings = settings, Connection = token.GetHashCode(),
+            Documents = documents.Documents.Select(document => new { document.Path, document.DraftHash }).ToArray()
+        });
+        if (fileSessions.TryGetValue(key, out var saved))
+        {
+            if (saved.Signature == signature) return saved.Session;
+            saved.Session.Dispose();
+        }
+        var session = create();
+        fileSessions[key] = (signature, session);
+        return session;
+    }
     internal Button ProjectFilesButton(bool currentPc, Action open)
     {
         var title = currentPc ? "Менеджер файлов на текущем ПК по проекту" : "Менеджер файлов на сервере по проекту";
@@ -47,14 +66,16 @@ public partial class ServersView
     {
         if (Shell.Documents is not { } documents) return;
         var saved = CurrentProfile(profile);
-        var source = new ServerProjectFiles(saved, LocalProjectKey.From(documents), transport);
+        var source = new ServerProjectFiles(saved, LocalProjectKey.From(documents), transport, projectName: documents.Project.Name);
         var snapshot = source.KnownPaths() with { Notice = unsaved ? "Показаны сохранённые пути сервера" : "" };
         async IAsyncEnumerable<ProjectFilesSnapshot> Read([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             await foreach (var update in source.ReadAsync(ct)) yield return update with { Notice = snapshot.Notice };
         }
+        var session = FileSession("server:" + saved.Id + ":" + documents.Project.Id + ":" + documents.ConfigurationPath,
+            documents, saved, token, () => new(snapshot, Read, source.RefreshDirectoryAsync, token));
         OpenProjectFilesDialog("Менеджер файлов на сервере по проекту", $"Сервер · {saved.Name} · {saved.Host}     Проект · {documents.Project.Name}",
-            documents, snapshot, Read, token);
+            documents, session, token);
     }
 
     private void OpenLocalProjectFiles()
@@ -77,18 +98,23 @@ public partial class ServersView
         var directories = profiles.Select(profile => profile.ImageFilesDirectory).Where(path => path.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var desktop = localDesktop;
         var store = Shell.LocalImages;
+        var configuredImage = Shell.Run?.RunImageReference;
         async Task Images(Action<ProjectFileNode> progress, CancellationToken ct)
         {
             if (desktop is null) throw new IOException("Docker Desktop недоступен");
-            await LocalProjectFiles.ReadImagesAsync(DockerExecutable(), LocalOwner(documents), desktop, all, documents.Project.Id, store, ct, progress);
+            await LocalProjectFiles.ReadImagesAsync(DockerExecutable(), LocalOwner(documents), desktop, all, documents.Project.Id, store, ct, progress,
+                configuredImage: configuredImage);
         }
         var source = new LocalProjectFiles(current, others, UserStorage.Root, directories, readImageProgress: Images);
+        var session = FileSession("local:" + documents.Project.Id + ":" + documents.ConfigurationPath, documents,
+            new { UserStorage.Root, Directories = directories, Desktop = desktop, Projects = all,
+                Images = all.Select(project => store.Read(new(project.Project.Id, project.ConfigurationPath))).ToArray(), ConfiguredImage = configuredImage }, ConnectionToken,
+            () => new(source.KnownPaths(), source.ReadAsync, source.RefreshDirectoryAsync, ConnectionToken));
         OpenProjectFilesDialog("Менеджер файлов на текущем ПК по проекту", "Текущий ПК     Проект · " + documents.Project.Name,
-            documents, source.KnownPaths(), source.ReadAsync, ConnectionToken);
+            documents, session, ConnectionToken);
     }
 
-    private void OpenProjectFilesDialog(string title, string context, DocumentSet documents, ProjectFilesSnapshot snapshot,
-        Func<CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>> read, CancellationToken connectionToken)
+    private void OpenProjectFilesDialog(string title, string context, DocumentSet documents, ProjectFilesSession session, CancellationToken connectionToken)
     {
         var shell = Shell;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(connectionToken);
@@ -97,7 +123,8 @@ public partial class ServersView
             if (args.PropertyName == nameof(ShellViewModel.Documents) && shell.Documents != documents) lifetime.Cancel();
         }
         shell.PropertyChanged += Changed;
-        var dialog = new ProjectFilesDialog(title, context, snapshot, read, lifetime.Token) { Owner = Window.GetWindow(this) };
+        var dialog = new ProjectFilesDialog(title, context, session.Snapshot, session.Observe, lifetime.Token,
+            refreshAll: session.Refresh, refreshDirectory: session.RefreshDirectory, showInitialProgress: session.NeedsRead) { Owner = Window.GetWindow(this) };
         try { dialog.ShowDialog(); }
         finally { lifetime.Cancel(); shell.PropertyChanged -= Changed; }
     }
