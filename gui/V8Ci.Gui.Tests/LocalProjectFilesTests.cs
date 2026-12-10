@@ -219,5 +219,27 @@ public sealed class LocalProjectFilesTests : IDisposable
         Assert.DoesNotContain(rows,node=>node.Path=="sonarsource/sonar-scanner-cli:latest");
     }
 
+    [Fact]
+    public async Task PartialImageSnapshotSurvivesDeadlineAndLateImageResultIsIgnored()
+    {
+        Write("repo/v8ci.yaml","project: v8project.yaml\n");
+        var blocked=new TaskCompletionSource();
+        var node=new ProjectFileNode("repo:ready","repo:ready",ProjectFileKind.Image){Bytes=100,Measurement=ProjectFileMeasurement.Complete};
+        async Task Images(Action<ProjectFileNode> progress,CancellationToken ct)
+        {
+            progress(new("Образы",null,ProjectFileKind.Images){Children=[node],Measurement=ProjectFileMeasurement.Pending});
+            await blocked.Task;
+            progress(new("Образы",null,ProjectFileKind.Images){Children=[],Measurement=ProjectFileMeasurement.Complete});
+        }
+        var source=new LocalProjectFiles(new(new("current",Path.GetFullPath(Path.Combine(root,"repo"))),Path.GetFullPath(Path.Combine(root,"repo/v8ci.yaml"))),
+            [],Path.GetFullPath(Path.Combine(root,"user/.v8-ci")),[],timeout:TimeSpan.FromMilliseconds(200),readImageProgress:Images);
+        var snapshot=await Read(source).WaitAsync(TimeSpan.FromSeconds(3));
+        var images=Assert.Single(snapshot.Roots,root=>root.Kind==ProjectFileKind.Images);
+        Assert.Single(images.Children);
+        Assert.Equal(ProjectFileMeasurement.Partial,images.Measurement);
+        blocked.SetResult();
+        Assert.Single(images.Children);
+    }
+
     public void Dispose() => Directory.Delete(root, true);
 }

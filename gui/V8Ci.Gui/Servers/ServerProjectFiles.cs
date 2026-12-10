@@ -372,7 +372,9 @@ internal sealed class ServerProjectFiles
 
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) => roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
     private static IReadOnlyList<ProjectFileNode> Finish(IReadOnlyList<ProjectFileNode> nodes) => nodes.Select(node => node with
-    { Measurement = node.Measurement == ProjectFileMeasurement.Pending ? ProjectFileMeasurement.Unavailable : node.Measurement, Children = Finish(node.Children) }).ToArray();
+    { Measurement = node.Measurement == ProjectFileMeasurement.Pending
+        ? node.Kind == ProjectFileKind.Images && node.Children.Count > 0 ? ProjectFileMeasurement.Partial : ProjectFileMeasurement.Unavailable
+        : node.Measurement, Children = Finish(node.Children) }).ToArray();
     private static IReadOnlyList<ProjectFileNode> Replace(IReadOnlyList<ProjectFileNode> nodes, ProjectFileNode value) => nodes.Select(node =>
         node.Path == value.Path ? value with { Children = node.Children } : node with { Children = Replace(node.Children, value) }).ToArray();
     private static IReadOnlyList<ProjectFileNode> MergePacket(IReadOnlyList<ProjectFileNode> nodes, ProjectFileNode value, IReadOnlyList<ProjectFileNode> children) =>

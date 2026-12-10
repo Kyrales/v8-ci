@@ -358,7 +358,9 @@ internal sealed class LocalProjectFiles
         "image-files" => "Сохранённые служебные файлы образов", _ => "Пользовательские данные v8-ci"
     };
     private static IReadOnlyList<ProjectFileNode> Finish(IReadOnlyList<ProjectFileNode> nodes) => nodes.Select(node => node with
-    { Measurement = node.Measurement == ProjectFileMeasurement.Pending ? ProjectFileMeasurement.Unavailable : node.Measurement, Children = Finish(node.Children) }).ToArray();
+    { Measurement = node.Measurement == ProjectFileMeasurement.Pending
+        ? node.Kind == ProjectFileKind.Images && node.Children.Count > 0 ? ProjectFileMeasurement.Partial : ProjectFileMeasurement.Unavailable
+        : node.Measurement, Children = Finish(node.Children) }).ToArray();
 
     internal static async Task<IReadOnlyList<ProjectFileNode>> ReadImagesAsync(string executable, OperationSnapshot operation,
         LocalDesktopInfo desktop, IReadOnlyList<LocalProjectFilesProject> projects, string current,
