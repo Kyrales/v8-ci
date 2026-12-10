@@ -108,6 +108,7 @@ internal sealed class ServerProjectFiles
     internal async IAsyncEnumerable<ProjectFilesSnapshot> ReadAsync([EnumeratorCancellation] CancellationToken ct)
     {
         var snapshot = KnownPaths();
+        IReadOnlyList<string> retentionRoots = [];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         stop.CancelAfter(timeout);
         var updates = Channel.CreateUnbounded<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>>(new() { SingleReader = true });
@@ -123,14 +124,19 @@ internal sealed class ServerProjectFiles
             Run(token => ReadImages(Publish, token)),
             Run(async token =>
             {
-                var status = await ServerProjectFilesTimers.ReadAsync(ssh, profile, timeout, token).ConfigureAwait(false);
-                Publish(current => current with { CleanupRules = new[] { status }.Concat(current.CleanupRules.Skip(1)).ToArray() });
+                var status = await ServerProjectFilesTimers.ReadStatusAsync(ssh, profile, timeout, token).ConfigureAwait(false);
+                Publish(current =>
+                {
+                    retentionRoots = status.Roots;
+                    return current with { CleanupRules = new[] { status.Description }.Concat(current.CleanupRules.Skip(1)).ToArray() };
+                });
             })
         };
         _ = Task.WhenAll(tasks).ContinueWith(_ => updates.Writer.TryComplete(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         await foreach (var update in updates.Reader.ReadAllAsync(ct).ConfigureAwait(false))
         {
             snapshot = update(snapshot);
+            snapshot = snapshot with { Roots = ApplyRetention(snapshot.Roots, retentionRoots) };
             yield return snapshot;
         }
         ct.ThrowIfCancellationRequested();
@@ -141,6 +147,14 @@ internal sealed class ServerProjectFiles
     }
 
     private sealed record ImagesPackage(string EngineId, string[] Ids, string[] SharedIds, JsonElement Images, bool Partial);
+
+    private static IReadOnlyList<ProjectFileNode> ApplyRetention(IReadOnlyList<ProjectFileNode> nodes, IReadOnlyList<string> roots) => nodes.Select(node => node with
+    {
+        Children = ApplyRetention(node.Children, roots),
+        Cleanup = node.RetentionRoot is { } root && roots.Contains(root, StringComparer.Ordinal) ? ProjectFileCleanup.Directory : node.Cleanup,
+        CleanupRule = node.RetentionRoot is { } covered && roots.Contains(covered, StringComparer.Ordinal)
+            ? "1. Старые завершённые запуски удаляются по подтверждённому расписанию. Активные запуски пропускаются." : node.CleanupRule
+    }).ToArray();
 
     private async Task ReadImages(Action<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>> publish, CancellationToken ct)
     {
@@ -205,6 +219,30 @@ internal sealed class ServerProjectFiles
     {
         var script = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string, string>(), false);
         var paths = Flatten(initial.Roots).Where(node => node.Path is not null).ToList();
+        try
+        {
+            var payload = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new { Mode = "policy", Path = profile.PolicyPath }));
+            var response = await ssh.RunAsync("# v8-ci-project-files-read-policy\npython3 - " + ServerSsh.Quote(payload), ct, script, timeout).WaitAsync(ct).ConfigureAwait(false);
+            if (response.ExitCode == 0)
+            {
+                var text = JsonSerializer.Deserialize<string>(response.Output);
+                foreach (var managed in ServerProjectFilesTimers.PolicyRoots(text))
+                {
+                    var identities = projects.Where(pair => pair.Value.ProjectUrl is { } url && V8Ci.Gui.Runs.ManagedHistoryIdentity.ValidProject(url))
+                        .GroupBy(pair => pair.Value.ProjectUrl!, StringComparer.Ordinal).Where(group => group.Count() == 1);
+                    foreach (var group in identities)
+                    {
+                        var entry = group.Single();
+                        var branch = new ProjectFileNode(group.Key, managed.TrimEnd('/') + "/" + Hash(group.Key), ProjectFileKind.Directory)
+                        { Owner = entry.Key, Description = "Данные CI проекта", ChildrenComplete = false };
+                        recursive.Add(branch.Path!);
+                        paths.Add(branch);
+                        publish(current => current with { Roots = WithInserted(current.Roots, branch) });
+                    }
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or JsonException) { }
         var discovery = projects.Select(pair => new
         {
             Owner = pair.Key, Identity = JsonSerializer.Deserialize<string[]>(pair.Key)![1],
@@ -240,7 +278,7 @@ internal sealed class ServerProjectFiles
             if (request.Offset == 0 && !visited.Add(request.Node.Path!)) continue;
             try
             {
-                var response = await ReadPackage(new { Mode = "metadata", request.Node.Path, request.Scan, request.Offset }, script, ct).ConfigureAwait(false);
+                var response = await ReadPackage(new { Mode = "metadata", request.Node.Path, request.Scan, request.Offset, State = profile.StateRoot }, script, ct).ConfigureAwait(false);
                 foreach (var measured in response.Nodes)
                 {
                     if (measured.Path != request.Node.Path) continue;
@@ -248,7 +286,8 @@ internal sealed class ServerProjectFiles
                         HasDirectMeasurement = measured.Kind == ProjectFileKind.File || measured.Bytes.HasValue,
                         ChildrenComplete = response.NextOffset is null, Kind = measured.Kind,
                         Cleanup = measured.Cleanup != ProjectFileCleanup.None ? measured.Cleanup : request.Node.Cleanup,
-                        CleanupRule = measured.CleanupRule.Length > 0 ? measured.CleanupRule : request.Node.CleanupRule };
+                        CleanupRule = measured.CleanupRule.Length > 0 ? measured.CleanupRule : request.Node.CleanupRule,
+                        RetentionRoot = measured.RetentionRoot };
                     publish(current => current with { Roots = Replace(current.Roots, node) });
                     foreach (var child in measured.Children)
                     {

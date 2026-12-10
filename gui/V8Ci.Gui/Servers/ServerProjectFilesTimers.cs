@@ -7,10 +7,14 @@ namespace V8Ci.Gui.Servers;
 
 internal static class ServerProjectFilesTimers
 {
+    internal sealed record Status(string Description, IReadOnlyList<string> Roots);
     private sealed record Timer(string Unit, string Retention, string Calendar, string Next, bool Active,
-        string? Root, string? RootId, string? Policy);
+        string? Root, string? RootId, string? Policy, string? Timezone = null);
 
     internal static async Task<string> ReadAsync(IServerSsh ssh, ServerProfile profile, TimeSpan timeout, CancellationToken ct)
+        => (await ReadStatusAsync(ssh, profile, timeout, ct).ConfigureAwait(false)).Description;
+
+    internal static async Task<Status> ReadStatusAsync(IServerSsh ssh, ServerProfile profile, TimeSpan timeout, CancellationToken ct)
     {
         var payload = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new
         { profile.BinaryPath, profile.PolicyPath, profile.StateRoot, Sweep = ServerDirectCleanup.Sweep.Replace("\r\n", "\n") }));
@@ -19,6 +23,7 @@ internal static class ServerProjectFilesTimers
         if (result.ExitCode != 0) throw new IOException("Расписание недоступно");
         var timers = JsonSerializer.Deserialize<Timer[]>(result.Output) ?? [];
         var descriptions = new List<string>();
+        var confirmed = new List<string>();
         foreach (var timer in timers)
         {
             if (!timer.Active || string.IsNullOrWhiteSpace(timer.Calendar) || string.IsNullOrWhiteSpace(timer.Next)) continue;
@@ -27,13 +32,14 @@ internal static class ServerProjectFilesTimers
                 roots = direct == profile.StateRoot.TrimEnd('/') + "/direct" ? [direct] : [];
             else roots = PolicyRoots(timer.Policy, timer.RootId);
             if (roots.Length == 0) continue;
-            descriptions.Add($"{(timer.Root is null ? "CI" : "SSH")}. Срок хранения {timer.Retention}. Расписание {timer.Calendar}. Следующий запуск {timer.Next}. Каталоги {string.Join(", ", roots)}.");
+            confirmed.AddRange(roots);
+            descriptions.Add($"{(timer.Root is null ? "CI" : "SSH")}. Срок хранения {timer.Retention}. Расписание {timer.Calendar}. {(timer.Timezone is { Length: > 0 } zone ? "Часовой пояс сервера " + zone + ". " : "")}Следующий запуск {timer.Next}. Каталоги {string.Join(", ", roots)}.");
         }
-        return "1. Автоматически очищать старые данные v8-ci. " + (descriptions.Count > 0
-            ? string.Join(" ", descriptions) : "Расписание недоступно");
+        return new("1. Автоматически очищать старые данные v8-ci. " + (descriptions.Count > 0
+            ? string.Join(" ", descriptions) : "Расписание недоступно"), confirmed.Distinct(StringComparer.Ordinal).ToArray());
     }
 
-    private static string[] PolicyRoots(string? text, string? rootId)
+    internal static string[] PolicyRoots(string? text, string? rootId = null)
     {
         if (text is null) return [];
         try

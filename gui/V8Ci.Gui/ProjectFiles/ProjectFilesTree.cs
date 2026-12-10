@@ -22,6 +22,7 @@ public sealed record ProjectFileNode(string Name, string? Path, ProjectFileKind 
     public bool IsUntaggedImage { get; init; }
     public ProjectFileCleanup Cleanup { get; init; }
     public string CleanupRule { get; init; } = "";
+    public string? RetentionRoot { get; init; }
     public string? CopyValue => Path;
     public string SizeText => Kind == ProjectFileKind.Images ? "" : ProjectFilesTree.FormatMeasurement(Bytes, Measurement);
     public string DateText => Modified?.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.GetCultureInfo("ru-RU"))

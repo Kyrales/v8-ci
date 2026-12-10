@@ -42,6 +42,22 @@ def decorate(row):
  row['Description']=meanings.get(name,'')
  if row['Measurement']==3: return row
  try:
+  if row['Kind']==0:
+   try:
+    submission=record(path+'/submission.json');int(text_record(path+'/exit.txt'))
+    direct=p.get('State','').rstrip('/')+'/direct'
+    if path.startswith(direct+'/') and submission.get('Root')==path and submission.get('Version')==1:
+     row['RetentionRoot']=direct
+   except (OSError,ValueError,TypeError,AttributeError): pass
+   try:
+    identity=record(path+'/identity.json');context=record(path+'/ci-context.json');state=record(path+'/run.json')
+    if identity.get('project')==context.get('project') and identity.get('run_id')==name and state.get('lifecycle',{}).get('phase')=='terminal':
+     project_root=pathlib.PurePosixPath(path).parent.parent
+     import hashlib
+     if project_root.name==hashlib.sha256(identity['project'].encode()).hexdigest(): row['RetentionRoot']=str(project_root.parent)
+   except (OSError,ValueError,TypeError,AttributeError,KeyError): pass
+ except (OSError,ValueError): pass
+ try:
   if path.startswith('/srv/v8-ci/offline-cache/files/') and re.fullmatch(r'[0-9a-f]{64}(?:\.manifest(?:\.[0-9a-f]{32})?|\.[0-9a-f]{32}\.partial)?',name):
    row['Cleanup']=3;row['CleanupRule']='2. Управляемая запись прежнего кеша, очищается при штатном обслуживании без активных потребителей'
   operation=pathlib.PurePosixPath(folder)
@@ -133,4 +149,4 @@ def metadata():
   return dict(Nodes=[row],NextOffset=next_offset)
  finally: os.close(fd)
 
-print(json.dumps(discover() if p['Mode']=='discover' else metadata(),ensure_ascii=False))
+print(json.dumps(text_record(p['Path']) if p['Mode']=='policy' else discover() if p['Mode']=='discover' else metadata(),ensure_ascii=False))

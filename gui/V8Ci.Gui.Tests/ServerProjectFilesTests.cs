@@ -153,6 +153,33 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.Contains(nodes, node => node.IsUntaggedImage && node.CopyValue == "sha256:untagged");
     }
 
+    [Fact]
+    public async Task CompletedMetadataPackageSurvivesLaterFailureAndIsCountedOnce()
+    {
+        var measured = new ProjectFileNode("v8-ci", "/opt/bin/v8-ci", ProjectFileKind.File)
+        { Bytes = 345, Measurement = ProjectFileMeasurement.Complete, Modified = DateTimeOffset.UnixEpoch };
+        var ssh = new FakeSsh((command, _) =>
+        {
+            if (!command.Contains("project-files-read")) throw new IOException();
+            var encoded = command.Split('\n')[1].Split(' ').Last().Trim('\'');
+            using var payload = JsonDocument.Parse(Convert.FromBase64String(encoded));
+            var data = payload.RootElement;
+            return Task.FromResult(data.GetProperty("Mode").GetString() == "discover"
+                ? new ServerCommandResult(0, "{\"Nodes\":[],\"NextOffset\":null}", "")
+                : data.GetProperty("Path").GetString() == measured.Path
+                ? new ServerCommandResult(0, JsonSerializer.Serialize(new { Nodes = new[] { measured }, NextOffset = (int?)null }), "")
+                : throw new IOException());
+        });
+        ProjectFilesSnapshot? last = null;
+        await foreach (var snapshot in new ServerProjectFiles(Profile, Project, ssh).ReadAsync(default)) last = snapshot;
+        var actual = Assert.Single(Flatten(last!.Roots), node => node.Path == measured.Path);
+        Assert.Equal(345, actual.Bytes);
+        Assert.Equal(measured.Modified, actual.Modified);
+        var tree = ProjectFilesTree.Build(last, false);
+        Assert.Equal(345, tree.TotalBytes);
+        Assert.Equal(ProjectFileMeasurement.Partial, tree.Measurement);
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 

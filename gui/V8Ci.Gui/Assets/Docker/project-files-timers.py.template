@@ -29,6 +29,8 @@ def read(path,limit=1048576):
   with os.fdopen(os.dup(fd),'r',encoding='utf-8') as stream: return stream.read(limit+1)
  finally: os.close(fd)
 result=[]
+try: timezone=checked('timedatectl','show','--property=Timezone','--value')
+except (OSError,ValueError,subprocess.SubprocessError): timezone=None
 for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','--no-pager').splitlines():
  name=line.split()[0]
  if not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.timer',name): continue
@@ -62,6 +64,6 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
    calendar='; '.join(directives(checked('systemctl','cat',name,'--no-pager'),'OnCalendar'))
    next_run=checked('systemctl','show',name,'--property=NextElapseUSecRealtime','--value')
    if not re.search(r'\d{4}-\d{2}-\d{2}',next_run): continue
-   result.append(dict(Unit=name,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy))
+   result.append(dict(Unit=name,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone))
  except (OSError,ValueError,IndexError,subprocess.SubprocessError): continue
 print(json.dumps(result,ensure_ascii=False))
