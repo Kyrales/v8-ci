@@ -1,4 +1,4 @@
-import base64,datetime,json,os,pathlib,re,stat,sys
+import base64,datetime,hashlib,json,os,pathlib,re,stat,sys
 p=json.loads(base64.b64decode(sys.argv[1]))
 mounts=set()
 with open('/proc/self/mountinfo',encoding='utf-8') as stream:
@@ -104,7 +104,7 @@ def discover():
        owners=[item['Owner'] for item in p['Projects'] if value in item['InputScopes']]
       else:
        value=record(path+'/'+marker).get(field)
-       owners=[item['Owner'] for item in p['Projects'] if item['Scope' if field=='Scope' else 'Identity']==value]
+       owners=[item['Owner'] for item in p['Projects'] if item['Scope']==value] if field=='Scope' else [item['Owner'] for item in p['Projects'] if isinstance(value,str) and hashlib.sha256(value.encode()).hexdigest()==item['ProjectId']]
      except (OSError,ValueError,TypeError,AttributeError):
       if field=='identity': owners=[item['Owner'] for item in p['Projects'] if item['LegacyDirect']==path]
      if len(set(owners))!=1: continue

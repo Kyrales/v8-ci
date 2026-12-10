@@ -28,9 +28,10 @@ internal sealed class ServerProjectFiles
         this.project = project.Canonical();
         this.ssh = ssh;
         this.timeout = timeout ?? TimeSpan.FromSeconds(45);
-        owner = ServerProjectProfiles.Key(project);
+        owner = project.ProjectId;
+        var currentKey = ServerProjectProfiles.Key(project);
         projects = [];
-        foreach (var key in profile.ProjectBindings.Keys.Append(owner).Distinct())
+        foreach (var key in profile.ProjectBindings.Keys.Append(currentKey).Distinct())
         {
             try
             {
@@ -39,7 +40,7 @@ internal sealed class ServerProjectFiles
             }
             catch (Exception error) when (error is JsonException or ArgumentException) { }
         }
-        projects[owner] = this.profile;
+        projects[currentKey] = this.profile;
     }
 
     internal ProjectFilesSnapshot KnownPaths()
@@ -80,10 +81,11 @@ internal sealed class ServerProjectFiles
         Add(profile.PolicyPath, "Политика v8-ci");
         foreach (var (key, saved) in projects)
         {
-            if (saved.GitLabActivationLockPath is { Length: > 0 } activation) Add(activation, "Блокировка активации CI", key);
+            var projectOwner = ProjectId(key);
+            if (saved.GitLabActivationLockPath is { Length: > 0 } activation) Add(activation, "Блокировка активации CI", projectOwner);
             foreach (var inputs in new[] { saved.ImageInputs, saved.PendingImageInputs }.OfType<RemoteImageInputs>())
             {
-                if (inputs.Base.ExistingServerPath is { } basePath) Add(basePath, "База для сборки образа", key);
+                if (inputs.Base.ExistingServerPath is { } basePath) Add(basePath, "База для сборки образа", projectOwner);
                 foreach (var input in new[] { inputs.Platform, inputs.Edt }.OfType<RemoteImageInput>())
                     if (input.ExistingServerPath is { } path) Add(path, "Сохранённый дистрибутив", scan: false);
                 if (inputs.RunnerServerPath is { } runner) Add(runner, "Дистрибутив запуска");
@@ -205,7 +207,8 @@ internal sealed class ServerProjectFiles
             if (saved.LastBuiltImage is { } built && saved.LastBuiltImageId is { } builtId) bindings.Add(new(built, builtId, saved.WorkingImage == built));
             if (saved.RollbackImage is { } previous && (saved.RollbackImageId ?? saved.RollbackImageDigest) is { } previousId) bindings.Add(new(previous, previousId, false));
             if (saved.LastLocalImage?.Image is { } local) bindings.Add(new(local.Reference, local.Id, saved.WorkingImage == local.Reference));
-            result[key] = bindings;
+            var projectOwner = ProjectId(key);
+            result[projectOwner] = result.GetValueOrDefault(projectOwner, []).Concat(bindings).ToArray();
         }
         return result;
     }
@@ -213,7 +216,8 @@ internal sealed class ServerProjectFiles
     private IReadOnlyDictionary<string, string> ImageLabels() => projects
         .Where(pair => pair.Value.ImageInputs?.ProjectName is { Length: > 0 })
         .GroupBy(pair => ProjectImages.Identity(pair.Value.ImageInputs!.ProjectName!))
-        .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single().Key);
+        .Where(group => group.Select(pair => ProjectId(pair.Key)).Distinct().Count() == 1)
+        .ToDictionary(group => group.Key, group => ProjectId(group.First().Key));
 
     private async Task ReadFiles(ProjectFilesSnapshot initial, Action<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>> publish, CancellationToken ct)
     {
@@ -229,12 +233,13 @@ internal sealed class ServerProjectFiles
                 foreach (var managed in ServerProjectFilesTimers.PolicyRoots(text))
                 {
                     var identities = projects.Where(pair => pair.Value.ProjectUrl is { } url && V8Ci.Gui.Runs.ManagedHistoryIdentity.ValidProject(url))
-                        .GroupBy(pair => pair.Value.ProjectUrl!, StringComparer.Ordinal).Where(group => group.Count() == 1);
+                        .GroupBy(pair => pair.Value.ProjectUrl!, StringComparer.Ordinal)
+                        .Where(group => group.Select(pair => ProjectId(pair.Key)).Distinct().Count() == 1);
                     foreach (var group in identities)
                     {
-                        var entry = group.Single();
+                        var entry = group.First();
                         var branch = new ProjectFileNode(group.Key, managed.TrimEnd('/') + "/" + Hash(group.Key), ProjectFileKind.Directory)
-                        { Owner = entry.Key, Description = "Данные CI проекта", ChildrenComplete = false };
+                        { Owner = ProjectId(entry.Key), Description = "Данные CI проекта", ChildrenComplete = false };
                         recursive.Add(branch.Path!);
                         paths.Add(branch);
                         publish(current => current with { Roots = WithInserted(current.Roots, branch) });
@@ -245,7 +250,7 @@ internal sealed class ServerProjectFiles
         catch (Exception error) when (error is IOException or JsonException) { }
         var discovery = projects.Select(pair => new
         {
-            Owner = pair.Key, Identity = JsonSerializer.Deserialize<string[]>(pair.Key)![1],
+            Owner = ProjectId(pair.Key), ProjectId = ProjectId(pair.Key),
             Scope = pair.Value.ProjectScope ?? pair.Value.ProjectUrl ?? BuildScope(pair.Value),
             InputScopes = new[]
             {
@@ -254,14 +259,14 @@ internal sealed class ServerProjectFiles
                 pair.Value.ImageInputs?.Base.StorageScope
             }.OfType<string>().ToArray(),
             LegacyBuild = StorageRoot + "/ci-image-builds/" + BuildScope(pair.Value),
-            LegacyDirect = new ServerDirectRun(ssh, pair.Value, JsonSerializer.Deserialize<string[]>(pair.Key)![1]).ProjectRoot
+            LegacyDirect = profile.StateRoot.TrimEnd('/') + "/direct/" + ProjectId(pair.Key)
         }).ToArray();
         Package discovered;
         try { discovered = await ReadPackage(new { Mode = "discover", State = profile.StateRoot, Projects = discovery }, script, ct).ConfigureAwait(false); }
         catch (IOException) { discovered = new([], null); }
         foreach (var node in discovered.Nodes)
         {
-            if (node.Path is null || node.Owner is null || !projects.ContainsKey(node.Owner)) continue;
+            if (node.Path is null || node.Owner is null || !projects.Keys.Any(key => ProjectId(key) == node.Owner)) continue;
             var accepted = node.Path.StartsWith(StorageRoot + "/ci-image-builds/", StringComparison.Ordinal)
                 || node.Path.StartsWith(StorageRoot + "/inputs/", StringComparison.Ordinal) && !node.Path.StartsWith(StorageRoot + "/inputs/software", StringComparison.Ordinal)
                 || node.Path.StartsWith(profile.StateRoot.TrimEnd('/') + "/direct/", StringComparison.Ordinal);
@@ -271,11 +276,15 @@ internal sealed class ServerProjectFiles
             publish(current => current with { Roots = WithInserted(current.Roots, node) });
         }
         var queue = new Queue<(ProjectFileNode Node, bool Scan, int Offset)>(paths.Select(node => (node, recursive.Contains(node.Path!), 0)));
-        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var visited = new Dictionary<string, bool>(StringComparer.Ordinal);
         while (queue.TryDequeue(out var request))
         {
             ct.ThrowIfCancellationRequested();
-            if (request.Offset == 0 && !visited.Add(request.Node.Path!)) continue;
+            if (request.Offset == 0)
+            {
+                if (visited.TryGetValue(request.Node.Path!, out var scanned) && (scanned || !request.Scan)) continue;
+                visited[request.Node.Path!] = request.Scan;
+            }
             try
             {
                 var response = await ReadPackage(new { Mode = "metadata", request.Node.Path, request.Scan, request.Offset, State = profile.StateRoot }, script, ct).ConfigureAwait(false);
@@ -310,6 +319,7 @@ internal sealed class ServerProjectFiles
     }
 
     private sealed record Package(ProjectFileNode[] Nodes, int? NextOffset);
+    private static string ProjectId(string key) => JsonSerializer.Deserialize<string[]>(key)![0];
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     private static string BuildScope(ServerProfile value) => value.Id.ToString("N") + "/" + Hash(value.ProjectUrl ?? "");
     private async Task<Package> ReadPackage(object payload, string script, CancellationToken ct)

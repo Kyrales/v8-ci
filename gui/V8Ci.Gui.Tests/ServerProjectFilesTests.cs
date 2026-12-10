@@ -180,6 +180,66 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.Equal(ProjectFileMeasurement.Partial, tree.Measurement);
     }
 
+    [Fact]
+    public async Task MetadataOnlyVisitIsUpgradedToSoftwareTraversal()
+    {
+        var requests=new List<(string Path,bool Scan)>();
+        var platform="/srv/v8-ci/inputs/software/platform";
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.StartsWith("# v8-ci-project-files-read\n",StringComparison.Ordinal))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            var value=json.RootElement;
+            if(value.GetProperty("Mode").GetString()=="discover")return Task.FromResult(new ServerCommandResult(0,"{\"Nodes\":[],\"NextOffset\":null}",""));
+            var path=value.GetProperty("Path").GetString()!;
+            var scan=value.GetProperty("Scan").GetBoolean();requests.Add((path,scan));
+            var node=new ProjectFileNode(path.Split('/').Last(),path,ProjectFileKind.Directory){Measurement=ProjectFileMeasurement.Complete};
+            if(path=="/srv/v8-ci/inputs/software")node=node with{Children=[new("platform",platform,ProjectFileKind.Directory){Measurement=ProjectFileMeasurement.Complete}]};
+            if(path==platform&&scan)node=node with{Children=[new("platform.run",platform+"/platform.run",ProjectFileKind.File){Bytes=12345,Measurement=ProjectFileMeasurement.Complete}]};
+            return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{Nodes=new[]{node},NextOffset=(int?)null}),""));
+        });
+        ProjectFilesSnapshot? last=null;
+        await foreach(var snapshot in new ServerProjectFiles(Profile,Project,ssh).ReadAsync(default))last=snapshot;
+        Assert.Contains((platform,true),requests);
+        Assert.Contains(Flatten(last!.Roots),node=>node.Path==platform+"/platform.run"&&node.Bytes==12345);
+    }
+
+    [Fact]
+    public async Task DirectDiscoveryUsesRepositoryProjectIdentityAndNotConfigurationPath()
+    {
+        var repository="C:\\repo";
+        var projectId=Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(repository.ToUpperInvariant())));
+        JsonElement discovery=default;
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.StartsWith("# v8-ci-project-files-read\n",StringComparison.Ordinal))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            if(json.RootElement.GetProperty("Mode").GetString()=="discover")discovery=json.RootElement.Clone();
+            return Task.FromResult(new ServerCommandResult(0,"{\"Nodes\":[],\"NextOffset\":null}",""));
+        });
+        await foreach(var unused in new ServerProjectFiles(Profile,new(projectId,"C:\\external\\v8ci.yaml"),ssh).ReadAsync(default)){}
+        var known=discovery.GetProperty("Projects")[0];
+        Assert.Equal(projectId,known.GetProperty("ProjectId").GetString());
+        Assert.Equal("/custom/state/direct/"+projectId,known.GetProperty("LegacyDirect").GetString());
+    }
+
+    [Fact]
+    public void DifferentConfigurationsOfSameRepositoryHaveSameProjectOwnership()
+    {
+        var alternate=new LocalProjectKey(Project.ProjectId,"C:\\configs\\alternate.yaml");
+        var alternateKey=ServerProjectProfiles.Key(alternate);
+        var binding=new System.Text.Json.Nodes.JsonObject
+        {
+            [nameof(ServerProfile.ImageInputs)]=JsonSerializer.SerializeToNode(new RemoteImageInputs
+            { Base=new("base.dt","/srv/v8-ci/inputs/alternate/base.dt") })
+        };
+        var profile=Profile with { ProjectBindings=new(){[alternateKey]=binding} };
+        var source=new ServerProjectFiles(profile,Project,new FakeSsh((_,_)=>throw new IOException()));
+        var snapshot=source.KnownPaths();
+        var currentView=ProjectFilesTree.Build(snapshot,false);
+        Assert.Contains(Flatten(currentView.Roots),node=>node.Path=="/srv/v8-ci/inputs/alternate/base.dt"&&!node.IsOtherProject);
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 

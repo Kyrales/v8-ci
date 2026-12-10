@@ -116,4 +116,26 @@ public sealed class ProjectFilesTreeTests
         Assert.Equal(ProjectFileMeasurement.Partial, tree.Measurement);
         Assert.Equal(ProjectFileMeasurement.Partial, tree.Roots[0].Measurement);
     }
+
+    [Fact]
+    public void CompleteDirectoryWithoutMeasuredBytesStillMakesAggregatePartial()
+    {
+        var root = new ProjectFileNode("run", "/run", ProjectFileKind.Directory)
+        { Children=[File("/run/known",100),new("queued","/run/queued",ProjectFileKind.Directory)
+            { Measurement=ProjectFileMeasurement.Complete }] };
+        var result=ProjectFilesTree.Build(new("current",[root]),false);
+        Assert.Equal(100,result.TotalBytes);
+        Assert.Equal(ProjectFileMeasurement.Partial,result.Measurement);
+        Assert.Equal(ProjectFileMeasurement.Partial,result.Roots[0].Measurement);
+    }
+
+    [Fact]
+    public void LargeFlatDirectoryCanBeMeasuredWithinInteractiveDeadline()
+    {
+        var files=Enumerable.Range(0,20000).Select(index=>File("/build/"+index.ToString("D5"),100)).ToArray();
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        var view=ProjectFilesTree.Build(new("current",[new("build","/build",ProjectFileKind.Directory){Children=files}]),false);
+        Assert.Equal(2_000_000,view.TotalBytes);
+        Assert.True(watch.Elapsed<TimeSpan.FromSeconds(3),"Measuring 20,000 files took "+watch.Elapsed);
+    }
 }

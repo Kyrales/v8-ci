@@ -88,21 +88,32 @@ public static class ProjectFilesTree
     private static (long? Bytes, ProjectFileMeasurement Measurement) Sum(IReadOnlyList<ProjectFileNode> nodes)
     {
         var measurements = Contributions(nodes).ToArray();
-        var selected = new List<ProjectFileNode>();
-        // Prefer a whole directory measurement to any of its visible descendants or aliases.
-        foreach (var node in measurements.OrderBy(node => Normalize(node.Path).Length))
+        var selected = measurements.Where(node => node.Path is null).ToList();
+        string? previous = null;
+        string? coveredPrefix = null;
+        // Lexical order places a directory before its descendants. One covering prefix
+        // replaces the quadratic pairwise comparison for large build/run directories.
+        foreach (var entry in measurements.Where(node => node.Path is not null)
+            .Select(node => (Node: node, Key: PathKey(node.Path!))).OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .ThenByDescending(entry => entry.Node.Measurement == ProjectFileMeasurement.Complete && entry.Node.Bytes.HasValue)
+            .ThenByDescending(entry => entry.Node.HasDirectMeasurement))
         {
-            if (node.Path is not null && selected.Any(existing => Covers(existing, node))) continue;
-            selected.Add(node);
+            if (entry.Key == previous) continue;
+            previous = entry.Key;
+            if (coveredPrefix is not null && entry.Key.StartsWith(coveredPrefix, StringComparison.Ordinal)) continue;
+            selected.Add(entry.Node);
+            coveredPrefix = entry.Node.Kind == ProjectFileKind.Directory && entry.Node.HasDirectMeasurement && entry.Node.Bytes.HasValue
+                ? entry.Key + "/" : null;
         }
         if (selected.Count == 0) return (null, ProjectFileMeasurement.Unknown);
-        var known = selected.Where(node => node.Bytes.HasValue).ToArray();
-        var complete = selected.All(node => node.Measurement == ProjectFileMeasurement.Complete);
+        var known = selected.Where(node => node.Bytes.HasValue || node.Measurement == ProjectFileMeasurement.Missing).ToArray();
+        var complete = selected.All(node => node.Measurement == ProjectFileMeasurement.Missing
+            || node.Measurement == ProjectFileMeasurement.Complete && node.Bytes.HasValue);
         var state = complete ? ProjectFileMeasurement.Complete
             : known.Length > 0 ? ProjectFileMeasurement.Partial
             : selected.Any(node => node.Measurement == ProjectFileMeasurement.Pending) ? ProjectFileMeasurement.Pending
             : ProjectFileMeasurement.Unavailable;
-        return (known.Length > 0 ? known.Sum(node => node.Bytes!.Value) : null, state);
+        return (known.Length > 0 ? known.Sum(node => node.Bytes ?? 0) : null, state);
     }
 
     private static IEnumerable<ProjectFileNode> Contributions(IEnumerable<ProjectFileNode> nodes)
@@ -110,6 +121,7 @@ public static class ProjectFilesTree
         foreach (var node in nodes)
         {
             if (node.Kind is ProjectFileKind.Image or ProjectFileKind.Images) continue;
+            if (node.Kind == ProjectFileKind.Group && node.Children.Count == 0) continue;
             if (node.Kind == ProjectFileKind.File || node.HasDirectMeasurement || node.Children.Count == 0)
                 yield return node;
             else
@@ -121,16 +133,12 @@ public static class ProjectFilesTree
         }
     }
 
-    private static string Normalize(string? path) => (path ?? "").Replace('\\', '/').TrimEnd('/');
-
-    private static bool Covers(ProjectFileNode parent, ProjectFileNode child)
+    private static string PathKey(string path)
     {
-        var first = Normalize(parent.Path);
-        var second = Normalize(child.Path);
-        var comparison = first.Contains(':') || parent.Path?.StartsWith("\\\\", StringComparison.Ordinal) == true
-            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        return first.Equals(second, comparison) || parent.Kind == ProjectFileKind.Directory
-            && parent.HasDirectMeasurement && second.StartsWith(first + "/", comparison);
+        var normalized = path.Replace('\\', '/').TrimEnd('/');
+        var windows = normalized.StartsWith("//", StringComparison.Ordinal)
+            || normalized.Length > 2 && char.IsAsciiLetter(normalized[0]) && normalized[1] == ':' && normalized[2] == '/';
+        return windows ? normalized.ToUpperInvariant() : normalized;
     }
 
     public static IReadOnlyList<ProjectFileNode> Filter(IReadOnlyList<ProjectFileNode> roots, string query)
