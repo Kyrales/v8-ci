@@ -354,7 +354,8 @@ internal sealed class ServerProjectFiles
                     if (measured.Path != request.Node.Path) continue;
                     var node = request.Node with { Bytes = measured.Bytes, Modified = measured.Modified, Measurement = measured.Measurement,
                         HasDirectMeasurement = measured.Kind == ProjectFileKind.File || measured.Bytes.HasValue,
-                        ChildrenComplete = response.NextOffset is null, Kind = measured.Kind,
+                        ChildrenComplete = response.NextOffset is null,
+                        Kind = measured.Measurement is ProjectFileMeasurement.Missing or ProjectFileMeasurement.Unavailable ? request.Node.Kind : measured.Kind,
                         Cleanup = measured.Cleanup != ProjectFileCleanup.None ? measured.Cleanup : request.Node.Cleanup,
                         CleanupRule = measured.CleanupRule.Length > 0 ? measured.CleanupRule : request.Node.CleanupRule,
                         RetentionRoot = measured.RetentionRoot, RetentionTimestamp = measured.RetentionTimestamp };

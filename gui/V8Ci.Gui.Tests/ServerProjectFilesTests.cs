@@ -493,6 +493,26 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.Contains(status.ServicePaths,node=>node.Path=="/etc/v8-ci/direct-clean.py"&&node.Kind==ProjectFileKind.File);
     }
 
+    [Fact]
+    public async Task MissingServerDirectoryKeepsDirectoryKindAndSpecificStatus()
+    {
+        const string path="/srv/v8-ci/inputs/software/system";
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.StartsWith("# v8-ci-project-files-read\n",StringComparison.Ordinal))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            if(json.RootElement.GetProperty("Mode").GetString()=="discover")return Task.FromResult(new ServerCommandResult(0,"{\"Nodes\":[],\"NextOffset\":null}",""));
+            if(json.RootElement.GetProperty("Path").GetString()!=path)throw new IOException();
+            return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{Nodes=new[]{new ProjectFileNode("system",path,ProjectFileKind.File)
+                {Measurement=ProjectFileMeasurement.Missing}},NextOffset=(int?)null}),""));
+        });
+        ProjectFilesSnapshot? last=null;
+        await foreach(var snapshot in new ServerProjectFiles(Profile,Project,ssh).ReadAsync(default))last=snapshot;
+        var node=Assert.Single(Flatten(last!.Roots),node=>node.Path==path);
+        Assert.Equal(ProjectFileKind.Directory,node.Kind);
+        Assert.Equal("Каталог отсутствует",node.SizeText);
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 
