@@ -47,9 +47,9 @@ internal sealed class ServerProjectFiles
     {
         recursive.Clear();
         var state = ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/');
-        var roots = new List<ProjectFileNode> { new(StorageRoot, StorageRoot, ProjectFileKind.Directory) };
-        if (state != StorageRoot) roots.Add(new(state, state, ProjectFileKind.Directory));
-        roots.Add(new("Отдельные пути", null, ProjectFileKind.Group));
+        var roots = new List<ProjectFileNode>();
+        Insert(roots, new("v8-ci", StorageRoot, ProjectFileKind.Directory));
+        if (state != StorageRoot) Insert(roots, new(state.Split('/').Last(), state, ProjectFileKind.Directory));
         void Add(string path, string description, string? projectOwner = null, bool scan = false,
             ProjectFileCleanup cleanup = ProjectFileCleanup.None, string rule = "", ProjectFileKind? kind = null)
         {
@@ -76,7 +76,7 @@ internal sealed class ServerProjectFiles
         Add(state + "/direct", "Запуски по SSH");
         Add(state + "/locks/direct", "Блокировки SSH-запусков", scan: true);
         Add(state + "/direct-locks", "Прежние блокировки SSH-запусков", scan: true);
-        Add(StorageRoot + "/registry-client", "Клиентская конфигурация реестра, только метаданные");
+        Add(StorageRoot + "/registry-client", "Клиентская конфигурация реестра, только метаданные", scan: true);
         foreach (var name in new[] { "inputs.lock", "system-inputs.lock", "software-manifest.lock", "layout.lock" })
             Add(StorageRoot + "/locks/" + name, "Блокировка подготовки и публикации компонентов", kind: ProjectFileKind.File);
         Add(StorageRoot + "/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock", "Блокировка обновления SonarScanner", kind: ProjectFileKind.File);
@@ -98,8 +98,10 @@ internal sealed class ServerProjectFiles
         {
             var unknown = new ProjectFileNode("База проекта", null, ProjectFileKind.File)
             { Owner = owner, Description = "База для сборки образа", Measurement = ProjectFileMeasurement.Unknown };
-            roots[0] = roots[0] with { Children = roots[0].Children.Select(node => node.Path == StorageRoot + "/inputs"
-                ? node with { Children = node.Children.Append(unknown).ToArray() } : node).ToArray() };
+            ProjectFileNode AddUnknown(ProjectFileNode node) => node.Path == StorageRoot + "/inputs"
+                ? node with { Children = node.Children.Append(unknown).ToArray() }
+                : node with { Children = node.Children.Select(AddUnknown).ToArray() };
+            roots = roots.Select(AddUnknown).ToList();
         }
         roots.Add(new("Образы", null, ProjectFileKind.Images) { Description = WorkingReference is null ? "Рабочий образ проекта не выбран" : "Проверяем рабочий образ проекта" });
         return new(owner, roots) { CleanupRules = Rules() };
@@ -166,13 +168,27 @@ internal sealed class ServerProjectFiles
         {
             snapshot = update(snapshot);
             snapshot = snapshot with { Roots = ApplyRetention(snapshot.Roots, retentionRoots) };
-            yield return snapshot;
+            yield return snapshot with { CleanupPaths = CleanupPaths(snapshot.Roots, retentionRoots) };
         }
         ct.ThrowIfCancellationRequested();
         yield return snapshot with
         {
-            Roots = Finish(snapshot.Roots), CleanupRules = snapshot.CleanupRules.Select(rule => rule.Replace("Проверяем расписания CI и SSH…", "Расписание недоступно", StringComparison.Ordinal)).ToArray()
+            Roots = Finish(snapshot.Roots), CleanupPaths = CleanupPaths(snapshot.Roots, retentionRoots),
+            CleanupRules = snapshot.CleanupRules.Select(rule => rule.Replace("Проверяем расписания CI и SSH…", "Расписание недоступно", StringComparison.Ordinal)).ToArray()
         };
+    }
+
+    private IReadOnlyList<ProjectCleanupPath> CleanupPaths(IReadOnlyList<ProjectFileNode> roots,
+        IReadOnlyList<ServerProjectFilesTimers.RetentionRule> retention)
+    {
+        var candidates = new HashSet<string>(retention.Select(rule => rule.Root.TrimEnd('/')), StringComparer.Ordinal)
+        { StorageRoot + "/ci-image-builds", StorageRoot + "/offline-cache/files" };
+        if (profile.DoNotStoreDistributions)
+            foreach (var component in new[] { "platform", "edt", "v8-runner" }) candidates.Add(StorageRoot + "/inputs/software/" + component);
+        if (profile.ServerWithoutInternet && profile.DoNotStoreSystemDistributions) candidates.Add(StorageRoot + "/inputs/software/system");
+        return Flatten(roots).Where(node => node.Kind == ProjectFileKind.Directory && node.Path is not null
+                && node.Measurement == ProjectFileMeasurement.Complete && candidates.Contains(node.Path))
+            .Select(node => new ProjectCleanupPath(node.Path!, node.Path!, "")).DistinctBy(item => item.Path).ToArray();
     }
 
     private sealed record ImagesPackage(string EngineId, string[] Ids, string[] SharedIds, JsonElement Images, bool Partial);
@@ -284,12 +300,17 @@ internal sealed class ServerProjectFiles
                     var service = new ProjectFileNode("Общие блокировки CI", locks, ProjectFileKind.Directory)
                     { Description = "Блокировки из политики v8-ci" };
                     paths.Add(service);
+                    recursive.Add(locks.TrimEnd('/'));
                     await publish(current => current with { Roots = WithInserted(current.Roots, service) });
                 }
                 foreach (var managed in ServerProjectFilesTimers.PolicyRoots(text))
                 {
                     allowedRoots.Add(managed.TrimEnd('/'));
                     managedRoots.Add(managed.TrimEnd('/'));
+                    var managedRoot = new ProjectFileNode(managed.TrimEnd('/').Split('/').Last(), managed.TrimEnd('/'), ProjectFileKind.Directory)
+                    { Description = "Данные запусков CI" };
+                    paths.Add(managedRoot);
+                    await publish(current => current with { Roots = WithInserted(current.Roots, managedRoot) });
                     var identities = projects.Where(pair => pair.Value.ProjectUrl is { } url && V8Ci.Gui.Runs.ManagedHistoryIdentity.ValidProject(url))
                         .GroupBy(pair => pair.Value.ProjectUrl!, StringComparer.Ordinal)
                         .Where(group => group.Select(pair => ProjectId(pair.Key)).Distinct().Count() == 1);
@@ -359,6 +380,12 @@ internal sealed class ServerProjectFiles
                         Cleanup = measured.Cleanup != ProjectFileCleanup.None ? measured.Cleanup : request.Node.Cleanup,
                         CleanupRule = measured.CleanupRule.Length > 0 ? measured.CleanupRule : request.Node.CleanupRule,
                         RetentionRoot = measured.RetentionRoot, RetentionTimestamp = measured.RetentionTimestamp };
+                    // These containers expose only confirmed project branches from discovery.
+                    // A readable container with no matching project is an empty scoped view.
+                    if (!request.Scan && measured.Kind == ProjectFileKind.Directory && measured.Measurement == ProjectFileMeasurement.Complete
+                        && (node.Path == StorageRoot + "/ci-image-builds" || node.Path == profile.StateRoot.TrimEnd('/') + "/direct"
+                            || managedRoots.Contains(node.Path!)))
+                        node = node with { Bytes = 0, HasDirectMeasurement = false };
                     var children = new List<ProjectFileNode>();
                     foreach (var child in measured.Children)
                     {
@@ -427,20 +454,11 @@ internal sealed class ServerProjectFiles
         Insert(copy, value);
         return copy;
     }
-    private static void Insert(List<ProjectFileNode> roots, ProjectFileNode value)
+    private static void Insert(List<ProjectFileNode> roots, ProjectFileNode value, bool topLevel = true)
     {
         for (var index = 0; index < roots.Count; index++)
         {
             var node = roots[index];
-            if (node.Kind == ProjectFileKind.Group && node.Path is null
-                && node.Children.Any(child => child.Path == value.Path || child.Path is not null
-                    && value.Path!.StartsWith(child.Path.TrimEnd('/') + "/", StringComparison.Ordinal)))
-            {
-                var grouped = node.Children.ToList();
-                Insert(grouped, value);
-                roots[index] = node with { Children = grouped };
-                return;
-            }
             if (node.Path == value.Path)
             {
                 roots[index] = value with
@@ -461,12 +479,19 @@ internal sealed class ServerProjectFiles
                 var parentPath = node.Path.TrimEnd('/') + "/" + suffix[..slash];
                 if (!children.Any(child => child.Path == parentPath)) children.Add(new(suffix[..slash], parentPath, ProjectFileKind.Directory));
             }
-            Insert(children, value);
+            Insert(children, value, false);
             roots[index] = node with { Children = children };
             return;
         }
-        var separate = roots.FindIndex(node => node.Kind == ProjectFileKind.Group && node.Path is null);
-        if (separate >= 0) roots[separate] = roots[separate] with { Children = roots[separate].Children.Append(value).ToArray() };
-        else roots.Add(value);
+        var firstSlash = value.Path!.IndexOf('/', 1);
+        var insertion = roots.FindIndex(node => node.Kind == ProjectFileKind.Images);
+        if (insertion < 0) insertion = roots.Count;
+        if (topLevel && firstSlash > 0)
+        {
+            var parentPath = value.Path[..firstSlash];
+            roots.Insert(insertion, new(parentPath, parentPath, ProjectFileKind.Directory));
+            Insert(roots, value);
+        }
+        else roots.Insert(insertion, value);
     }
 }

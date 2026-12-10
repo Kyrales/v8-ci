@@ -12,6 +12,48 @@ public sealed class ServerProjectFilesTests
     private static ServerProfile Profile => new() { StateRoot = "/custom/state", BinaryPath = "/opt/bin/v8-ci", PolicyPath = "/policy/current.yaml" };
 
     [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task ActualServerTreeReadsContainersAndLockContentsWithoutMutations()
+    {
+        var host = Environment.GetEnvironmentVariable("V8CI_FILE_MANAGER_SSH_HOST") ?? throw new InvalidOperationException("Set explicit SSH host");
+        var key = Environment.GetEnvironmentVariable("V8CI_FILE_MANAGER_SSH_KEY") ?? throw new InvalidOperationException("Set SSH identity");
+        var known = Environment.GetEnvironmentVariable("V8CI_FILE_MANAGER_SSH_KNOWN_HOSTS") ?? throw new InvalidOperationException("Set pinned known hosts");
+        Assert.True(File.Exists(key)); Assert.True(File.Exists(known));
+        var failures = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var ssh = new FakeSsh(async (command, ct) =>
+        {
+            var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32/OpenSSH/ssh.exe"))
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                    StandardInputEncoding = new System.Text.UTF8Encoding(false), StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 };
+            foreach (var arg in new[] { "-F", "NUL", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "IdentitiesOnly=yes",
+                "-o", "IdentityAgent=none", "-o", "PreferredAuthentications=publickey", "-o", "GlobalKnownHostsFile=NUL", "-o", "UserKnownHostsFile=" + known.Replace('\\','/'),
+                "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=10", "-i", key, host, command }) start.ArgumentList.Add(arg);
+            using var process = Process.Start(start)!;
+            var output = process.StandardOutput.ReadToEndAsync(ct); var error = process.StandardError.ReadToEndAsync(ct);
+            var script = command.StartsWith("# v8-ci-project-files-timers", StringComparison.Ordinal) ? "project-files-timers.py"
+                : command.StartsWith("# v8-ci-project-files-docker-inspect", StringComparison.Ordinal) ? "project-files-images.py" : "project-files.py";
+            try { await process.StandardInput.WriteAsync(V8Ci.Gui.Docker.DockerRecipeTemplate.Render(script, new Dictionary<string,string>(), false)); }
+            catch (IOException failure) { failures.Enqueue(failure.Message + " " + await error); throw; }
+            process.StandardInput.Close(); await process.WaitForExitAsync(ct);
+            var stdout = await output; var stderr = await error;
+            if (process.ExitCode != 0) failures.Enqueue(stderr);
+            return new ServerCommandResult(process.ExitCode, stdout, stderr);
+        });
+        var profile = new ServerProfile { StateRoot = "/srv/v8-ci", BinaryPath = "/usr/local/bin/v8-ci", PolicyPath = "/srv/v8-ci/policy.yaml", Username = "root" };
+        var identity = V8Ci.Gui.Projects.ProjectCatalog.Resolve("F:\\1C\\Projects\\v8_ci_gitlab");
+        ProjectFilesSnapshot? last = null;
+        await foreach (var snapshot in new ServerProjectFiles(profile, new(identity.Id, Path.Combine(identity.RepositoryPath,"v8ci.yaml")), ssh).ReadAsync(default)) last = snapshot;
+        var rows = Flatten(ProjectFilesTree.Build(last!, false).Roots).ToArray();
+        Assert.Empty(failures);
+        foreach (var path in new[] { "/srv/v8-ci/direct", "/srv/v8-ci/ci-image-builds", "/srv/gitflic-runner/locks/v8-ci" })
+            Assert.True(Assert.Single(rows, row => row.Path == path).Measurement == ProjectFileMeasurement.Complete,
+                path + ": " + Assert.Single(rows, row => row.Path == path).SizeText);
+        Assert.DoesNotContain(rows, row => row.Kind == ProjectFileKind.Group);
+        Assert.Contains(last!.CleanupPaths, item => item.Path == "/srv/v8-ci/direct");
+        Assert.Contains(last.CleanupPaths, item => item.Path == "/srv/v8-ci/ci-image-builds");
+    }
+
+    [Fact]
     public void KnownPathsRespectSeparateRootsSavedInputsAndConditionalCleanup()
     {
         var profile = Profile with { DoNotStoreDistributions = true, ServerWithoutInternet = true, DoNotStoreSystemDistributions = true,
@@ -27,6 +69,37 @@ public sealed class ServerProjectFilesTests
         Assert.Contains(nodes, node => node.Path == "/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock");
         Assert.Equal(4, snapshot.CleanupRules.Count);
         Assert.Empty(ssh.Commands);
+        Assert.DoesNotContain(nodes, node => node.Name == "Отдельные пути" || node.Kind == ProjectFileKind.Group);
+        var binaryParent = Assert.Single(nodes, node => node.Path == "/opt/bin");
+        Assert.Contains(binaryParent.Children, node => node.Path == "/opt/bin/v8-ci");
+    }
+
+    [Fact]
+    public async Task EmptyProjectContainersAreMeasuredAndCleanupPathsAreCopyableDirectories()
+    {
+        var ssh = new FakeSsh((command, _) =>
+        {
+            if (!command.StartsWith("# v8-ci-project-files-read\n", StringComparison.Ordinal)) throw new IOException();
+            using var json = JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            var data = json.RootElement;
+            if (data.GetProperty("Mode").GetString() == "discover") return Task.FromResult(new ServerCommandResult(0,"{\"Nodes\":[],\"NextOffset\":null}",""));
+            var path = data.GetProperty("Path").GetString()!;
+            var node = new ProjectFileNode(path.Split('/').Last(), path, ProjectFileKind.Directory) { Measurement = ProjectFileMeasurement.Complete,
+                Bytes = data.GetProperty("Scan").GetBoolean() ? 0 : null };
+            return Task.FromResult(new ServerCommandResult(0, JsonSerializer.Serialize(new { Nodes = new[] { node }, NextOffset = (int?)null }), ""));
+        });
+        ProjectFilesSnapshot? last = null;
+        await foreach (var snapshot in new ServerProjectFiles(Profile with { DoNotStoreDistributions = true }, Project, ssh).ReadAsync(default)) last = snapshot;
+        var measured = Flatten(ProjectFilesTree.Build(last!, false).Roots).ToArray();
+        foreach (var path in new[] { "/srv/v8-ci/ci-image-builds", "/custom/state/direct" })
+        {
+            var node = Assert.Single(measured, node => node.Path == path);
+            Assert.Equal(0, node.Bytes);
+            Assert.Equal(ProjectFileMeasurement.Complete, node.Measurement);
+        }
+        Assert.Contains(last!.CleanupPaths, item => item.Path == "/srv/v8-ci/inputs/software/platform" && item.Label == item.Path);
+        Assert.Contains(last.CleanupPaths, item => item.Path == "/srv/v8-ci/ci-image-builds");
+        Assert.All(last.CleanupPaths, item => Assert.Equal("", item.Explanation));
     }
 
     [Fact]
@@ -316,11 +389,12 @@ with tempfile.TemporaryDirectory() as temp:
         });
         ProjectFilesSnapshot? last=null;
         await foreach(var snapshot in new ServerProjectFiles(Profile with{ProjectUrl=url},Project,ssh).ReadAsync(default))last=snapshot;
-        var separate=Assert.Single(last!.Roots,node=>node.Kind==ProjectFileKind.Group);
-        var project=Assert.Single(separate.Children,node=>node.Path==ciPath);
+        var branch=Assert.Single(Flatten(last!.Roots),node=>node.Path=="/external/ci");
+        var project=Assert.Single(branch.Children,node=>node.Path==ciPath);
         Assert.Contains(project.Children,node=>node.Path==ciPath+"/artifact");
-        Assert.DoesNotContain(separate.Children,node=>node.Path==ciPath+"/artifact");
-        Assert.Equal(250,Assert.Single(ProjectFilesTree.Build(last,false).Roots,node=>node.Kind==ProjectFileKind.Group).Bytes);
+        Assert.DoesNotContain(branch.Children,node=>node.Path==ciPath+"/artifact");
+        Assert.Equal(250,Assert.Single(Flatten(ProjectFilesTree.Build(last,false).Roots),node=>node.Path=="/external/ci").Bytes);
+        Assert.Equal(ProjectFileKind.Images, last.Roots.Last().Kind);
     }
 
     [Theory]
@@ -458,7 +532,7 @@ with tempfile.TemporaryDirectory() as temp:
     }
 
     [Fact]
-    public async Task PolicyDurableLocksAreAddedAsMetadataOnlyServiceBranch()
+    public async Task PolicyDurableLocksIncludeDirectoryContents()
     {
         var scanned=false;
         var ssh=new FakeSsh((command,_)=>
@@ -475,7 +549,7 @@ with tempfile.TemporaryDirectory() as temp:
         ProjectFilesSnapshot? last=null;
         await foreach(var snapshot in new ServerProjectFiles(Profile,Project,ssh).ReadAsync(default))last=snapshot;
         Assert.Contains(Flatten(last!.Roots),node=>node.Path=="/data/shared-locks"&&node.Description.Contains("Блокировки"));
-        Assert.False(scanned);
+        Assert.True(scanned);
     }
 
     [Fact]
