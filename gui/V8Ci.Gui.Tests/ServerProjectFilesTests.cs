@@ -12,6 +12,53 @@ public sealed class ServerProjectFilesTests
     private static ServerProfile Profile => new() { StateRoot = "/custom/state", BinaryPath = "/opt/bin/v8-ci", PolicyPath = "/policy/current.yaml" };
 
     [Fact]
+    [Trait("Category","Workstation")]
+    public async Task ActualServerImageSizeMatchesImagesPageListing()
+    {
+        var host=Environment.GetEnvironmentVariable("V8CI_IMAGE_SIZE_SERVER")??throw new InvalidOperationException("Set saved server host");
+        var reference=Environment.GetEnvironmentVariable("V8CI_IMAGE_SIZE_REFERENCE")??throw new InvalidOperationException("Set image reference");
+        var store=new ServerProfileStore();var profile=Assert.Single(store.Load(),value=>value.Host==host);
+        var ssh=new ServerSsh(profile,store);
+        var script=V8Ci.Gui.Docker.DockerRecipeTemplate.Render("project-files-images.py",new Dictionary<string,string>(),false);
+        async Task<JsonDocument> Probe(object data)
+        {
+            var payload=Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(data));
+            var response=await ssh.RunAsync("python3 - "+ServerSsh.Quote(payload),default,script);
+            Assert.Equal(0,response.ExitCode);return JsonDocument.Parse(response.Output);
+        }
+        var page=await new ServerRegistry(ssh,profile.Registry,reference,profile.DockerConfigPath).ListImagesAsync(default);
+        var selected=Assert.Single(page,image=>image.Reference==reference);
+        using var listed=await Probe(new{Mode="list",Config=profile.DockerConfigPath});
+        var engine=listed.RootElement.GetProperty("EngineId").GetString();
+        var sizes=listed.RootElement.GetProperty("ListedSizes").EnumerateObject().ToDictionary(pair=>pair.Name,pair=>V8Ci.Gui.Docker.DockerImageSize.Parse(pair.Value.GetString()));
+        using var inspected=await Probe(new{Mode="inspect",Config=profile.DockerConfigPath,Ids=new[]{selected.Id},EngineId=engine});
+        var rows=ProjectFilesImages.Read(inspected.RootElement.GetProperty("Images").GetRawText(),"project",
+            new Dictionary<string,IReadOnlyList<ProjectImageBinding>>{["project"]=[new(reference,selected.Id,true)]},new Dictionary<string,string>(),[],listedSizes:sizes);
+        var actual=Assert.Single(rows,image=>image.Path==reference);
+        Assert.Equal(V8Ci.Gui.Docker.DockerImageSize.Parse(selected.SizeDisplay),actual.Bytes);
+        Assert.True(actual.Bytes>11_000_000_000L,$"Unexpected list size: {actual.Bytes}");
+        Assert.True(inspected.RootElement.GetProperty("Images")[0].GetProperty("Size").GetInt64()<5_000_000_000L);
+    }
+
+    [Fact]
+    public async Task RemoteManagerUsesImageListSizeInsteadOfInspectSize()
+    {
+        var id="sha256:"+new string('a',64);
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.Contains("docker-inspect"))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            var list=json.RootElement.GetProperty("Mode").GetString()=="list";
+            var rows=list?Array.Empty<object>():new object[]{new{Id=id,RepoTags=new[]{"repo:tag"},Size=4052066939L}};
+            return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{EngineId="engine",Ids=new[]{id},SharedIds=new[]{id},Images=rows,Partial=false,
+                ListedSizes=list?new Dictionary<string,string>{{id,"11.8GB"}}:null}),""));
+        });
+        var source=new ServerProjectFiles(Profile,Project,ssh);var snapshot=source.KnownPaths();
+        await foreach(var value in source.ReadAsync(default))snapshot=value;
+        Assert.Equal(11800000000L,Assert.Single(Assert.Single(snapshot.Roots,node=>node.Kind==ProjectFileKind.Images).Children).Bytes);
+    }
+
+    [Fact]
     public void OverlappingProjectNamesAndDigestSelectionKeepWorkingTaggedImage()
     {
         const string data="""[{"Id":"sha256:a","RepoTags":["registry/foo-bar:tag"],"RepoDigests":["registry/foo-bar@sha256:a"],"Size":100}]""";

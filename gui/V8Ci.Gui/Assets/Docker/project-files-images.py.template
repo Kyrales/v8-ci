@@ -14,8 +14,11 @@ def physical(path):
 engine=query(['info','--format','{{.ID}}'])
 if not engine: raise ValueError('Unknown Docker Engine')
 if p['Mode']=='list':
- ids=sorted(set(query(['image','ls','--quiet','--no-trunc']).split()))
- ids=[value for value in ids if re.fullmatch(r'sha256:[a-f0-9]{64}',value)]
+ sizes={}
+ for line in query(['image','ls','--no-trunc','--format','{{.ID}}\t{{.Size}}']).splitlines():
+  parts=line.split('\t',1)
+  if len(parts)==2 and re.fullmatch(r'sha256:[a-f0-9]{64}',parts[0]): sizes[parts[0]]=parts[1]
+ ids=sorted(sizes)
  shared=[];cache=pathlib.Path('/srv/v8-ci/offline-cache/images')/hashlib.sha256(engine.encode()).hexdigest()
  if physical(cache) and cache.is_dir():
   for item in cache.iterdir():
@@ -35,7 +38,7 @@ if p['Mode']=='list':
    scanner=json.loads(query(['image','inspect','--','sonarsource/sonar-scanner-cli:latest']))[0]
    if scanner['Id'] in ids: shared.append(scanner['Id'])
   except (ValueError,KeyError,IndexError,subprocess.SubprocessError): pass
- print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=False)))
+ print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=False,ListedSizes=sizes)))
 else:
  if engine!=p['EngineId']: raise ValueError('Docker Engine changed')
  rows=[];partial=False

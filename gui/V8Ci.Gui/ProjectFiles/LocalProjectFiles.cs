@@ -534,6 +534,7 @@ internal sealed class LocalProjectFiles
                     ["--context", desktop.Identity.Context, "image", "inspect", image.Key, "--format", ProjectFilesImages.MetadataFormat], ct).ConfigureAwait(false);
                 var row = JsonNode.Parse(text)?.AsObject() ?? throw new JsonException();
                 if (row["Id"]?.GetValue<string>() != image.Key) throw new IOException("Идентичность образа изменилась");
+                row["Size"] = image.First().ListedSizeBytes;
                 await Verify().ConfigureAwait(false);
                 rows.Add(row);
                 var tags = row["RepoTags"]?.AsArray().Select(value => value?.GetValue<string>()).OfType<string>() ?? [];

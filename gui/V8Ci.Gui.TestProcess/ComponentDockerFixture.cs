@@ -42,7 +42,8 @@ internal static class ComponentDockerFixture
                 var reference = row!["reference"]!.GetValue<string>(); var digest = reference.IndexOf('@');
                 if(args[^1]=="{{.ID}}") {Console.WriteLine(row["id"]!.GetValue<string>());continue;}
                 var name = digest < 0 ? reference : reference[..digest]; var colon = name.LastIndexOf(':');
-                Console.WriteLine(JsonSerializer.Serialize(new { ID = row["id"]!.GetValue<string>(), Repository = colon < 0 ? name : name[..colon], Tag = colon < 0 ? "<none>" : name[(colon + 1)..], Digest = digest < 0 ? "<none>" : reference[(digest + 1)..] }));
+                Console.WriteLine(JsonSerializer.Serialize(new { ID = row["id"]!.GetValue<string>(), Repository = colon < 0 ? name : name[..colon], Tag = colon < 0 ? "<none>" : name[(colon + 1)..], Digest = digest < 0 ? "<none>" : reference[(digest + 1)..],
+                    Size = row["listedSize"]?.GetValue<string>() ?? (row["size"]?.GetValue<long>() ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture) + "B" }));
             }
             return 0;
         }

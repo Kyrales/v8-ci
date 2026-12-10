@@ -23,6 +23,31 @@ public sealed class LocalProjectFilesTests : IDisposable
     private static async Task<ProjectFilesSnapshot> Read(LocalProjectFiles source)
     { var last = source.KnownPaths(); await foreach (var snapshot in source.ReadAsync(default)) last = snapshot; return last; }
 
+    [Theory]
+    [InlineData("11.8GB",11800000000L)]
+    [InlineData("unknown",null)]
+    public async Task ImageManagerAndImagePageUseListedSizeInsteadOfInspectSize(string listedSize,long? expected)
+    {
+        Write("repo/v8ci.yaml");
+        var id="sha256:"+new string('a',64);
+        var state=Write("docker-state.json",new JsonObject{["components"]=true,["context"]="desktop-linux",["endpoint"]="npipe:////./pipe/dockerDesktopLinuxEngine",
+            ["targetReference"]="repo:tag",["candidateId"]=id,["scenario"]="success",["images"]=new JsonArray(
+                new JsonObject{["reference"]="repo:tag",["id"]=id,["size"]=4052066939L,["listedSize"]=listedSize,["labels"]=new JsonObject()})}.ToJsonString());
+        var probe=new Dictionary<string,string>{["V8CI_TEST_DOCKER_STATE"]=state};
+        var executable=Path.Combine(AppContext.BaseDirectory,"TestProcess","V8Ci.Gui.TestProcess.exe");
+        var project=ProjectCatalog.Resolve(Path.Combine(root,"repo"));
+        var owner=new OperationSnapshot(Guid.NewGuid(),project,OperationKind.Plan,executable,[],project.RepositoryPath,probe,[],[]);
+        using var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        var desktop=await new LocalDesktop(executable,registry,probe).ProbeAsync(owner,default);
+        var store=new LocalImageSettingsStore(Path.Combine(root,"settings"));
+        await store.SaveAsync(new(project.Id,Path.Combine(project.RepositoryPath,"v8ci.yaml")),new(new(),[]),default);
+        var rows=await LocalProjectFiles.ReadImagesAsync(executable,owner,desktop,[new(project,Path.Combine(project.RepositoryPath,"v8ci.yaml"))],project.Id,store,
+            default,probeEnvironment:probe);
+        Assert.Equal(expected,Assert.Single(rows).Bytes);
+        var page=await new LocalImageCatalog(executable,registry,store,probe).ListAsync(owner,desktop,default);
+        Assert.Equal(expected.HasValue?"10.99 GiB":null,Assert.Single(page).SizeDisplay?.Replace(',', '.'));
+    }
+
     [Fact]
     public async Task ConfiguredImageAndCustomRepositoryAreShownBeforeTheyHaveBindings()
     {

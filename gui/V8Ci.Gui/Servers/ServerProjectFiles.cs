@@ -190,7 +190,7 @@ internal sealed class ServerProjectFiles
             .Select(node => new ProjectCleanupPath(node.Path!, node.Path!, "")).DistinctBy(item => item.Path).ToArray();
     }
 
-    private sealed record ImagesPackage(string EngineId, string[] Ids, string[] SharedIds, JsonElement Images, bool Partial);
+    private sealed record ImagesPackage(string EngineId, string[] Ids, string[] SharedIds, JsonElement Images, bool Partial, Dictionary<string,string>? ListedSizes = null);
 
     private static IReadOnlyList<ProjectFileNode> ApplyRetention(IReadOnlyList<ProjectFileNode> nodes, IReadOnlyList<ServerProjectFilesTimers.RetentionRule> roots) => nodes.Select(node => node with
     {
@@ -240,7 +240,8 @@ internal sealed class ServerProjectFiles
                 if (inspected.EngineId != catalog.EngineId) throw new IOException("Docker Engine изменился");
                 nodes.AddRange(ProjectFilesImages.Read(inspected.Images.GetRawText(), owner, bindings, ImageLabels(), catalog.SharedIds,
                     projectName is null ? null : projects.GroupBy(pair => ProjectId(pair.Key)).ToDictionary(group => group.Key,
-                        group => group.Key == owner ? projectName : group.First().Value.ImageInputs?.ProjectName ?? System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(JsonSerializer.Deserialize<string[]>(group.First().Key)![1])) ?? "")));
+                        group => group.Key == owner ? projectName : group.First().Value.ImageInputs?.ProjectName ?? System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(JsonSerializer.Deserialize<string[]>(group.First().Key)![1])) ?? ""),
+                    catalog.ListedSizes?.ToDictionary(pair => pair.Key, pair => DockerImageSize.Parse(pair.Value), StringComparer.Ordinal)));
                 nodes = nodes.DistinctBy(node => node.Path, StringComparer.Ordinal).ToList();
                 partial |= inspected.Partial;
                 await PublishImages(ProjectFileMeasurement.Pending);

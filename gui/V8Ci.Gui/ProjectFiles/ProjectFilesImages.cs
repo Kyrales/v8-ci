@@ -12,7 +12,7 @@ internal static class ProjectFilesImages
     internal static IReadOnlyList<ProjectFileNode> Read(string json, string current,
         IReadOnlyDictionary<string, IReadOnlyList<ProjectImageBinding>> bindings,
         IReadOnlyDictionary<string, string> labels, IReadOnlyList<string> sharedIds,
-        IReadOnlyDictionary<string, string>? projectNames = null)
+        IReadOnlyDictionary<string, string>? projectNames = null, IReadOnlyDictionary<string, long?>? listedSizes = null)
     {
         using var document = JsonDocument.Parse(json);
         var result = new List<ProjectFileNode>();
@@ -59,7 +59,8 @@ internal static class ProjectFilesImages
                     {
                         Owner = project, IsWorkingImage = working, IsUntaggedImage = tags.Length == 0,
                         Description = working ? "Рабочий CI-образ проекта" : shared ? "Общий образ v8-ci" : "CI-образ проекта",
-                        Bytes = image.TryGetProperty("Size", out var size) && size.TryGetInt64(out var bytes) && bytes >= 0 ? bytes : null,
+                        Bytes = listedSizes is not null ? listedSizes.GetValueOrDefault(id)
+                            : image.TryGetProperty("Size", out var size) && size.ValueKind == JsonValueKind.Number && size.TryGetInt64(out var bytes) && bytes >= 0 ? bytes : null,
                         Modified = tagged ?? created, DateSource = tagged.HasValue ? "Последнее изменение тегов образа" : "Дата создания образа",
                         Measurement = ProjectFileMeasurement.Complete
                     });
