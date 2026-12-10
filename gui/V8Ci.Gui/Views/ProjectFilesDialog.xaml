@@ -12,6 +12,7 @@
     <ResourceDictionary Source="/v8-ci_gui;component/Theme/Controls.xaml"/>
    </ResourceDictionary.MergedDictionaries>
    <Style TargetType="TreeViewItem">
+    <Setter Property="ItemsPanel"><Setter.Value><ItemsPanelTemplate><views:ProjectFilesTreePanel/></ItemsPanelTemplate></Setter.Value></Setter>
     <EventSetter Event="Loaded" Handler="RestoreExpansion"/>
     <EventSetter Event="Expanded" Handler="RememberExpansion"/>
     <EventSetter Event="Collapsed" Handler="RememberExpansion"/>
@@ -91,7 +92,9 @@
   <Border Grid.Row="4" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="5" Background="{DynamicResource SurfaceBrush}">
    <TreeView x:Name="FilesTree" Background="Transparent" BorderThickness="0" Padding="4" Foreground="{DynamicResource TextBrush}"
     ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto"
+    ScrollViewer.CanContentScroll="True" VirtualizingStackPanel.IsVirtualizing="True" VirtualizingStackPanel.VirtualizationMode="Recycling"
     ContextMenuOpening="OpenContextMenu" PreviewKeyDown="TreeKeyDown" AutomationProperties.Name="Файлы и образы проекта">
+    <TreeView.ItemsPanel><ItemsPanelTemplate><views:ProjectFilesTreePanel/></ItemsPanelTemplate></TreeView.ItemsPanel>
     <TreeView.ContextMenu><ContextMenu/></TreeView.ContextMenu>
    </TreeView>
   </Border>

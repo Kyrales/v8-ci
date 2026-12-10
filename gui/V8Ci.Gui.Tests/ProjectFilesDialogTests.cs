@@ -83,6 +83,78 @@ public sealed class ProjectFilesDialogTests
     });
 
     [Fact]
+    public void LargeTreeCreatesOnlyViewportContainers() => Sta.Run(() =>
+    {
+        var files=Enumerable.Range(0,2000).Select(index=>new ProjectFileNode("file-"+index,"/build/file-"+index,ProjectFileKind.File)
+            {Bytes=100,Measurement=ProjectFileMeasurement.Complete}).ToArray();
+        var dialog=new ProjectFilesDialog("Менеджер файлов на сервере по проекту","project",new("current",files),Empty)
+            {Width=1000,Height=600,Left=-20000,Top=-20000,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            dialog.Show();dialog.UpdateLayout();
+            var tree=(TreeView)dialog.FindName("FilesTree");
+            Assert.Equal(2000,tree.Items.Count);
+            Assert.InRange(Walk(tree).OfType<TreeViewItem>().Count(),1,199);
+        }
+        finally{dialog.Close();}
+    });
+
+    [Fact]
+    public Task VirtualizedSelectionAndScrollSurviveMetadataRefresh() => Sta.RunAsync(async () =>
+    {
+        var files=Enumerable.Range(0,2000).Select(index=>new ProjectFileNode("file-"+index,"/build/file-"+index,ProjectFileKind.File)
+            {Bytes=100,Measurement=ProjectFileMeasurement.Complete}).ToArray();
+        var data=new ProjectFilesSnapshot("current",files);
+        var release=new TaskCompletionSource();
+        async IAsyncEnumerable<ProjectFilesSnapshot> Update([EnumeratorCancellation] CancellationToken ct)
+        {await release.Task;yield return data;}
+        var dialog=new ProjectFilesDialog("Менеджер файлов на сервере по проекту","project",data,Update)
+            {Width=1000,Height=600,Left=-20000,Top=-20000,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            var load=dialog.LoadSnapshotAsync();dialog.Show();dialog.UpdateLayout();
+            var tree=(TreeView)dialog.FindName("FilesTree");
+            Walk(tree).OfType<ProjectFilesTreePanel>().First().Reveal(1500);dialog.UpdateLayout();
+            ((TreeViewItem)tree.ItemContainerGenerator.ContainerFromIndex(1500)).IsSelected=true;
+            var scroll=Walk(tree).OfType<ScrollViewer>().First();scroll.ScrollToVerticalOffset(1600);dialog.UpdateLayout();
+            var offset=scroll.VerticalOffset;release.SetResult();await load;dialog.UpdateLayout();
+            Assert.Equal("/build/file-1500",(tree.SelectedItem as ProjectFileNode)?.Path);
+            Assert.Equal(offset,scroll.VerticalOffset,1);
+        }
+        finally{dialog.Close();}
+    });
+
+    [Theory]
+    [InlineData(ProjectFileKind.File,false,"C:\\project with spaces\\config.yaml","Копировать полный путь")]
+    [InlineData(ProjectFileKind.Image,false,"registry.example/project:tag","Копировать имя образа с тегом")]
+    [InlineData(ProjectFileKind.Image,true,"sha256:0123456789","Копировать идентификатор образа")]
+    public void KeyboardMenuCopiesExactNodeValue(ProjectFileKind kind,bool untagged,string value,string label) => Sta.Run(() =>
+    {
+        string? copied=null;
+        var node=new ProjectFileNode("row",value,kind){IsUntaggedImage=untagged,Measurement=ProjectFileMeasurement.Complete,Bytes=1};
+        var dialog=new ProjectFilesDialog("Менеджер файлов на сервере по проекту","project",new("current",[node]),Empty,copyText:text=>copied=text)
+            {Left=-20000,Top=-20000,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            dialog.Show();dialog.UpdateLayout();
+            var tree=(TreeView)dialog.FindName("FilesTree");
+            ((TreeViewItem)tree.ItemContainerGenerator.ContainerFromIndex(0)).IsSelected=true;
+            Assert.True(ProjectFilesDialog.IsContextMenuKey(System.Windows.Input.Key.F10,System.Windows.Input.ModifierKeys.Shift));
+            Assert.False(ProjectFilesDialog.IsContextMenuKey(System.Windows.Input.Key.F10,System.Windows.Input.ModifierKeys.None));
+            var key=new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice,PresentationSource.FromVisual(dialog),0,System.Windows.Input.Key.Apps)
+                {RoutedEvent=System.Windows.Input.Keyboard.PreviewKeyDownEvent};
+            tree.RaiseEvent(key);
+            Assert.True(key.Handled);
+            var action=Assert.Single(tree.ContextMenu.Items.OfType<MenuItem>());
+            Assert.Equal(label,action.Header);
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Assert.Equal(value,copied);
+            tree.ContextMenu.IsOpen=false;
+        }
+        finally{dialog.Close();}
+    });
+
+    [Fact]
     public Task CardEntryButtonsUseApprovedLocationsAndFullLabels() => Sta.RunAsync(async () =>
     {
         var root = Directory.CreateTempSubdirectory("project-files-card-").FullName;

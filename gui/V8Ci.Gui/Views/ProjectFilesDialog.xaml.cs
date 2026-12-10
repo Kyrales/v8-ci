@@ -12,6 +12,7 @@ public partial class ProjectFilesDialog : Window
 {
     private readonly CancellationTokenSource stop;
     private readonly Func<CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>> read;
+    private readonly Action<string> copyText;
     private ProjectFilesSnapshot snapshot;
     private bool started;
     private readonly Dictionary<string, bool> expansion = new(StringComparer.Ordinal);
@@ -20,10 +21,12 @@ public partial class ProjectFilesDialog : Window
     internal IReadOnlyList<string> ColumnTitles => ["Папка или файл", "Размер", "Дата изменения", "Автоочистка"];
 
     public ProjectFilesDialog(string title, string context, ProjectFilesSnapshot initial,
-        Func<CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>> read, CancellationToken contextToken = default)
+        Func<CancellationToken, IAsyncEnumerable<ProjectFilesSnapshot>> read, CancellationToken contextToken = default,
+        Action<string>? copyText = null)
     {
         snapshot = initial;
         this.read = read;
+        this.copyText = copyText ?? Clipboard.SetText;
         stop = CancellationTokenSource.CreateLinkedTokenSource(contextToken);
         InitializeComponent();
         Title = title;
@@ -62,20 +65,23 @@ public partial class ProjectFilesDialog : Window
     }
 
     private void FilterChanged(object sender, RoutedEventArgs e)
-    { if (FilesTree is not null) Render(); }
+    { if (FilesTree is not null) Render(sender is CheckBox); }
 
-    private void Render()
+    private void Render(bool preserveView = true)
     {
         var view = ProjectFilesTree.Build(snapshot, OtherProjects.IsChecked == true);
         var visible = ProjectFilesTree.Filter(view.Roots, SearchBox.Text);
-        var selected = FilesTree.SelectedItem as ProjectFileNode;
+        var selected = preserveView ? FilesTree.SelectedItem as ProjectFileNode : null;
         var hadFocus = FilesTree.IsKeyboardFocusWithin;
+        var scroll = preserveView ? FindVisual<ScrollViewer>(FilesTree) : null;
+        var offset = scroll?.VerticalOffset ?? 0;
         FilesTree.ItemsSource = visible;
         if (selected is not null)
         {
             FilesTree.UpdateLayout();
             RestoreSelection(FilesTree, selected, hadFocus);
         }
+        scroll?.ScrollToVerticalOffset(offset);
         TotalLabel.Text = "Суммарный размер файлов · " + ProjectFilesTree.FormatMeasurement(view.TotalBytes, view.Measurement);
         CleanupItems.ItemsSource = snapshot.CleanupRules;
         ContentsLegendLabel.Text = "Отдельные файлы внутри папки" + (snapshot.CleanupRules.Any(rule => rule.StartsWith("4.", StringComparison.Ordinal)) ? ", например system/" : "");
@@ -90,9 +96,19 @@ public partial class ProjectFilesDialog : Window
 
     private static void RestoreSelection(ItemsControl parent, ProjectFileNode selected, bool focus)
     {
-        foreach (var node in parent.Items.OfType<ProjectFileNode>())
+        for (var index = 0; index < parent.Items.Count; index++)
         {
-            if (!ContainsRow(node, selected) || parent.ItemContainerGenerator.ContainerFromItem(node) is not TreeViewItem container) continue;
+            if (parent.Items[index] is not ProjectFileNode node || !ContainsRow(node, selected)) continue;
+            var container = parent.ItemContainerGenerator.ContainerFromIndex(index) as TreeViewItem;
+            if (container is null)
+            {
+                var presenter = parent is TreeViewItem item
+                    ? item.Template.FindName("ChildrenPresenter", item) as ItemsPresenter : FindVisual<ItemsPresenter>(parent);
+                if (presenter is not null) FindVisual<ProjectFilesTreePanel>(presenter)?.Reveal(index);
+                parent.UpdateLayout();
+                container = parent.ItemContainerGenerator.ContainerFromIndex(index) as TreeViewItem;
+            }
+            if (container is null) return;
             if (SameRow(node, selected))
             {
                 container.IsSelected = true;
@@ -101,6 +117,14 @@ public partial class ProjectFilesDialog : Window
             }
             RestoreSelection(container, selected, focus);
         }
+    }
+
+    private static T? FindVisual<T>(DependencyObject root) where T : DependencyObject
+    {
+        if (root is T match) return match;
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
+            if (FindVisual<T>(VisualTreeHelper.GetChild(root, index)) is { } child) return child;
+        return null;
     }
 
     private void RestoreExpansion(object sender, RoutedEventArgs e)
@@ -136,14 +160,14 @@ public partial class ProjectFilesDialog : Window
 
     private bool PrepareContextMenu()
     {
+        FilesTree.ContextMenu.Items.Clear();
         if (FilesTree.SelectedItem is not ProjectFileNode node || CopyLabel(node) is not { } label)
             return false;
         var menu = FilesTree.ContextMenu;
-        menu.Items.Clear();
         var copy = new MenuItem { Header = label };
         copy.Click += (_, _) =>
         {
-            try { Clipboard.SetText(node.CopyValue!); CopyStatus.Text = "Скопировано · " + node.CopyValue; }
+            try { copyText(node.CopyValue!); CopyStatus.Text = "Скопировано · " + node.CopyValue; }
             catch (System.Runtime.InteropServices.COMException) { CopyStatus.Text = "Буфер обмена занят. Повторите копирование."; }
         };
         menu.Items.Add(copy);
@@ -152,10 +176,13 @@ public partial class ProjectFilesDialog : Window
 
     private void TreeKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Apps && !(e.Key == Key.F10 && Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))) return;
+        if (!IsContextMenuKey(e.Key, Keyboard.Modifiers)) return;
         if (PrepareContextMenu()) FilesTree.ContextMenu.IsOpen = true;
         e.Handled = true;
     }
+
+    internal static bool IsContextMenuKey(Key key, ModifierKeys modifiers) => key == Key.Apps
+        || key == Key.F10 && modifiers.HasFlag(ModifierKeys.Shift);
 
     private void CloseDialog(object sender, RoutedEventArgs e) => Close();
 }
