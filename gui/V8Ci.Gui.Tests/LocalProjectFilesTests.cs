@@ -241,5 +241,29 @@ public sealed class LocalProjectFilesTests : IDisposable
         Assert.Single(images.Children);
     }
 
+    [Fact]
+    public async Task OnlyLiveRegisteredTemporaryObjectsReceiveCleanupMarks()
+    {
+        Write("repo/v8ci.yaml","project: v8project.yaml\n");
+        var temporary=Write("user/.v8-ci/cache/temporary/platform.run","binary");
+        var folder=Path.GetFullPath(Path.Combine(root,"user/.v8-ci/cache/temporary/image-id"));
+        Write("user/.v8-ci/cache/temporary/image-id/archive","binary");
+        var scanner=Write("components/06_SonarScanner/archive.partial","partial");
+        using(var fileScope=V8Ci.Gui.Storage.TemporaryCleanup.Track(temporary,ProjectFileCleanup.File,"1. Временный файл платформы, удаляется создавшей операцией"))
+        using(var folderScope=V8Ci.Gui.Storage.TemporaryCleanup.Track(folder,ProjectFileCleanup.Directory,"1. Временная папка, удаляется создавшей операцией"))
+        using(var scannerScope=V8Ci.Gui.Storage.TemporaryCleanup.Track(scanner,ProjectFileCleanup.File,"2. Временный файл подготовки SonarScanner"))
+        {
+            var source=new LocalProjectFiles(new(new("current",Path.GetFullPath(Path.Combine(root,"repo"))),Path.GetFullPath(Path.Combine(root,"repo/v8ci.yaml"))),
+                [],Path.GetFullPath(Path.Combine(root,"user/.v8-ci")),[Path.GetFullPath(Path.Combine(root,"components"))]);
+            var nodes=All((await Read(source)).Roots).ToArray();
+            Assert.Contains(nodes,node=>node.Path==temporary&&node.Cleanup==ProjectFileCleanup.File);
+            Assert.Contains(nodes,node=>node.Path==folder&&node.Cleanup==ProjectFileCleanup.Directory);
+            Assert.Contains(nodes,node=>node.Path==scanner&&node.Cleanup==ProjectFileCleanup.File);
+            Assert.Contains(nodes,node=>node.Name=="temporary"&&node.Cleanup==ProjectFileCleanup.Contents);
+        }
+        var after=All((await Read(Source())).Roots).ToArray();
+        Assert.Contains(after,node=>node.Path==temporary&&node.Cleanup==ProjectFileCleanup.None);
+    }
+
     public void Dispose() => Directory.Delete(root, true);
 }

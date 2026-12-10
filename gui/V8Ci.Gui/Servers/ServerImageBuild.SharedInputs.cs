@@ -64,6 +64,8 @@ public sealed partial class ServerImageBuild
                 if(name=="platform.run"&&input.LocalPath.EndsWith(".zip",StringComparison.OrdinalIgnoreCase))
                 {
                     var temporary=Path.Combine(Storage.UserStorage.TemporaryRoot,"platform-hash-"+Guid.NewGuid().ToString("N"));
+                    using var cleanup = Storage.TemporaryCleanup.Track(temporary, ProjectFiles.ProjectFileCleanup.File,
+                        "1. Временный файл платформы удаляется при закрытии файла создавшей операцией");
                     await using var extracted=new FileStream(temporary,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,128*1024,FileOptions.Asynchronous|FileOptions.DeleteOnClose);
                     await BuildContext.CopyZipInstallerAsync(source,extracted,ct);
                     extracted.Position=0;

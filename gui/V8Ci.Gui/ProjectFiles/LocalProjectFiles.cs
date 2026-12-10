@@ -288,9 +288,9 @@ internal sealed class LocalProjectFiles
             if (!Physical(path)) return node with { Measurement = ProjectFileMeasurement.Unavailable };
             var attributes = File.GetAttributes(path);
             var directory = attributes.HasFlag(FileAttributes.Directory);
-            return node with { Kind = directory ? ProjectFileKind.Directory : ProjectFileKind.File,
+            return V8Ci.Gui.Storage.TemporaryCleanup.Annotate(node with { Kind = directory ? ProjectFileKind.Directory : ProjectFileKind.File,
                 Bytes = directory ? null : new FileInfo(path).Length, HasDirectMeasurement = !directory,
-                Modified = new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero), Measurement = ProjectFileMeasurement.Complete };
+                Modified = new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero), Measurement = ProjectFileMeasurement.Complete });
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         { return node with { Measurement = ProjectFileMeasurement.Missing }; }
