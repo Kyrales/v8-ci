@@ -123,9 +123,16 @@ internal sealed class LocalProjectFiles
         }, stop.Token);
         _ = Task.WhenAll(files, images).ContinueWith(_ => channel.Writer.TryComplete(), CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        var publication = System.Diagnostics.Stopwatch.StartNew();
+        var published = false;
         await foreach (var update in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
         {
             snapshot = update(snapshot);
+            // Updates are cumulative. Apply every branch, but prepare at most four trees per second.
+            while (channel.Reader.TryRead(out var pending)) snapshot = pending(snapshot);
+            if (published && publication.Elapsed < TimeSpan.FromMilliseconds(250)) continue;
+            published = true;
+            publication.Restart();
             yield return snapshot with { CleanupPaths = CleanupPaths(snapshot.Roots) };
         }
         ct.ThrowIfCancellationRequested();

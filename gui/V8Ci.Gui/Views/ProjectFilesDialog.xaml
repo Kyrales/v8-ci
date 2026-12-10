@@ -74,6 +74,10 @@
   <StackPanel>
    <TextBlock x:Name="ContextLabel" FontWeight="SemiBold"/>
    <TextBlock x:Name="NoticeLabel" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,5,0,0"/>
+   <StackPanel x:Name="LoadingPanel" Margin="0,8,0,0">
+    <TextBlock Text="Чтение файлов и образов · подсчёт размеров…" Foreground="{DynamicResource MutedBrush}"/>
+    <ProgressBar IsIndeterminate="True" Height="4" Margin="0,5,0,0" AutomationProperties.Name="Выполняется подсчёт размеров"/>
+   </StackPanel>
   </StackPanel>
   <Grid Grid.Row="1" Margin="0,12,0,8">
    <TextBox x:Name="SearchBox" TextChanged="FilterChanged" AutomationProperties.Name="Поиск по имени, пути или тегу образа"/>

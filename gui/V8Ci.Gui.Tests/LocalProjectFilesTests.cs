@@ -24,6 +24,20 @@ public sealed class LocalProjectFilesTests : IDisposable
     { var last = source.KnownPaths(); await foreach (var snapshot in source.ReadAsync(default)) last = snapshot; return last; }
 
     [Fact]
+    public async Task DirectoryProgressIsCoalescedWithoutLosingFinalFilesOrBytes()
+    {
+        Write("repo/v8ci.yaml");
+        for (var directory = 0; directory < 64; directory++)
+            for (var file = 0; file < 32; file++) Write($"repo/build/{directory}/{file}", "ab");
+        var updates = 0;
+        var final = Source().KnownPaths();
+        await foreach (var snapshot in Source().ReadAsync(default)) { updates++; final = snapshot; }
+        Assert.True(updates < 64, $"Published {updates} redundant cumulative trees");
+        Assert.Equal(4096, ProjectFilesTree.Build(final, false).TotalBytes);
+        Assert.Equal(2048, All(final.Roots).Count(node => node.Kind == ProjectFileKind.File && node.Path!.Contains("build")));
+    }
+
+    [Fact]
     public async Task ConfigurationsAcrossProfilesExternalFilesAndBuildAreReadWithoutWriting()
     {
         Write("repo/v8ci.yaml", "project: v8project.yaml\nprofiles:\n  alternate:\n    project: configs/alternate.yaml\nsonar:\n  properties_file: sonar-project.properties\n");

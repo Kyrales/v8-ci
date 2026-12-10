@@ -1,4 +1,5 @@
 using System.IO;
+using System.Threading.Channels;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -42,6 +43,23 @@ public partial class ProjectFilesDialog : Window
     {
         if (started || stop.IsCancellationRequested) return;
         started = true;
+        // Let the known paths and progress indicator paint before starting any reader.
+        await Dispatcher.Yield(DispatcherPriority.Background);
+        var updates = Channel.CreateBounded<ProjectFilesSnapshot>(new BoundedChannelOptions(1)
+        { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.DropOldest });
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await foreach (var update in read(stop.Token).WithCancellation(stop.Token).ConfigureAwait(false))
+                {
+                    stop.Token.ThrowIfCancellationRequested();
+                    updates.Writer.TryWrite(update);
+                }
+                updates.Writer.TryComplete();
+            }
+            catch (Exception error) { updates.Writer.TryComplete(error); }
+        });
         var dirty = false;
         var first = true;
         var refresh = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
@@ -49,19 +67,20 @@ public partial class ProjectFilesDialog : Window
         refresh.Start();
         try
         {
-            await foreach (var update in read(stop.Token))
+            await foreach (var update in updates.Reader.ReadAllAsync(stop.Token))
             {
                 if (stop.IsCancellationRequested) break;
                 snapshot = update;
                 dirty = true;
                 if (first) { first = false; dirty = false; Render(); }
+                await Dispatcher.Yield(DispatcherPriority.Background);
             }
             if (dirty && !stop.IsCancellationRequested) { dirty = false; Render(); }
         }
         catch (OperationCanceledException) { }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         { if (!stop.IsCancellationRequested) NoticeLabel.Text = "Часть данных недоступна. Закройте и снова откройте окно для повторной проверки."; }
-        finally { refresh.Stop(); }
+        finally { refresh.Stop(); LoadingPanel.Visibility = Visibility.Collapsed; }
     }
 
     private void FilterChanged(object sender, RoutedEventArgs e)

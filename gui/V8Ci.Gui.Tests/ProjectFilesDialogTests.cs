@@ -24,6 +24,83 @@ public sealed class ProjectFilesDialogTests
     { await Task.CompletedTask; ct.ThrowIfCancellationRequested(); yield break; }
 
     [Fact]
+    public Task OpeningKeepsDispatcherResponsiveDuringSynchronousMetadataRead() => Sta.RunAsync(async () =>
+    {
+        var uiThread = Environment.CurrentManagedThreadId;
+        var readerThread = uiThread;
+        using var release = new ManualResetEventSlim();
+        async IAsyncEnumerable<ProjectFilesSnapshot> Read([EnumeratorCancellation] CancellationToken ct)
+        {
+            await Task.CompletedTask;
+            readerThread = Environment.CurrentManagedThreadId;
+            release.Wait(TimeSpan.FromSeconds(1), ct);
+            yield return Snapshot with { Notice = "finished" };
+        }
+        var dialog = new ProjectFilesDialog("Менеджер файлов на текущем ПК по проекту", "project", Snapshot, Read);
+        try
+        {
+            Assert.Equal(Visibility.Visible, ((StackPanel)dialog.FindName("LoadingPanel")).Visibility);
+            var heartbeat = dialog.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,
+                new Action(() => release.Set()));
+            await dialog.LoadSnapshotAsync();
+            Assert.NotEqual(uiThread, readerThread);
+            Assert.Equal(System.Windows.Threading.DispatcherOperationStatus.Completed, heartbeat.Status);
+            Assert.Equal("finished", dialog.NoticeText);
+            Assert.Equal(Visibility.Collapsed, ((StackPanel)dialog.FindName("LoadingPanel")).Visibility);
+        }
+        finally { release.Set(); dialog.Close(); }
+    });
+
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public Task ActualLocalProjectCalculatesWithResponsiveWindow() => Sta.RunAsync(async () =>
+    {
+        var repository = Environment.GetEnvironmentVariable("V8CI_GUI_FILE_MANAGER_PROJECT") ?? throw new InvalidOperationException("Set project path");
+        var store = Environment.GetEnvironmentVariable("V8CI_GUI_FILE_MANAGER_STORE") ?? throw new InvalidOperationException("Set user store path");
+        var source = new LocalProjectFiles(new(new("current", repository), Path.Combine(repository, "v8ci.yaml")), [], store, []);
+        var dialog = new ProjectFilesDialog("Менеджер файлов на текущем ПК по проекту", "project", source.KnownPaths(), source.ReadAsync)
+            { Left = -20000, Top = -20000, ShowInTaskbar = false, ShowActivated = false };
+        var heartbeats = 0;
+        var responsiveness = System.Diagnostics.Stopwatch.StartNew();
+        var lastHeartbeat = 0d;
+        var maximumDelay = 0d;
+        var timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Input)
+            { Interval = TimeSpan.FromMilliseconds(10) };
+        timer.Tick += (_, _) =>
+        {
+            var now = responsiveness.Elapsed.TotalMilliseconds;
+            maximumDelay = Math.Max(maximumDelay, now - lastHeartbeat);
+            lastHeartbeat = now;
+            heartbeats++;
+        };
+        try
+        {
+            timer.Start();
+            var load = dialog.LoadSnapshotAsync();
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            dialog.Show(); dialog.UpdateLayout();
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), "Opening blocked on metadata");
+            var openingMilliseconds = clock.Elapsed.TotalMilliseconds;
+            await load;
+            Assert.True(heartbeats > 0, "Dispatcher did not process input while calculating");
+            maximumDelay = Math.Max(maximumDelay, responsiveness.Elapsed.TotalMilliseconds - lastHeartbeat);
+            Assert.True(maximumDelay < 2000, $"UI blocked for {maximumDelay:F0} ms");
+            Assert.DoesNotContain("проверка неполная", dialog.TotalText);
+            Assert.Equal(Visibility.Collapsed, ((StackPanel)dialog.FindName("LoadingPanel")).Visibility);
+            var tree = (TreeView)dialog.FindName("FilesTree");
+            dialog.UpdateLayout();
+            Assert.False(((TreeViewItem)tree.ItemContainerGenerator.ContainerFromIndex(0)).IsExpanded);
+            var evidence = Environment.GetEnvironmentVariable("V8CI_PROJECT_FILES_SCREENSHOTS");
+            if (evidence is not null)
+            {
+                Directory.CreateDirectory(evidence);
+                File.WriteAllText(Path.Combine(evidence, "live-timings.txt"), $"Opening: {openingMilliseconds:F0} ms; full read: {clock.Elapsed.TotalSeconds:F2} s; maximum UI delay: {maximumDelay:F0} ms; {dialog.TotalText}");
+            }
+        }
+        finally { timer.Stop(); dialog.Close(); }
+    });
+
+    [Fact]
     public void FoldersStartCollapsedAndExpanderHasFullHitArea() => Sta.Run(() =>
     {
         var dialog = new ProjectFilesDialog("Менеджер файлов на текущем ПК по проекту", "project", Snapshot, Empty)
