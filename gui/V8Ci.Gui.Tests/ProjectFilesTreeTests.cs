@@ -105,4 +105,15 @@ public sealed class ProjectFilesTreeTests
         Assert.Equal(50, expanded.TotalBytes);
         Assert.False(snapshot.Roots[0].Children[0].IsOtherProject);
     }
+
+    [Fact]
+    public void InterruptedDirectoryListingCannotClaimCompleteSizeFromItsFirstPage()
+    {
+        var folder = new ProjectFileNode("run", "/run", ProjectFileKind.Directory)
+        { ChildrenComplete = false, Measurement = ProjectFileMeasurement.Unavailable, Children = [File("/run/a", 200)] };
+        var tree = ProjectFilesTree.Build(new("current", [folder]), false);
+        Assert.Equal(200, tree.TotalBytes);
+        Assert.Equal(ProjectFileMeasurement.Partial, tree.Measurement);
+        Assert.Equal(ProjectFileMeasurement.Partial, tree.Roots[0].Measurement);
+    }
 }

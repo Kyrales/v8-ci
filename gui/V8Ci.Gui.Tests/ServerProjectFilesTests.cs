@@ -1,0 +1,151 @@
+using System.IO;
+using System.Diagnostics;
+using System.Text.Json;
+using V8Ci.Gui.ProjectFiles;
+using V8Ci.Gui.Servers;
+
+namespace V8Ci.Gui.Tests;
+
+public sealed class ServerProjectFilesTests
+{
+    private static readonly LocalProjectKey Project = new("project-id", "C:\\repo\\v8ci.yaml");
+    private static ServerProfile Profile => new() { StateRoot = "/custom/state", BinaryPath = "/opt/bin/v8-ci", PolicyPath = "/policy/current.yaml" };
+
+    [Fact]
+    public void KnownPathsRespectSeparateRootsSavedInputsAndConditionalCleanup()
+    {
+        var profile = Profile with { DoNotStoreDistributions = true, ServerWithoutInternet = true, DoNotStoreSystemDistributions = true,
+            ImageInputs = new() { Base = new("base.dt", "/srv/v8-ci/inputs/my project/base/base.dt") } };
+        var ssh = new FakeSsh((_, _) => throw new InvalidOperationException("Known paths must not use SSH"));
+        var snapshot = new ServerProjectFiles(profile, Project, ssh).KnownPaths();
+        var nodes = Flatten(snapshot.Roots).ToArray();
+        Assert.Contains(nodes, node => node.Path == "/opt/bin/v8-ci");
+        Assert.Contains(nodes, node => node.Path == "/custom/state/direct");
+        Assert.Contains(nodes, node => node.Path == "/srv/v8-ci/inputs/my project/base/base.dt");
+        Assert.Contains(nodes, node => node.Path == "/srv/v8-ci/inputs/software/system" && node.Cleanup != ProjectFileCleanup.None);
+        Assert.Equal(4, snapshot.CleanupRules.Count);
+        Assert.Empty(ssh.Commands);
+    }
+
+    [Fact]
+    public async Task DockerResultArrivesWhileFilesystemIsStillWaitingAndDeadlineKeepsIt()
+    {
+        var wait = new TaskCompletionSource<ServerCommandResult>();
+        var ssh = new FakeSsh((command, _) => command.Contains("docker-inspect")
+            ? Task.FromResult(new ServerCommandResult(0, "[]", ""))
+            : wait.Task);
+        var source = new ServerProjectFiles(Profile, Project, ssh, TimeSpan.FromMilliseconds(150));
+        var results = new List<ProjectFilesSnapshot>();
+        await foreach (var snapshot in source.ReadAsync(default)) results.Add(snapshot);
+        Assert.NotEmpty(results);
+        Assert.Contains(results, snapshot => snapshot.Roots.Any(node => node.Kind == ProjectFileKind.Images && node.Measurement == ProjectFileMeasurement.Complete));
+        Assert.DoesNotContain(Flatten(results[^1].Roots), node => node.Measurement == ProjectFileMeasurement.Pending);
+        wait.SetResult(new(0, "[]", ""));
+    }
+
+    [Fact]
+    public async Task BrokenConnectionPreservesKnownPathsAndUsesOnlyReadCommands()
+    {
+        var ssh = new FakeSsh((_, _) => throw new IOException("connection lost"));
+        ProjectFilesSnapshot? last = null;
+        await foreach (var snapshot in new ServerProjectFiles(Profile, Project, ssh).ReadAsync(default)) last = snapshot;
+        Assert.NotNull(last);
+        Assert.Contains(Flatten(last.Roots), node => node.Path == "/opt/bin/v8-ci");
+        Assert.All(ssh.Commands, command => Assert.DoesNotContain("mkdir", command));
+        Assert.All(ssh.Commands, command => Assert.DoesNotContain("clean --dry-run", command));
+        Assert.All(ssh.Commands, command => Assert.DoesNotContain("systemctl start", command));
+    }
+
+    [Fact]
+    public void ImageOwnershipRequiresExactIdOrUniqueLabelAndKeepsAliases()
+    {
+        var known = new Dictionary<string, IReadOnlyList<ProjectImageBinding>>
+        { ["current"] = [new("repo:working", "sha256:a", true)], ["other"] = [new("repo:old", "sha256:b", false)] };
+        const string data = """
+        [{"Id":"sha256:a","RepoTags":["repo:working","repo:alias"],"Size":1234567,"Created":"2026-01-01T10:00:00Z"},
+         {"Id":"sha256:b","RepoTags":["repo:old"],"Size":100,"Metadata":{"LastTagTime":"2026-12-01T10:00:00Z"}},
+         {"Id":"sha256:replaced","RepoTags":["repo:working"],"Size":500},
+         {"Id":"sha256:unrelated","RepoTags":["other-project:latest"],"Size":600}]
+        """;
+        var nodes = ProjectFilesImages.Read(data, "current", known, new Dictionary<string,string>(), []).ToArray();
+        Assert.Equal(3, nodes.Length);
+        Assert.Single(nodes, node => node.IsWorkingImage);
+        Assert.Contains(nodes, node => node.Path == "repo:alias" && node.Bytes == 1234567);
+        Assert.Contains(nodes, node => node.Owner == "other");
+        Assert.DoesNotContain(nodes, node => node.Path == "other-project:latest");
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task ActualMetadataScriptRejectsLinksAndMountsAndPaginatesReadOnly()
+    {
+        var source = V8Ci.Gui.Docker.DockerRecipeTemplate.Render("project-files.py", new Dictionary<string, string>(), false);
+        var harness = "source=" + JsonSerializer.Serialize(source) + "\n" + """
+import base64,contextlib,io,json,os,pathlib,subprocess,sys,tempfile
+with tempfile.TemporaryDirectory() as temp:
+ root=pathlib.Path(temp);folder=root/'run';folder.mkdir();outside=root/'outside';outside.mkdir();(outside/'secret').write_text('private')
+ for index in range(140): (folder/str(index)).write_bytes(b'123')
+ (folder/'linked').symlink_to(outside,target_is_directory=True)
+ (root/'redirect').symlink_to(folder,target_is_directory=True)
+ def probe(path,offset=0,inject_mount=False):
+  payload=base64.b64encode(json.dumps(dict(Mode='metadata',Path=str(path),Scan=True,Offset=offset)).encode()).decode()
+  code=source
+  if inject_mount: code=code.replace('def open_physical(',"mounts.add("+repr(str(folder/'0'))+")\n\ndef open_physical(")
+  output=io.StringIO();sys.argv=['project-files',payload]
+  with contextlib.redirect_stdout(output): exec(code,{'__name__':'__main__'})
+  return json.loads(output.getvalue())
+ before={str(item):item.read_bytes() for item in folder.iterdir() if item.is_file()}
+ first=probe(folder);assert first['NextOffset']==128
+ second=probe(folder,128);assert second['NextOffset'] is None
+ children=first['Nodes'][0]['Children']+second['Nodes'][0]['Children']
+ assert len(children)==141
+ linked=next(row for row in children if row['Name']=='linked');assert linked['Measurement']==3
+ assert probe(root/'redirect'/'0')['Nodes'][0]['Measurement']==3
+ assert probe(folder/'missing')['Nodes'][0]['Measurement']==4
+ mounted=probe(folder,inject_mount=True)['Nodes'][0]['Children']
+ assert next(row for row in mounted if row['Name']=='0')['Measurement']==3
+ assert before=={str(item):item.read_bytes() for item in folder.iterdir() if item.is_file()}
+ print('metadata read-only, links, mount boundaries and pagination verified')
+""";
+        using var process = Process.Start(new ProcessStartInfo("wsl.exe", "-d Ubuntu --exec python3 -")
+        { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true })!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(harness);
+        process.StandardInput.Close();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(process.ExitCode == 0, await error + await output);
+    }
+
+    [Fact]
+    public async Task TimerRulesUseSeparateConfirmedRootsAndActualCalendars()
+    {
+        const string data = """
+        [{"Unit":"ci.timer","Retention":"72h","Calendar":"*-*-* 06:00:00 UTC","Next":"Fri 2026-12-11 06:00:00 UTC","Active":true,
+          "Root":null,"RootId":"ci","Policy":"continuation:\n  managed_state_roots:\n    ci: /ci-data\n    other: /other-data\n"},
+         {"Unit":"ssh.timer","Retention":"5 дн.","Calendar":"*-*-* 18:00:00 Europe/Moscow","Next":"Thu 2026-12-10 18:00:00 MSK","Active":true,
+          "Root":"/custom/state/direct","RootId":null,"Policy":null}]
+        """;
+        var ssh = new FakeSsh((_, _) => Task.FromResult(new ServerCommandResult(0, data, "")));
+        var text = await ServerProjectFilesTimers.ReadAsync(ssh, Profile, TimeSpan.FromSeconds(1), default);
+        Assert.Contains("72h", text);
+        Assert.Contains("5 дн.", text);
+        Assert.Contains("06:00:00 UTC", text);
+        Assert.Contains("18:00:00 Europe/Moscow", text);
+        Assert.Contains("/ci-data", text);
+        Assert.Contains("/custom/state/direct", text);
+        Assert.DoesNotContain("/other-data", text);
+    }
+
+    private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
+        roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
+
+    private sealed class FakeSsh(Func<string, CancellationToken, Task<ServerCommandResult>> run) : IServerSsh
+    {
+        public List<string> Commands { get; } = [];
+        public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct, string? standardInput = null, TimeSpan? timeout = null)
+        { Commands.Add(command); return run(command, ct); }
+        public Task UploadAsync(Stream source, string remotePath, CancellationToken ct) => throw new InvalidOperationException("Read-only");
+        public Task DownloadAsync(string remotePath, Stream target, CancellationToken ct) => throw new InvalidOperationException("Metadata only");
+    }
+}

@@ -1,0 +1,106 @@
+import base64,datetime,json,os,pathlib,stat,sys
+p=json.loads(base64.b64decode(sys.argv[1]))
+mounts=set()
+with open('/proc/self/mountinfo',encoding='utf-8') as stream:
+ for line in stream:
+  raw=line.split()[4]
+  for old,new in [('\\040',' '),('\\011','\t'),('\\012','\n'),('\\134','\\')]: raw=raw.replace(old,new)
+  mounts.add(raw)
+
+def open_physical(path,directory=False):
+ if not path.startswith('/') or '..' in path.split('/'): raise ValueError('Invalid path')
+ fd=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
+ try:
+  parts=[part for part in path.split('/') if part]
+  for index,part in enumerate(parts):
+   flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
+   if index<len(parts)-1 or directory: flags|=os.O_DIRECTORY
+   nextfd=os.open(part,flags,dir_fd=fd)
+   os.close(fd);fd=nextfd
+  return fd
+ except BaseException:
+  os.close(fd);raise
+
+def record(path,owner=None):
+ with os.fdopen(open_physical(path),'r',encoding='utf-8') as stream:
+  info=os.fstat(stream.fileno())
+  if not stat.S_ISREG(info.st_mode) or info.st_size>65536: raise ValueError('Invalid marker')
+  return json.load(stream)
+
+def node(path,info=None,state=1):
+ directory=info is not None and stat.S_ISDIR(info.st_mode)
+ regular=info is not None and stat.S_ISREG(info.st_mode)
+ return dict(Name=path.rsplit('/',1)[-1],Path=path,Kind=0 if directory else 1,Measurement=state,
+  Bytes=info.st_size if regular and state==1 else None,
+  Modified=datetime.datetime.fromtimestamp(info.st_mtime,datetime.timezone.utc).isoformat() if info else None)
+
+def text_record(path):
+ with os.fdopen(open_physical(path),'r',encoding='utf-8') as stream:
+  info=os.fstat(stream.fileno())
+  if not stat.S_ISREG(info.st_mode) or info.st_size>65536: raise ValueError('Invalid marker')
+  return stream.read().strip()
+
+def discover():
+ result=[]
+ for base,field,marker in [('/srv/v8-ci/inputs','inputs','.v8-ci-owner'),('/srv/v8-ci/ci-image-builds','Scope','.project.json'),(p['State'].rstrip('/')+'/direct','identity','.project.json')]:
+  try: fd=open_physical(base,True)
+  except (OSError,ValueError): continue
+  try:
+   for name in sorted(os.listdir(fd))[:4096]:
+    path=base+'/'+name
+    try:
+     info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+     if not stat.S_ISDIR(info.st_mode) or path in mounts: continue
+     owners=[]
+     try:
+      if field=='inputs':
+       value=text_record(path+'/'+marker)
+       owners=[item['Owner'] for item in p['Projects'] if value in item['InputScopes']]
+      else:
+       value=record(path+'/'+marker).get(field)
+       owners=[item['Owner'] for item in p['Projects'] if item['Scope' if field=='Scope' else 'Identity']==value]
+     except (OSError,ValueError,TypeError,AttributeError):
+      if field=='identity': owners=[item['Owner'] for item in p['Projects'] if item['LegacyDirect']==path]
+     if len(set(owners))!=1: continue
+     row=node(path,info,0);row['Owner']=owners[0];row['Description']='Операции сборки проекта' if field=='Scope' else 'Запуски проекта по SSH'
+     result.append(row)
+    except OSError: continue
+  finally: os.close(fd)
+ for path in sorted(set(item['LegacyBuild'] for item in p['Projects'])):
+  owners=[item['Owner'] for item in p['Projects'] if item['LegacyBuild']==path]
+  if len(set(owners))!=1: continue
+  try:
+   fd=open_physical(path,True)
+   try:
+    row=node(path,os.fstat(fd),0);row['Owner']=owners[0];row['Description']='Прежние операции сборки проекта';result.append(row)
+   finally: os.close(fd)
+  except (OSError,ValueError): continue
+ return dict(Nodes=result,NextOffset=None)
+
+def metadata():
+ path=p['Path']
+ try: fd=open_physical(path)
+ except FileNotFoundError: return dict(Nodes=[node(path,state=4)],NextOffset=None)
+ except (OSError,ValueError): return dict(Nodes=[node(path,state=3)],NextOffset=None)
+ try:
+  info=os.fstat(fd)
+  if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode): return dict(Nodes=[node(path,state=3)],NextOffset=None)
+  row=node(path,info)
+  children=[];next_offset=None
+  if stat.S_ISDIR(info.st_mode) and p['Scan']:
+   # Each response is bounded independently. Completed packages survive a later SSH failure.
+   names=sorted(os.listdir(fd));offset=p['Offset']
+   for name in names[offset:offset+128]:
+    child=path.rstrip('/')+'/'+name
+    try:
+     entry=os.stat(name,dir_fd=fd,follow_symlinks=False)
+     safe=stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)
+     children.append(node(child,entry,1 if safe and child not in mounts else 3))
+    except OSError: children.append(node(child,state=3))
+   if offset+128<len(names): next_offset=offset+128
+   if not names: row['Bytes']=0
+   row['Children']=children
+  return dict(Nodes=[row],NextOffset=next_offset)
+ finally: os.close(fd)
+
+print(json.dumps(discover() if p['Mode']=='discover' else metadata(),ensure_ascii=False))

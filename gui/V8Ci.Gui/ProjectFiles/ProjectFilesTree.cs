@@ -13,6 +13,7 @@ public sealed record ProjectFileNode(string Name, string? Path, ProjectFileKind 
     public IReadOnlyList<ProjectFileNode> Children { get; init; } = [];
     public long? Bytes { get; init; }
     public bool HasDirectMeasurement { get; init; }
+    public bool ChildrenComplete { get; init; } = true;
     public ProjectFileMeasurement Measurement { get; init; } = ProjectFileMeasurement.Pending;
     public DateTimeOffset? Modified { get; init; }
     public string DateSource { get; init; } = "";
@@ -68,7 +69,7 @@ public static class ProjectFilesTree
         if (node.Kind == ProjectFileKind.Images) return node with { Bytes = null, Children = children };
         if (node.Kind is ProjectFileKind.File or ProjectFileKind.Image || node.HasDirectMeasurement || node.Children.Count == 0)
             return node with { Children = children };
-        var sum = Sum(node.Children);
+        var sum = Sum([node]);
         return node with { Children = children, Bytes = sum.Bytes, Measurement = sum.Measurement };
     }
 
@@ -100,7 +101,11 @@ public static class ProjectFilesTree
             if (node.Kind == ProjectFileKind.File || node.HasDirectMeasurement || node.Children.Count == 0)
                 yield return node;
             else
+            {
                 foreach (var child in Contributions(node.Children)) yield return child;
+                if (!node.ChildrenComplete)
+                    yield return node with { Path = null, Bytes = null, Children = [] };
+            }
         }
     }
 

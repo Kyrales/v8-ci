@@ -1,0 +1,299 @@
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using V8Ci.Gui.Docker;
+using V8Ci.Gui.ProjectFiles;
+
+namespace V8Ci.Gui.Servers;
+
+internal sealed class ServerProjectFiles
+{
+    private const string StorageRoot = "/srv/v8-ci";
+    private readonly ServerProfile profile;
+    private readonly LocalProjectKey project;
+    private readonly IServerSsh ssh;
+    private readonly TimeSpan timeout;
+    private readonly string owner;
+    private readonly Dictionary<string, ServerProfile> projects;
+    private readonly HashSet<string> recursive = new(StringComparer.Ordinal);
+    private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
+
+    internal ServerProjectFiles(ServerProfile profile, LocalProjectKey project, IServerSsh ssh, TimeSpan? timeout = null)
+    {
+        // Deep-copy persisted collections as well as the selected profile before background work starts.
+        this.profile = JsonSerializer.Deserialize<ServerProfile>(JsonSerializer.Serialize(profile))! with { ProjectScope = profile.ProjectScope };
+        this.project = project.Canonical();
+        this.ssh = ssh;
+        this.timeout = timeout ?? TimeSpan.FromSeconds(45);
+        owner = ServerProjectProfiles.Key(project);
+        projects = [];
+        foreach (var key in profile.ProjectBindings.Keys.Append(owner).Distinct())
+        {
+            try
+            {
+                var parts = JsonSerializer.Deserialize<string[]>(key);
+                if (parts is { Length: 2 }) projects[key] = ServerProjectProfiles.ForProject(this.profile, new(parts[0], parts[1]));
+            }
+            catch (Exception error) when (error is JsonException or ArgumentException) { }
+        }
+        projects[owner] = this.profile;
+    }
+
+    internal ProjectFilesSnapshot KnownPaths()
+    {
+        recursive.Clear();
+        var state = ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/');
+        var roots = new List<ProjectFileNode> { new(StorageRoot, StorageRoot, ProjectFileKind.Directory) };
+        if (state != StorageRoot) roots.Add(new(state, state, ProjectFileKind.Directory));
+        roots.Add(new("Отдельные пути", null, ProjectFileKind.Group));
+        void Add(string path, string description, string? projectOwner = null, bool scan = false,
+            ProjectFileCleanup cleanup = ProjectFileCleanup.None, string rule = "")
+        {
+            ServerSsh.ValidateAbsolutePath(path);
+            var file = path == profile.BinaryPath || path == profile.PolicyPath || path.EndsWith(".dt", StringComparison.Ordinal)
+                || path.EndsWith(".1CD", StringComparison.OrdinalIgnoreCase) || path.EndsWith("/v8-runner", StringComparison.Ordinal);
+            var node = new ProjectFileNode(path.Split('/').Last(), path, file ? ProjectFileKind.File : ProjectFileKind.Directory)
+            { Owner = projectOwner, Description = description, Cleanup = cleanup, CleanupRule = rule };
+            Insert(roots, node);
+            if (scan && !file) recursive.Add(path);
+        }
+        Add(StorageRoot + "/inputs", "Исходные файлы для сборки образов");
+        Add(StorageRoot + "/inputs/software", "Общие дистрибутивы для сборки", scan: true);
+        foreach (var component in new[] { "platform", "edt", "v8-runner" })
+            Add(StorageRoot + "/inputs/software/" + component, component == "v8-runner" ? "Дистрибутив запуска" : component == "edt" ? "Дистрибутивы EDT" : "Дистрибутивы платформы 1С",
+                cleanup: profile.DoNotStoreDistributions ? ProjectFileCleanup.Contents : ProjectFileCleanup.None,
+                rule: profile.DoNotStoreDistributions ? "3. Неиспользуемые дистрибутивы после подтверждённой сборки или доставки и при подключении" : "");
+        Add(StorageRoot + "/inputs/software/system", "Astra Linux, пакеты и шрифты",
+            cleanup: profile.ServerWithoutInternet && profile.DoNotStoreSystemDistributions ? ProjectFileCleanup.Contents : ProjectFileCleanup.None,
+            rule: profile.ServerWithoutInternet && profile.DoNotStoreSystemDistributions ? "4. Неиспользуемые системные дистрибутивы после сборки или доставки" : "");
+        Add(StorageRoot + "/offline-cache/files", "Прежний кеш загрузок", scan: true);
+        Add(StorageRoot + "/offline-cache/images", "Идентификаторы образов для сборки без интернета", scan: true);
+        Add(StorageRoot + "/ci-image-builds", "Операции сборки образов по проектам");
+        Add(state + "/direct", "Запуски по SSH");
+        Add(state + "/locks/direct", "Блокировки SSH-запусков", scan: true);
+        Add(state + "/direct-locks", "Прежние блокировки SSH-запусков", scan: true);
+        Add(StorageRoot + "/registry-client", "Клиентская конфигурация реестра, только метаданные");
+        Add(profile.BinaryPath, "Установленный v8-ci");
+        Add(profile.PolicyPath, "Политика v8-ci");
+        foreach (var (key, saved) in projects)
+        {
+            if (saved.GitLabActivationLockPath is { Length: > 0 } activation) Add(activation, "Блокировка активации CI", key);
+            foreach (var inputs in new[] { saved.ImageInputs, saved.PendingImageInputs }.OfType<RemoteImageInputs>())
+            {
+                if (inputs.Base.ExistingServerPath is { } basePath) Add(basePath, "База для сборки образа", key);
+                foreach (var input in new[] { inputs.Platform, inputs.Edt }.OfType<RemoteImageInput>())
+                    if (input.ExistingServerPath is { } path) Add(path, "Сохранённый дистрибутив", scan: false);
+                if (inputs.RunnerServerPath is { } runner) Add(runner, "Дистрибутив запуска");
+            }
+        }
+        roots.Add(new("Образы", null, ProjectFileKind.Images));
+        return new(owner, roots) { CleanupRules = Rules() };
+    }
+
+    private IReadOnlyList<string> Rules()
+    {
+        var rules = new List<string>
+        {
+            "1. Автоматически очищать старые данные v8-ci. Проверяем расписания CI и SSH…",
+            "2. Временные файлы сборки и прежний кеш загрузок. При штатном обслуживании очищаются подтверждённые временные данные завершённых операций в /srv/v8-ci/ci-image-builds/ и управляемые записи /srv/v8-ci/offline-cache/files/, когда нет активных потребителей."
+        };
+        if (profile.DoNotStoreDistributions) rules.Add("3. Включено «Не хранить дистрибутивы 1С на сервере». Неиспользуемые копии /srv/v8-ci/inputs/software/platform/, edt/ и v8-runner/ очищаются после подтверждённой сборки или доставки и при подключении, если ранее собранный образ найден. Активная операция откладывает очистку.");
+        if (profile.ServerWithoutInternet && profile.DoNotStoreSystemDistributions) rules.Add("4. Включены «Сервер без интернета» и «Не хранить системные дистрибутивы для образа на сервере». Неиспользуемые файлы /srv/v8-ci/inputs/software/system/ очищаются при тех же событиях.");
+        return rules;
+    }
+
+    internal async IAsyncEnumerable<ProjectFilesSnapshot> ReadAsync([EnumeratorCancellation] CancellationToken ct)
+    {
+        var snapshot = KnownPaths();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        stop.CancelAfter(timeout);
+        var updates = Channel.CreateUnbounded<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>>(new() { SingleReader = true });
+        async Task Run(Func<CancellationToken, Task> work)
+        {
+            try { await work(stop.Token).ConfigureAwait(false); }
+            catch (Exception error) when (error is IOException or OperationCanceledException or JsonException or InvalidOperationException) { }
+        }
+        void Publish(Func<ProjectFilesSnapshot, ProjectFilesSnapshot> update) => updates.Writer.TryWrite(update);
+        var tasks = new[]
+        {
+            Run(token => ReadFiles(snapshot, Publish, token)),
+            Run(async token =>
+            {
+                var command = "# v8-ci-project-files-docker-inspect\n" + DockerCommand + " image ls -aq --no-trunc | sort -u | xargs -r " + DockerCommand + " image inspect";
+                var response = await ssh.RunAsync(command, token, timeout: timeout).WaitAsync(token).ConfigureAwait(false);
+                if (response.ExitCode != 0) throw new IOException("Docker недоступен");
+                var imageJson = string.IsNullOrWhiteSpace(response.Output) ? "[]" : response.Output;
+                var images = ProjectFilesImages.Read(imageJson, owner, ImageBindings(), ImageLabels(), []);
+                Publish(current => current with { Roots = current.Roots.Select(node => node.Kind == ProjectFileKind.Images
+                    ? node with { Children = images, Measurement = ProjectFileMeasurement.Complete } : node).ToArray() });
+            }),
+            Run(async token =>
+            {
+                var status = await ServerProjectFilesTimers.ReadAsync(ssh, profile, timeout, token).ConfigureAwait(false);
+                Publish(current => current with { CleanupRules = new[] { status }.Concat(current.CleanupRules.Skip(1)).ToArray() });
+            })
+        };
+        _ = Task.WhenAll(tasks).ContinueWith(_ => updates.Writer.TryComplete(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        await foreach (var update in updates.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+        {
+            snapshot = update(snapshot);
+            yield return snapshot;
+        }
+        ct.ThrowIfCancellationRequested();
+        yield return snapshot with
+        {
+            Roots = Finish(snapshot.Roots), CleanupRules = snapshot.CleanupRules.Select(rule => rule.Replace("Проверяем расписания CI и SSH…", "Расписание недоступно", StringComparison.Ordinal)).ToArray()
+        };
+    }
+
+    private string DockerCommand => profile.DockerConfigPath is { } path ? "docker --config " + ServerSsh.Quote(ServerSsh.ValidateAbsolutePath(path)) : "docker";
+
+    private IReadOnlyDictionary<string, IReadOnlyList<ProjectImageBinding>> ImageBindings()
+    {
+        var result = new Dictionary<string, IReadOnlyList<ProjectImageBinding>>();
+        foreach (var (key, saved) in projects)
+        {
+            var bindings = new List<ProjectImageBinding>();
+            if (profile.DirectImages.TryGetValue(key, out var direct) && !string.IsNullOrEmpty(direct.Id))
+                bindings.Add(new(direct.Reference, direct.Id, string.IsNullOrEmpty(saved.CiProvider)));
+            if (saved.LastBuiltImage is { } built && saved.LastBuiltImageId is { } builtId) bindings.Add(new(built, builtId, saved.WorkingImage == built));
+            if (saved.RollbackImage is { } previous && (saved.RollbackImageId ?? saved.RollbackImageDigest) is { } previousId) bindings.Add(new(previous, previousId, false));
+            if (saved.LastLocalImage?.Image is { } local) bindings.Add(new(local.Reference, local.Id, saved.WorkingImage == local.Reference));
+            result[key] = bindings;
+        }
+        return result;
+    }
+
+    private IReadOnlyDictionary<string, string> ImageLabels() => projects
+        .Where(pair => pair.Value.ImageInputs?.ProjectName is { Length: > 0 })
+        .GroupBy(pair => ProjectImages.Identity(pair.Value.ImageInputs!.ProjectName!))
+        .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single().Key);
+
+    private async Task ReadFiles(ProjectFilesSnapshot initial, Action<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>> publish, CancellationToken ct)
+    {
+        var script = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string, string>(), false);
+        var paths = Flatten(initial.Roots).Where(node => node.Path is not null).ToList();
+        var discovery = projects.Select(pair => new
+        {
+            Owner = pair.Key, Identity = JsonSerializer.Deserialize<string[]>(pair.Key)![1],
+            Scope = pair.Value.ProjectScope ?? pair.Value.ProjectUrl ?? BuildScope(pair.Value),
+            InputScopes = new[]
+            {
+                Hash(BuildScope(pair.Value)),
+                Hash(BuildScope(pair.Value) + "/" + pair.Key),
+                pair.Value.ImageInputs?.Base.StorageScope
+            }.OfType<string>().ToArray(),
+            LegacyBuild = StorageRoot + "/ci-image-builds/" + BuildScope(pair.Value),
+            LegacyDirect = new ServerDirectRun(ssh, pair.Value, JsonSerializer.Deserialize<string[]>(pair.Key)![1]).ProjectRoot
+        }).ToArray();
+        Package discovered;
+        try { discovered = await ReadPackage(new { Mode = "discover", State = profile.StateRoot, Projects = discovery }, script, ct).ConfigureAwait(false); }
+        catch (IOException) { discovered = new([], null); }
+        foreach (var node in discovered.Nodes)
+        {
+            if (node.Path is null || node.Owner is null || !projects.ContainsKey(node.Owner)) continue;
+            var accepted = node.Path.StartsWith(StorageRoot + "/ci-image-builds/", StringComparison.Ordinal)
+                || node.Path.StartsWith(StorageRoot + "/inputs/", StringComparison.Ordinal) && !node.Path.StartsWith(StorageRoot + "/inputs/software", StringComparison.Ordinal)
+                || node.Path.StartsWith(profile.StateRoot.TrimEnd('/') + "/direct/", StringComparison.Ordinal);
+            if (!accepted) continue;
+            recursive.Add(node.Path);
+            paths.Add(node);
+            publish(current => current with { Roots = WithInserted(current.Roots, node) });
+        }
+        var queue = new Queue<(ProjectFileNode Node, bool Scan, int Offset)>(paths.Select(node => (node, recursive.Contains(node.Path!), 0)));
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        while (queue.TryDequeue(out var request))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (request.Offset == 0 && !visited.Add(request.Node.Path!)) continue;
+            try
+            {
+                var response = await ReadPackage(new { Mode = "metadata", request.Node.Path, request.Scan, request.Offset }, script, ct).ConfigureAwait(false);
+                foreach (var measured in response.Nodes)
+                {
+                    if (measured.Path != request.Node.Path) continue;
+                    var node = request.Node with { Bytes = measured.Bytes, Modified = measured.Modified, Measurement = measured.Measurement,
+                        HasDirectMeasurement = measured.Kind == ProjectFileKind.File || measured.Bytes.HasValue,
+                        ChildrenComplete = response.NextOffset is null, Kind = measured.Kind,
+                        Cleanup = measured.Cleanup != ProjectFileCleanup.None ? measured.Cleanup : request.Node.Cleanup,
+                        CleanupRule = measured.CleanupRule.Length > 0 ? measured.CleanupRule : request.Node.CleanupRule };
+                    publish(current => current with { Roots = Replace(current.Roots, node) });
+                    foreach (var child in measured.Children)
+                    {
+                        if (child.Path is null || child.Path.Contains("/../", StringComparison.Ordinal)
+                            || child.Path[..child.Path.LastIndexOf('/')] != request.Node.Path) continue;
+                        var owned = child with { Owner = request.Node.Owner };
+                        publish(current => current with { Roots = WithInserted(current.Roots, owned) });
+                        if (child.Kind == ProjectFileKind.Directory && child.Measurement != ProjectFileMeasurement.Unavailable)
+                            queue.Enqueue((owned, true, 0));
+                    }
+                }
+                if (response.NextOffset is { } next && next > request.Offset) queue.Enqueue((request.Node, request.Scan, next));
+            }
+            catch (IOException)
+            {
+                var unavailable = request.Node with { Measurement = ProjectFileMeasurement.Unavailable };
+                publish(current => current with { Roots = Replace(current.Roots, unavailable) });
+            }
+        }
+    }
+
+    private sealed record Package(ProjectFileNode[] Nodes, int? NextOffset);
+    private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    private static string BuildScope(ServerProfile value) => value.Id.ToString("N") + "/" + Hash(value.ProjectUrl ?? "");
+    private async Task<Package> ReadPackage(object payload, string script, CancellationToken ct)
+    {
+        var argument = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(payload));
+        var response = await ssh.RunAsync("# v8-ci-project-files-read\npython3 - " + ServerSsh.Quote(argument), ct, script, timeout).WaitAsync(ct).ConfigureAwait(false);
+        if (response.ExitCode != 0) throw new IOException("Метаданные недоступны");
+        return JsonSerializer.Deserialize<Package>(response.Output, Json) ?? throw new IOException("Метаданные недоступны");
+    }
+
+    private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) => roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
+    private static IReadOnlyList<ProjectFileNode> Finish(IReadOnlyList<ProjectFileNode> nodes) => nodes.Select(node => node with
+    { Measurement = node.Measurement == ProjectFileMeasurement.Pending ? ProjectFileMeasurement.Unavailable : node.Measurement, Children = Finish(node.Children) }).ToArray();
+    private static IReadOnlyList<ProjectFileNode> Replace(IReadOnlyList<ProjectFileNode> nodes, ProjectFileNode value) => nodes.Select(node =>
+        node.Path == value.Path ? value with { Children = node.Children } : node with { Children = Replace(node.Children, value) }).ToArray();
+    private static IReadOnlyList<ProjectFileNode> WithInserted(IReadOnlyList<ProjectFileNode> roots, ProjectFileNode value)
+    {
+        var copy = roots.ToList();
+        Insert(copy, value);
+        return copy;
+    }
+    private static void Insert(List<ProjectFileNode> roots, ProjectFileNode value)
+    {
+        for (var index = 0; index < roots.Count; index++)
+        {
+            var node = roots[index];
+            if (node.Path == value.Path)
+            {
+                roots[index] = value with
+                {
+                    Children = node.Children, Owner = node.Owner ?? value.Owner,
+                    Description = node.Description.Length > 0 ? node.Description : value.Description,
+                    Cleanup = node.Cleanup != ProjectFileCleanup.None ? node.Cleanup : value.Cleanup,
+                    CleanupRule = node.CleanupRule.Length > 0 ? node.CleanupRule : value.CleanupRule
+                };
+                return;
+            }
+            if (node.Path is null || !value.Path!.StartsWith(node.Path.TrimEnd('/') + "/", StringComparison.Ordinal)) continue;
+            var suffix = value.Path[(node.Path.TrimEnd('/').Length + 1)..];
+            var slash = suffix.IndexOf('/');
+            var children = node.Children.ToList();
+            if (slash >= 0)
+            {
+                var parentPath = node.Path.TrimEnd('/') + "/" + suffix[..slash];
+                if (!children.Any(child => child.Path == parentPath)) children.Add(new(suffix[..slash], parentPath, ProjectFileKind.Directory));
+            }
+            Insert(children, value);
+            roots[index] = node with { Children = children };
+            return;
+        }
+        var separate = roots.FindIndex(node => node.Kind == ProjectFileKind.Group && node.Path is null);
+        if (separate >= 0) roots[separate] = roots[separate] with { Children = roots[separate].Children.Append(value).ToArray() };
+        else roots.Add(value);
+    }
+}
