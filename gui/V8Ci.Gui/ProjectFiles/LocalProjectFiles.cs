@@ -40,7 +40,7 @@ internal sealed class LocalProjectFiles
     internal ProjectFilesSnapshot KnownPaths() => new(current.Project.Id,
         projects.Select(project => ProjectNode(project, [
             new("build", Path.Combine(project.Project.RepositoryPath, "build"), ProjectFileKind.Directory) { Description = "Результаты сборок и запусков" },
-            new(Path.GetFileName(project.ConfigurationPath), project.ConfigurationPath, ProjectFileKind.File) { Description = "Настройки v8-ci" }
+            ConfigurationNode(project)
         ])).Concat(new[]
         {
             new ProjectFileNode(userRoot, userRoot, ProjectFileKind.Directory) { Description = "Настройки текущего пользователя Windows" },
@@ -67,18 +67,21 @@ internal sealed class LocalProjectFiles
         }
         var files = Run(() => Task.Run(() =>
         {
-            foreach (var project in projects)
+            void ReadProjectAndPublish(LocalProjectFilesProject project)
             {
                 stop.Token.ThrowIfCancellationRequested();
                 void Publish(ProjectFileNode root) => channel.Writer.TryWrite(value => value with
                 { Roots = value.Roots.Select(node => node.Owner == project.Project.Id ? root : node).ToArray() });
                 Publish(ReadProject(project, stop.Token, Publish));
             }
+            ReadProjectAndPublish(projects[0]);
             void PublishUser(ProjectFileNode user) => channel.Writer.TryWrite(value => value with
             { Roots = value.Roots.Select(node => node.Path == userRoot ? user : node).ToArray() });
             PublishUser(Scan(userRoot, null, "Настройки текущего пользователя Windows", stop.Token, true, PublishUser));
+            foreach (var project in projects.Skip(1)) ReadProjectAndPublish(project);
             foreach (var directory in distributionRoots)
             {
+                if (Protected(directory)) continue;
                 if (directory.Equals(userRoot, StringComparison.OrdinalIgnoreCase) || IsInside(directory, userRoot)) continue;
                 var components = new List<ProjectFileNode>();
                 foreach (var component in OfflineComponentCache.Components.Append("06_SonarScanner"))
@@ -90,8 +93,9 @@ internal sealed class LocalProjectFiles
                 if (components.Count == 0) continue;
                 var root = new ProjectFileNode(directory, directory, ProjectFileKind.Directory)
                 { Description = "Каталог файлов для образа на текущем ПК", Children = components };
-                channel.Writer.TryWrite(value => value with { Roots = value.Roots.Where(node => node.Kind != ProjectFileKind.Images)
-                    .Append(root).Concat(value.Roots.Where(node => node.Kind == ProjectFileKind.Images)).ToArray() });
+                channel.Writer.TryWrite(value => ContainsPath(value.Roots, directory) ? value : value with
+                { Roots = value.Roots.Where(node => node.Kind != ProjectFileKind.Images).Append(root)
+                    .Concat(value.Roots.Where(node => node.Kind == ProjectFileKind.Images)).ToArray() });
             }
         }, stop.Token));
         var images = Run(async () =>
@@ -114,6 +118,7 @@ internal sealed class LocalProjectFiles
 
     private ProjectFileNode ReadProject(LocalProjectFilesProject project, CancellationToken ct, Action<ProjectFileNode> progress)
     {
+        if (Protected(project.Project.RepositoryPath)) return ProjectNode(project, []);
         var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var unknown = new List<ProjectFileNode>();
         void Add(string? reference, string basis, string description)
@@ -125,12 +130,22 @@ internal sealed class LocalProjectFiles
                 { Owner = project.Project.Id, Description = description, Measurement = ProjectFileMeasurement.Unknown });
                 return;
             }
-            try { files.TryAdd(Path.GetFullPath(reference, basis), description); }
+            try
+            {
+                var path = Path.GetFullPath(reference, basis);
+                if (Protected(path))
+                {
+                    unknown.Add(new("Защищённый файл настроек", null, ProjectFileKind.File)
+                    { Owner = project.Project.Id, Description = description, Measurement = ProjectFileMeasurement.Unavailable });
+                    return;
+                }
+                files.TryAdd(path, description);
+            }
             catch (Exception error) when (error is ArgumentException or NotSupportedException) { }
         }
         var basis = Path.GetDirectoryName(project.ConfigurationPath)!;
         Add(project.ConfigurationPath, basis, "Настройки v8-ci");
-        var yaml = ReadYaml(project.ConfigurationPath);
+        var yaml = ReadConfiguration(project.ConfigurationPath);
         var runners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void Runner(YamlNode? config, bool useDefault)
         {
@@ -139,10 +154,10 @@ internal sealed class LocalProjectFiles
             if (reference is not null && !reference.Contains("${", StringComparison.Ordinal))
                 try { runners.Add(Path.GetFullPath(reference, basis)); } catch (ArgumentException) { }
             Add(Scalar(config, "sonar", "properties_file") ?? (Find(config, "sonar") is not null ? "sonar-project.properties" : null),
-                project.Project.RepositoryPath, "Настройки SonarQube");
+                basis, "Настройки SonarQube");
             Add(Scalar(config, "env_file"), basis, "Переменные окружения, только метаданные");
             Add(Scalar(config, "policy"), basis, "Политика v8-ci");
-            Add(Scalar(config, "syntax", "exception_file"), project.Project.RepositoryPath, "Исключения синтаксической проверки");
+            Add(Scalar(config, "syntax", "exception_file"), basis, "Исключения синтаксической проверки");
         }
         Runner(yaml, true);
         if (Find(yaml, "profiles") is YamlMappingNode profiles)
@@ -153,7 +168,7 @@ internal sealed class LocalProjectFiles
             var runnerBasis = Path.GetDirectoryName(runner)!;
             var local = Path.Combine(runnerBasis, "v8project.local.yaml");
             if (File.Exists(local)) Add(local, runnerBasis, "Локальные настройки v8-runner-rust");
-            foreach (var config in new[] { ReadYaml(runner), File.Exists(local) ? ReadYaml(local) : null })
+            foreach (var config in new[] { ReadConfiguration(runner), File.Exists(local) ? ReadConfiguration(local) : null })
             {
                 Add(Scalar(config, "tests", "va", "params_path"), runnerBasis, "Параметры Vanessa Automation");
                 Add(Scalar(config, "syntax_check", "exceptions_file"), runnerBasis, "Исключения синтаксической проверки");
@@ -186,9 +201,13 @@ internal sealed class LocalProjectFiles
         return ProjectNode(project, children);
     }
 
-    private static ProjectFileNode ProjectNode(LocalProjectFilesProject project, IReadOnlyList<ProjectFileNode> children) =>
-        new(project.Project.RepositoryPath, project.Project.RepositoryPath, ProjectFileKind.Directory)
+    private ProjectFileNode ProjectNode(LocalProjectFilesProject project, IReadOnlyList<ProjectFileNode> children)
+    {
+        if (Protected(project.Project.RepositoryPath)) return new("Файлы проекта", null, ProjectFileKind.Group)
+        { Owner = project.Project.Id, Measurement = ProjectFileMeasurement.Unavailable };
+        return new(project.Project.RepositoryPath, project.Project.RepositoryPath, ProjectFileKind.Directory)
         { Owner = project.Project.Id, Description = "Файлы настроек проекта и результаты сборок", Children = children };
+    }
 
     private ProjectFileNode Scan(string path, string? owner, string description, CancellationToken ct, bool userStore = false,
         Action<ProjectFileNode>? progress = null)
@@ -207,8 +226,18 @@ internal sealed class LocalProjectFiles
                 ct.ThrowIfCancellationRequested();
                 var childDescription = userStore ? UserDescription(child) : "";
                 var metadata = Metadata(child, owner, childDescription, ProjectFileKind.File);
-                children.Add(metadata.Kind == ProjectFileKind.Directory
-                    ? Scan(child, owner, childDescription, ct, userStore) : metadata);
+                if (metadata.Kind == ProjectFileKind.Directory)
+                {
+                    var index = children.Count;
+                    children.Add(metadata with { ChildrenComplete = false });
+                    children[index] = Scan(child, owner, childDescription, ct, userStore, partial =>
+                    {
+                        children[index] = partial;
+                        progress?.Invoke(node with { Children = children.ToArray(), ChildrenComplete = false,
+                            Measurement = ProjectFileMeasurement.Unavailable });
+                    });
+                }
+                else children.Add(metadata);
                 if (children.Count == 1 || children.Count % 128 == 0)
                     progress?.Invoke(node with { Children = children.ToArray(), ChildrenComplete = false, Measurement = ProjectFileMeasurement.Unavailable });
             }
@@ -220,15 +249,20 @@ internal sealed class LocalProjectFiles
         { return node with { Children = children, ChildrenComplete = false, Measurement = ProjectFileMeasurement.Unavailable }; }
     }
 
-    private static ProjectFileNode RecognizeCache(ProjectFileNode node)
+    private ProjectFileNode RecognizeCache(ProjectFileNode node)
     {
         if (!OfflineComponentCache.Components.Contains(node.Name)) return node;
+        var parent = Path.GetDirectoryName(node.Path!);
+        if (!distributionRoots.Contains(parent, StringComparer.OrdinalIgnoreCase)
+            && !string.Equals(parent, Path.Combine(userRoot, "cache", "downloads"), StringComparison.OrdinalIgnoreCase)) return node;
         var manifest = Path.Combine(node.Path!, ".v8-ci-manifest.json");
         try
         {
             if (!Physical(manifest) || new FileInfo(manifest).Length > 1024 * 1024) return node;
             var data = JsonSerializer.Deserialize<OfflineCacheManifest>(File.ReadAllText(manifest));
-            if (data?.Identity is not { Length: 64 } || data.Files is null || data.Derived is null || data.Retired is null) return node;
+            if (data?.Identity is not { Length: 64 } || data.Files is null || data.Derived is null || data.Retired is null
+                || data.Files.Concat(data.Derived).Any(file => file is null || file.RelativePath is null)
+                || data.Retired.Any(string.IsNullOrEmpty)) return node;
             foreach (var file in data.Files.Concat(data.Derived))
                 _ = OfflineComponentCache.OwnedPath(node.Path!, file.RelativePath);
             return node with { Cleanup = ProjectFileCleanup.Contents,
@@ -275,6 +309,14 @@ internal sealed class LocalProjectFiles
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or YamlDotNet.Core.YamlException or InvalidOperationException) { return null; }
     }
+    private bool Protected(string path) => path.Equals(Path.Combine(userRoot, "security", "secrets"), StringComparison.OrdinalIgnoreCase)
+        || IsInside(path, Path.Combine(userRoot, "security", "secrets"));
+    private YamlNode? ReadConfiguration(string path) => Protected(path) ? null : ReadYaml(path);
+    private ProjectFileNode ConfigurationNode(LocalProjectFilesProject project) => Protected(project.ConfigurationPath)
+        ? new("Защищённый файл настроек", null, ProjectFileKind.File) { Measurement = ProjectFileMeasurement.Unavailable }
+        : new(Path.GetFileName(project.ConfigurationPath), project.ConfigurationPath, ProjectFileKind.File) { Description = "Настройки v8-ci" };
+    private static bool ContainsPath(IEnumerable<ProjectFileNode> nodes, string path) => nodes.Any(node =>
+        string.Equals(node.Path, path, StringComparison.OrdinalIgnoreCase) || ContainsPath(node.Children, path));
     private static YamlNode? Find(YamlNode? node, params string[] keys)
     {
         foreach (var key in keys)

@@ -10,7 +10,7 @@ public sealed class LocalProjectFilesTests : IDisposable
     public LocalProjectFilesTests() => Directory.CreateDirectory(root);
     private string Write(string relative, string text = "")
     {
-        var path = Path.Combine(root, relative); Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, text); return path;
+        var path = Path.GetFullPath(Path.Combine(root, relative)); Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, text); return path;
     }
     private LocalProjectFiles Source(Func<CancellationToken,Task<IReadOnlyList<ProjectFileNode>>>? docker = null, TimeSpan? timeout = null)
         => new(new LocalProjectFilesProject(new ProjectIdentity("current", Path.GetFullPath(Path.Combine(root, "repo"))), Path.GetFullPath(Path.Combine(root, "repo/v8ci.yaml"))), [],
@@ -81,11 +81,13 @@ public sealed class LocalProjectFilesTests : IDisposable
         blocked.SetResult([]);
     }
 
-    [Fact]
-    public async Task BlockedEnumerationPreservesMeasuredLowerBoundAndEndsAtDeadline()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BlockedEnumerationPreservesMeasuredLowerBoundAndEndsAtDeadline(bool nested)
     {
         Write("repo/v8ci.yaml", "project: v8project.yaml\n");
-        var first = Write("repo/build/first.bin", new string('a', 100));
+        var first = Write(nested ? "repo/build/group/first.bin" : "repo/build/first.bin", new string('a', 100));
         using var release = new ManualResetEventSlim();
         IEnumerable<string> Enumerate(string path)
         {
@@ -121,6 +123,45 @@ public sealed class LocalProjectFilesTests : IDisposable
         Assert.Contains(nodes, node => node.Name == "01_AstraLinux" && node.Cleanup == ProjectFileCleanup.Contents);
         Assert.Contains(nodes, node => node.Name == "05_v8-runner" && node.Cleanup == ProjectFileCleanup.None);
         Assert.Contains(nodes, node => node.Name == "06_SonarScanner" && node.Cleanup == ProjectFileCleanup.None);
+    }
+
+    [Fact]
+    public async Task ExternalConfigurationResolvesSonarAndSyntaxRelativeToItsOwnDirectory()
+    {
+        var config=Write("external/v8ci.yaml","project: v8project.yaml\nsonar:\n  properties_file: sonar-project.properties\nsyntax:\n  exception_file: known.txt\n");
+        var sonar=Write("external/sonar-project.properties");var syntax=Write("external/known.txt");
+        var source=new LocalProjectFiles(new(new("current",Path.GetFullPath(Path.Combine(root,"repo"))),config),[],Path.GetFullPath(Path.Combine(root,"user/.v8-ci")),[]);
+        var nodes=All((await Read(source)).Roots).ToArray();
+        Assert.Contains(nodes,node=>node.Path==sonar);
+        Assert.Contains(nodes,node=>node.Path==syntax);
+        Assert.DoesNotContain(nodes,node=>node.Path==Path.GetFullPath(Path.Combine(root,"repo/known.txt")));
+    }
+
+    [Fact]
+    public async Task ExplicitConfigurationReferenceCannotExposeProtectedEntryNames()
+    {
+        Write("repo/v8ci.yaml","project: v8project.yaml\n");
+        var secret=Write("user/.v8-ci/security/secrets/private-entry-name","{}");
+        Write("repo/v8project.yaml","tests:\n  va:\n    params_path: '"+secret.Replace("'","''")+"'\n");
+        var snapshot=await Read(Source());
+        Assert.DoesNotContain("private-entry-name",System.Text.Json.JsonSerializer.Serialize(snapshot));
+        Assert.Contains(All(snapshot.Roots),node=>node.Name=="secrets");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ComponentManifestRequiresConfiguredRootAndOverlappingBuildIsShownOnce(bool configured)
+    {
+        Write("repo/v8ci.yaml","project: v8project.yaml\n");
+        Write("repo/build/01_AstraLinux/.v8-ci-manifest.json","{\"Identity\":\""+new string('a',64)+"\",\"Files\":[],\"Derived\":[],\"Retired\":[]}");
+        var build=Path.GetFullPath(Path.Combine(root,"repo/build"));
+        var source=new LocalProjectFiles(new(new("current",Path.GetFullPath(Path.Combine(root,"repo"))),Path.GetFullPath(Path.Combine(root,"repo/v8ci.yaml"))),
+            [],Path.GetFullPath(Path.Combine(root,"user/.v8-ci")),configured?[build]:[]);
+        var nodes=All((await Read(source)).Roots).ToArray();
+        Assert.Single(nodes,node=>node.Path==build);
+        var component=Assert.Single(nodes,node=>node.Name=="01_AstraLinux");
+        Assert.Equal(configured?ProjectFileCleanup.Contents:ProjectFileCleanup.None,component.Cleanup);
     }
 
     public void Dispose() => Directory.Delete(root, true);
