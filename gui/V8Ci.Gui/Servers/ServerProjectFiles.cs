@@ -138,10 +138,26 @@ internal sealed class ServerProjectFiles
             Run(async token =>
             {
                 var status = await ServerProjectFilesTimers.ReadStatusAsync(ssh, profile, timeout, token).ConfigureAwait(false);
+                var script = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string, string>(), false);
+                var services = new List<ProjectFileNode>();
+                foreach (var service in status.ServicePaths)
+                {
+                    var value = service;
+                    try
+                    {
+                        var package = await ReadPackage(new { Mode = "metadata", service.Path, Scan = false, Offset = 0, AllowedRoots = new[] { service.Path } }, script, token).ConfigureAwait(false);
+                        var measured = package.Nodes.SingleOrDefault(node => node.Path == service.Path);
+                        if (measured is not null) value = service with { Bytes = measured.Bytes, Modified = measured.Modified, Measurement = measured.Measurement };
+                    }
+                    catch (IOException) { value = service with { Measurement = ProjectFileMeasurement.Unavailable }; }
+                    services.Add(value);
+                }
                 await Publish(current =>
                 {
                     retentionRoots = status.Rules;
-                    return current with { CleanupRules = new[] { status.Description }.Concat(current.CleanupRules.Skip(1)).ToArray() };
+                    var roots = current.Roots;
+                    foreach (var service in services) roots = WithInserted(roots, service);
+                    return current with { Roots = roots, CleanupRules = new[] { status.Description }.Concat(current.CleanupRules.Skip(1)).ToArray() };
                 });
             })
         };

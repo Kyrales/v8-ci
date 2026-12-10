@@ -478,6 +478,21 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.False(scanned);
     }
 
+    [Fact]
+    public async Task ConfirmedTimerReturnsItsActualScriptAndServiceStoragePaths()
+    {
+        const string data="""
+        [{"Unit":"ci.timer","Retention":"72h","Calendar":"*-*-* 06:00:00 UTC","Next":"2026-12-11 06:00:00 UTC","Active":true,
+          "RootId":"ci","Policy":"continuation:\n  managed_state_roots: {ci: /srv/v8-ci}\n  durable_lock_root: /srv/v8-ci/auto-clean/locks\n"},
+         {"Unit":"ssh.timer","Retention":"3 дн.","Calendar":"*-*-* 18:00:00 Europe/Moscow","Next":"2026-12-10 18:00:00 MSK","Active":true,
+          "Root":"/srv/v8-ci/direct","ScriptPath":"/etc/v8-ci/direct-clean.py"}]
+        """;
+        var ssh=new FakeSsh((_,_)=>Task.FromResult(new ServerCommandResult(0,data,"")));
+        var status=await ServerProjectFilesTimers.ReadStatusAsync(ssh,new(),TimeSpan.FromSeconds(1),default);
+        Assert.Contains(status.ServicePaths,node=>node.Path=="/srv/v8-ci/auto-clean");
+        Assert.Contains(status.ServicePaths,node=>node.Path=="/etc/v8-ci/direct-clean.py"&&node.Kind==ProjectFileKind.File);
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 

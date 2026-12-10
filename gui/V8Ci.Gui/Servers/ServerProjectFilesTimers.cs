@@ -8,9 +8,9 @@ namespace V8Ci.Gui.Servers;
 internal static class ServerProjectFilesTimers
 {
     internal sealed record RetentionRule(string Root, TimeSpan Age);
-    internal sealed record Status(string Description, IReadOnlyList<RetentionRule> Rules);
+    internal sealed record Status(string Description, IReadOnlyList<RetentionRule> Rules, IReadOnlyList<ProjectFiles.ProjectFileNode> ServicePaths);
     private sealed record Timer(string Unit, string Retention, string Calendar, string Next, bool Active,
-        string? Root, string? RootId, string? Policy, string? Timezone = null);
+        string? Root, string? RootId, string? Policy, string? Timezone = null, string? ScriptPath = null);
 
     internal static async Task<string> ReadAsync(IServerSsh ssh, ServerProfile profile, TimeSpan timeout, CancellationToken ct)
         => (await ReadStatusAsync(ssh, profile, timeout, ct).ConfigureAwait(false)).Description;
@@ -27,6 +27,7 @@ internal static class ServerProjectFilesTimers
         var confirmed = new List<RetentionRule>();
         var ciConfirmed = false;
         var sshConfirmed = false;
+        var servicePaths = new List<ProjectFiles.ProjectFileNode>();
         foreach (var timer in timers)
         {
             if (!timer.Active || string.IsNullOrWhiteSpace(timer.Calendar) || string.IsNullOrWhiteSpace(timer.Next)) continue;
@@ -38,11 +39,24 @@ internal static class ServerProjectFilesTimers
             if (roots.Length == 0 || age is null) continue;
             confirmed.AddRange(roots.Select(root => new RetentionRule(root, age.Value)));
             if (timer.Root is null) ciConfirmed = true; else sshConfirmed = true;
+            if (timer.Root is not null && timer.ScriptPath is { } scriptPath
+                && System.Text.RegularExpressions.Regex.IsMatch(scriptPath, @"\A/etc/v8-ci/(?:v8-ci-direct-clean-[a-f0-9]{16}|direct-clean)\.py\z"))
+                servicePaths.Add(new(System.IO.Path.GetFileName(scriptPath), scriptPath, ProjectFiles.ProjectFileKind.File)
+                { Description = "Скрипт подтверждённого таймера очистки SSH-запусков" });
+            if (timer.Root is null && DurableLockRoot(timer.Policy) is { } locks)
+            {
+                var identity = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(profile.BinaryPath + "\0" + profile.PolicyPath)))[..16];
+                var parent = profile.PolicyPath[..profile.PolicyPath.LastIndexOf('/')];
+                var folder = profile.BinaryPath == "/usr/local/bin/v8-ci" && profile.PolicyPath == "/srv/v8-ci/policy.yaml"
+                    && profile.StateRoot == "/srv/v8-ci" ? parent + "/auto-clean" : parent + "/.v8-ci-auto-clean/" + identity;
+                if (locks == folder + "/locks") servicePaths.Add(new("auto-clean", folder, ProjectFiles.ProjectFileKind.Directory)
+                { Description = "Служебные данные подтверждённого таймера очистки CI" });
+            }
             descriptions.Add($"{(timer.Root is null ? "CI" : "SSH")}. Срок хранения {timer.Retention}. Расписание {timer.Calendar}. {(timer.Timezone is { Length: > 0 } zone ? "Часовой пояс сервера " + zone + ". " : "")}Следующий запуск {timer.Next}. Каталоги {string.Join(", ", roots)}.");
         }
         if (!ciConfirmed) descriptions.Add("CI. Расписание недоступно.");
         if (!sshConfirmed) descriptions.Add("SSH. Расписание недоступно.");
-        return new("1. Автоматически очищать старые данные v8-ci. " + string.Join(" ", descriptions), confirmed.Distinct().ToArray());
+        return new("1. Автоматически очищать старые данные v8-ci. " + string.Join(" ", descriptions), confirmed.Distinct().ToArray(), servicePaths.DistinctBy(node => node.Path).ToArray());
     }
 
     private static TimeSpan? RetentionAge(string value)

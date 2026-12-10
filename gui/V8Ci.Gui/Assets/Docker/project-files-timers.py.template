@@ -45,7 +45,7 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
    for command in commands:
     args=shlex.split(command);args=[item.replace('$$','$') for item in args]
     args=[part for item in args for part in (item.split('=',1) if item.startswith('--') and '=' in item else [item])]
-    retention=None;root=None;root_id=None;policy=None
+    retention=None;root=None;root_id=None;policy=None;script_path=None
     if len(args)>=6 and args[:4]==[p['BinaryPath'],'--policy',p['PolicyPath'],'clean']:
      # Inspect the effective service and policy as data. Never execute the cleanup command.
      if any(item in args for item in ['--local','--run-id','--dry-run']): continue
@@ -62,11 +62,12 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
      root=json.loads(lines[0][5:]);binary=json.loads(lines[1][7:]);days=int(lines[2][5:])
      if root!=p['StateRoot'].rstrip('/')+'/direct' or binary!=p['BinaryPath'] or not 1<=days<=3650: continue
      retention=str(days)+' дн.'
+     script_path=args[1]
     else: continue
     if not retention or not re.fullmatch(r'[1-9][0-9]*(?:h|d| дн\.)',retention): continue
     calendar='; '.join(directives(checked('systemctl','cat',name,'--no-pager'),'OnCalendar'))
     next_run=checked('systemctl','show',name,'--property=NextElapseUSecRealtime','--value')
     if not re.search(r'\d{4}-\d{2}-\d{2}',next_run): continue
-    result.append(dict(Unit=name,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone))
+    result.append(dict(Unit=name,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone,ScriptPath=script_path))
  except (OSError,ValueError,IndexError,subprocess.SubprocessError): continue
 print(json.dumps(result,ensure_ascii=False))
