@@ -123,13 +123,14 @@ internal sealed class ServerProjectFiles
         IReadOnlyList<ServerProjectFilesTimers.RetentionRule> retentionRoots = [];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         stop.CancelAfter(timeout);
-        var updates = Channel.CreateUnbounded<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>>(new() { SingleReader = true });
+        var updates = Channel.CreateBounded<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>>(new BoundedChannelOptions(8)
+        { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
         async Task Run(Func<CancellationToken, Task> work)
         {
             try { await work(stop.Token).ConfigureAwait(false); }
             catch (Exception error) when (error is IOException or OperationCanceledException or JsonException or InvalidOperationException) { }
         }
-        void Publish(Func<ProjectFilesSnapshot, ProjectFilesSnapshot> update) => updates.Writer.TryWrite(update);
+        ValueTask Publish(Func<ProjectFilesSnapshot, ProjectFilesSnapshot> update) => updates.Writer.WriteAsync(update, stop.Token);
         var tasks = new[]
         {
             Run(token => ReadFiles(snapshot, Publish, token)),
@@ -137,7 +138,7 @@ internal sealed class ServerProjectFiles
             Run(async token =>
             {
                 var status = await ServerProjectFilesTimers.ReadStatusAsync(ssh, profile, timeout, token).ConfigureAwait(false);
-                Publish(current =>
+                await Publish(current =>
                 {
                     retentionRoots = status.Rules;
                     return current with { CleanupRules = new[] { status.Description }.Concat(current.CleanupRules.Skip(1)).ToArray() };
@@ -172,7 +173,7 @@ internal sealed class ServerProjectFiles
         node.RetentionRoot is { } root && node.RetentionTimestamp is { } timestamp
         && rules.Any(rule => rule.Root == root && timestamp < DateTimeOffset.UtcNow - rule.Age);
 
-    private async Task ReadImages(Action<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>> publish, CancellationToken ct)
+    private async Task ReadImages(Func<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>, ValueTask> publish, CancellationToken ct)
     {
         var script = DockerRecipeTemplate.Render("project-files-images.py", new Dictionary<string, string>(), false);
         async Task<ImagesPackage> Read(string mode, string[] ids, string? engine)
@@ -186,10 +187,10 @@ internal sealed class ServerProjectFiles
         var bindings = ImageBindings(catalog.EngineId);
         var nodes = new List<ProjectFileNode>();
         var partial = catalog.Partial;
-        void PublishImages(ProjectFileMeasurement state)
+        ValueTask PublishImages(ProjectFileMeasurement state)
         {
             var ready = nodes.ToArray();
-            publish(current => current with
+            return publish(current => current with
             {
                 Roots = current.Roots.Select(node => node.Kind == ProjectFileKind.Images
                     ? node with { Children = ready, Measurement = state,
@@ -199,7 +200,7 @@ internal sealed class ServerProjectFiles
                             : "Выбранный рабочий образ отсутствует или его принадлежность не подтверждена" } : node).ToArray()
             });
         }
-        PublishImages(ProjectFileMeasurement.Pending);
+        await PublishImages(ProjectFileMeasurement.Pending);
         foreach (var ids in catalog.Ids.Chunk(16))
         {
             try
@@ -208,11 +209,11 @@ internal sealed class ServerProjectFiles
                 if (inspected.EngineId != catalog.EngineId) throw new IOException("Docker Engine изменился");
                 nodes.AddRange(ProjectFilesImages.Read(inspected.Images.GetRawText(), owner, bindings, ImageLabels(), catalog.SharedIds));
                 partial |= inspected.Partial;
-                PublishImages(ProjectFileMeasurement.Pending);
+                await PublishImages(ProjectFileMeasurement.Pending);
             }
             catch (IOException) { partial = true; }
         }
-        PublishImages(partial ? ProjectFileMeasurement.Partial : ProjectFileMeasurement.Complete);
+        await PublishImages(partial ? ProjectFileMeasurement.Partial : ProjectFileMeasurement.Complete);
     }
 
     private string? WorkingReference => ServerRunImages.Get(profile, project);
@@ -247,7 +248,7 @@ internal sealed class ServerProjectFiles
         .Where(group => group.Select(pair => ProjectId(pair.Key)).Distinct().Count() == 1)
         .ToDictionary(group => group.Key, group => ProjectId(group.First().Key));
 
-    private async Task ReadFiles(ProjectFilesSnapshot initial, Action<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>> publish, CancellationToken ct)
+    private async Task ReadFiles(ProjectFilesSnapshot initial, Func<Func<ProjectFilesSnapshot, ProjectFilesSnapshot>, ValueTask> publish, CancellationToken ct)
     {
         var script = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string, string>(), false);
         var allowedRoots = new HashSet<string>(StringComparer.Ordinal)
@@ -275,7 +276,7 @@ internal sealed class ServerProjectFiles
                         { Owner = ProjectId(entry.Key), Description = "Данные CI проекта", ChildrenComplete = false };
                         recursive.Add(branch.Path!);
                         paths.Add(branch);
-                        publish(current => current with { Roots = WithInserted(current.Roots, branch) });
+                        await publish(current => current with { Roots = WithInserted(current.Roots, branch) });
                     }
                 }
             }
@@ -306,7 +307,7 @@ internal sealed class ServerProjectFiles
             if (!accepted) continue;
             recursive.Add(node.Path);
             paths.Add(node);
-            publish(current => current with { Roots = WithInserted(current.Roots, node) });
+            await publish(current => current with { Roots = WithInserted(current.Roots, node) });
         }
         var queue = new Queue<(ProjectFileNode Node, bool Scan, int Offset)>(paths.Select(node => (node, recursive.Contains(node.Path!), 0)));
         var visited = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -333,23 +334,26 @@ internal sealed class ServerProjectFiles
                         Cleanup = measured.Cleanup != ProjectFileCleanup.None ? measured.Cleanup : request.Node.Cleanup,
                         CleanupRule = measured.CleanupRule.Length > 0 ? measured.CleanupRule : request.Node.CleanupRule,
                         RetentionRoot = measured.RetentionRoot, RetentionTimestamp = measured.RetentionTimestamp };
-                    publish(current => current with { Roots = Replace(current.Roots, node) });
+                    var children = new List<ProjectFileNode>();
                     foreach (var child in measured.Children)
                     {
                         if (child.Path is null || child.Path.Contains("/../", StringComparison.Ordinal)
                             || child.Path[..child.Path.LastIndexOf('/')] != request.Node.Path) continue;
-                        var owned = child with { Owner = request.Node.Owner };
-                        publish(current => current with { Roots = WithInserted(current.Roots, owned) });
+                        var owned = child with { Owner = request.Node.Owner,
+                            Measurement = child.Kind == ProjectFileKind.Directory && child.Measurement == ProjectFileMeasurement.Complete
+                                ? ProjectFileMeasurement.Pending : child.Measurement };
+                        children.Add(owned);
                         if (child.Kind == ProjectFileKind.Directory && child.Measurement != ProjectFileMeasurement.Unavailable)
                             queue.Enqueue((owned, true, 0));
                     }
+                    await publish(current => current with { Roots = MergePacket(current.Roots, node, children) });
                 }
                 if (response.NextOffset is { } next && next > request.Offset) queue.Enqueue((request.Node, request.Scan, next));
             }
             catch (IOException)
             {
                 var unavailable = request.Node with { Measurement = ProjectFileMeasurement.Unavailable };
-                publish(current => current with { Roots = Replace(current.Roots, unavailable) });
+                await publish(current => current with { Roots = Replace(current.Roots, unavailable) });
             }
         }
     }
@@ -371,6 +375,25 @@ internal sealed class ServerProjectFiles
     { Measurement = node.Measurement == ProjectFileMeasurement.Pending ? ProjectFileMeasurement.Unavailable : node.Measurement, Children = Finish(node.Children) }).ToArray();
     private static IReadOnlyList<ProjectFileNode> Replace(IReadOnlyList<ProjectFileNode> nodes, ProjectFileNode value) => nodes.Select(node =>
         node.Path == value.Path ? value with { Children = node.Children } : node with { Children = Replace(node.Children, value) }).ToArray();
+    private static IReadOnlyList<ProjectFileNode> MergePacket(IReadOnlyList<ProjectFileNode> nodes, ProjectFileNode value, IReadOnlyList<ProjectFileNode> children) =>
+        nodes.Select(node =>
+        {
+            if (node.Path == value.Path)
+            {
+                var additions = children.Where(child => child.Path is not null).ToDictionary(child => child.Path!, StringComparer.Ordinal);
+                var existing = node.Children.Select(previous => previous.Path is not null && additions.Remove(previous.Path, out var updated)
+                    ? updated with
+                    {
+                        Children = previous.Children, Owner = previous.Owner ?? updated.Owner,
+                        Description = previous.Description.Length > 0 ? previous.Description : updated.Description,
+                        Cleanup = previous.Cleanup != ProjectFileCleanup.None ? previous.Cleanup : updated.Cleanup,
+                        CleanupRule = previous.CleanupRule.Length > 0 ? previous.CleanupRule : updated.CleanupRule
+                    } : previous).ToArray();
+                return value with { Children = existing.Concat(additions.Values).ToArray() };
+            }
+            if (node.Path is not null && !value.Path!.StartsWith(node.Path.TrimEnd('/') + "/", StringComparison.Ordinal)) return node;
+            return node with { Children = MergePacket(node.Children, value, children) };
+        }).ToArray();
     private static IReadOnlyList<ProjectFileNode> WithInserted(IReadOnlyList<ProjectFileNode> roots, ProjectFileNode value)
     {
         var copy = roots.ToList();

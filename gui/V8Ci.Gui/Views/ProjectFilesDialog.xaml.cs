@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using V8Ci.Gui.ProjectFiles;
 
 namespace V8Ci.Gui.Views;
@@ -38,18 +39,26 @@ public partial class ProjectFilesDialog : Window
     {
         if (started || stop.IsCancellationRequested) return;
         started = true;
+        var dirty = false;
+        var first = true;
+        var refresh = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
+        refresh.Tick += (_, _) => { if (dirty && !stop.IsCancellationRequested) { dirty = false; Render(); } };
+        refresh.Start();
         try
         {
             await foreach (var update in read(stop.Token))
             {
                 if (stop.IsCancellationRequested) break;
                 snapshot = update;
-                Render();
+                dirty = true;
+                if (first) { first = false; dirty = false; Render(); }
             }
+            if (dirty && !stop.IsCancellationRequested) { dirty = false; Render(); }
         }
         catch (OperationCanceledException) { }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         { if (!stop.IsCancellationRequested) NoticeLabel.Text = "Часть данных недоступна. Закройте и снова откройте окно для повторной проверки."; }
+        finally { refresh.Stop(); }
     }
 
     private void FilterChanged(object sender, RoutedEventArgs e)
@@ -59,11 +68,39 @@ public partial class ProjectFilesDialog : Window
     {
         var view = ProjectFilesTree.Build(snapshot, OtherProjects.IsChecked == true);
         var visible = ProjectFilesTree.Filter(view.Roots, SearchBox.Text);
+        var selected = FilesTree.SelectedItem as ProjectFileNode;
+        var hadFocus = FilesTree.IsKeyboardFocusWithin;
         FilesTree.ItemsSource = visible;
+        if (selected is not null)
+        {
+            FilesTree.UpdateLayout();
+            RestoreSelection(FilesTree, selected, hadFocus);
+        }
         TotalLabel.Text = "Суммарный размер файлов · " + ProjectFilesTree.FormatMeasurement(view.TotalBytes, view.Measurement);
         CleanupItems.ItemsSource = snapshot.CleanupRules;
         ContentsLegendLabel.Text = "Отдельные файлы внутри папки" + (snapshot.CleanupRules.Any(rule => rule.StartsWith("4.", StringComparison.Ordinal)) ? ", например system/" : "");
         NoticeLabel.Text = snapshot.Notice;
+    }
+
+    private static bool SameRow(ProjectFileNode first, ProjectFileNode second) => first.Path == second.Path
+        && first.Kind == second.Kind && first.Owner == second.Owner && first.Name == second.Name;
+
+    private static bool ContainsRow(ProjectFileNode branch, ProjectFileNode target) =>
+        SameRow(branch, target) || branch.Children.Any(child => ContainsRow(child, target));
+
+    private static void RestoreSelection(ItemsControl parent, ProjectFileNode selected, bool focus)
+    {
+        foreach (var node in parent.Items.OfType<ProjectFileNode>())
+        {
+            if (!ContainsRow(node, selected) || parent.ItemContainerGenerator.ContainerFromItem(node) is not TreeViewItem container) continue;
+            if (SameRow(node, selected))
+            {
+                container.IsSelected = true;
+                if (focus) container.Focus();
+                return;
+            }
+            RestoreSelection(container, selected, focus);
+        }
     }
 
     private void RestoreExpansion(object sender, RoutedEventArgs e)

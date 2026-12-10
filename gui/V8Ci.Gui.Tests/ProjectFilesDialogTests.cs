@@ -63,6 +63,26 @@ public sealed class ProjectFilesDialogTests
     });
 
     [Fact]
+    public Task BackgroundMetadataUpdatePreservesSelectedKeyboardRow() => Sta.RunAsync(async () =>
+    {
+        var release=new TaskCompletionSource();
+        async IAsyncEnumerable<ProjectFilesSnapshot> Update([EnumeratorCancellation] CancellationToken ct)
+        { await release.Task; yield return Snapshot with{Notice="updated"}; }
+        var dialog=new ProjectFilesDialog("Менеджер файлов на сервере по проекту","project",Snapshot,Update)
+        {Left=-20000,Top=-20000,ShowInTaskbar=false,ShowActivated=false};
+        try
+        {
+            var load=dialog.LoadSnapshotAsync();dialog.Show();dialog.UpdateLayout();
+            var tree=(TreeView)dialog.FindName("FilesTree");
+            var parent=(TreeViewItem)tree.ItemContainerGenerator.ContainerFromIndex(0);
+            var row=(TreeViewItem)parent.ItemContainerGenerator.ContainerFromIndex(0);row.IsSelected=true;
+            release.SetResult();await load;dialog.UpdateLayout();
+            Assert.Equal("/srv/file",(tree.SelectedItem as ProjectFileNode)?.Path);
+        }
+        finally{dialog.Close();}
+    });
+
+    [Fact]
     public Task CardEntryButtonsUseApprovedLocationsAndFullLabels() => Sta.RunAsync(async () =>
     {
         var root = Directory.CreateTempSubdirectory("project-files-card-").FullName;

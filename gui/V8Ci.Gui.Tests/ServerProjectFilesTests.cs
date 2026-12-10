@@ -435,6 +435,28 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.True(process.ExitCode==0,await error+await output);
     }
 
+    [Fact]
+    public async Task MetadataPacketPublishesItsChildrenTogether()
+    {
+        var path="/srv/v8-ci/inputs/software";
+        var children=Enumerable.Range(0,128).Select(index=>new ProjectFileNode("batch-"+index,path+"/batch-"+index,ProjectFileKind.File)
+            {Bytes=1,Measurement=ProjectFileMeasurement.Complete}).ToArray();
+        var ssh=new FakeSsh((command,_)=>
+        {
+            if(!command.StartsWith("# v8-ci-project-files-read\n",StringComparison.Ordinal))throw new IOException();
+            using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            if(json.RootElement.GetProperty("Mode").GetString()=="discover")return Task.FromResult(new ServerCommandResult(0,"{\"Nodes\":[],\"NextOffset\":null}",""));
+            if(json.RootElement.GetProperty("Path").GetString()!=path)throw new IOException();
+            var node=new ProjectFileNode("software",path,ProjectFileKind.Directory){Children=children,Measurement=ProjectFileMeasurement.Complete};
+            return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{Nodes=new[]{node},NextOffset=(int?)null}),""));
+        });
+        await foreach(var snapshot in new ServerProjectFiles(Profile,Project,ssh).ReadAsync(default))
+        {
+            var found=Flatten(snapshot.Roots).Count(node=>node.Name.StartsWith("batch-",StringComparison.Ordinal));
+            Assert.True(found is 0 or 128,"One SSH packet was split across "+found+" visible rows");
+        }
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 
