@@ -7,6 +7,7 @@ internal sealed record ProjectImageBinding(string Reference, string Id, bool Wor
 
 internal static class ProjectFilesImages
 {
+    internal const string MetadataFormat = """{"Id":{{json .Id}},"Size":{{json .Size}},"Created":{{json .Created}},"Metadata":{{json .Metadata}},"RepoTags":{{json .RepoTags}},"RepoDigests":{{json .RepoDigests}},"Config":{"Labels":{"v8-ci.project":{{if .Config}}{{json (index .Config.Labels "v8-ci.project")}}{{else}}null{{end}}}}}""";
     internal static IReadOnlyList<ProjectFileNode> Read(string json, string current,
         IReadOnlyDictionary<string, IReadOnlyList<ProjectImageBinding>> bindings,
         IReadOnlyDictionary<string, string> labels, IReadOnlyList<string> sharedIds)

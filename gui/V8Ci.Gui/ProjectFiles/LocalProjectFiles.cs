@@ -20,19 +20,22 @@ internal sealed class LocalProjectFiles
     private readonly string userRoot;
     private readonly string[] distributionRoots;
     private readonly Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages;
+    private readonly Func<Action<ProjectFileNode>, CancellationToken, Task>? readImageProgress;
     private readonly TimeSpan timeout;
     private readonly Func<string, IEnumerable<string>> enumerate;
 
     internal LocalProjectFiles(LocalProjectFilesProject current, IReadOnlyList<LocalProjectFilesProject> others,
         string userRoot, IReadOnlyList<string> distributionRoots,
         Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages = null, TimeSpan? timeout = null,
-        Func<string, IEnumerable<string>>? enumerate = null)
+        Func<string, IEnumerable<string>>? enumerate = null,
+        Func<Action<ProjectFileNode>, CancellationToken, Task>? readImageProgress = null)
     {
         this.current = current;
         projects = new[] { current }.Concat(others.Where(other => other.Project.Id != current.Project.Id)).ToArray();
         this.userRoot = Path.GetFullPath(userRoot);
         this.distributionRoots = distributionRoots.Where(path => !string.IsNullOrWhiteSpace(path)).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         this.readImages = readImages;
+        this.readImageProgress = readImageProgress;
         this.timeout = timeout ?? TimeSpan.FromSeconds(45);
         this.enumerate = enumerate ?? Directory.EnumerateFileSystemEntries;
     }
@@ -100,6 +103,12 @@ internal sealed class LocalProjectFiles
         }, stop.Token));
         var images = Run(async () =>
         {
+            if (readImageProgress is not null)
+            {
+                await readImageProgress(group => channel.Writer.TryWrite(value => value with
+                { Roots = value.Roots.Select(node => node.Kind == ProjectFileKind.Images ? group : node).ToArray() }), stop.Token).ConfigureAwait(false);
+                return;
+            }
             if (readImages is null) return;
             var result = await readImages(stop.Token).WaitAsync(stop.Token).ConfigureAwait(false);
             channel.Writer.TryWrite(value => value with { Roots = value.Roots.Select(node => node.Kind == ProjectFileKind.Images
@@ -353,10 +362,11 @@ internal sealed class LocalProjectFiles
 
     internal static async Task<IReadOnlyList<ProjectFileNode>> ReadImagesAsync(string executable, OperationSnapshot operation,
         LocalDesktopInfo desktop, IReadOnlyList<LocalProjectFilesProject> projects, string current,
-        LocalImageSettingsStore store, CancellationToken ct)
+        LocalImageSettingsStore store, CancellationToken ct, Action<ProjectFileNode>? progress = null,
+        IReadOnlyDictionary<string,string>? probeEnvironment = null)
     {
-        var client = new DockerClient(executable, operation);
-        var runtime = new DockerRuntime(executable);
+        var client = new DockerClient(executable, operation, probeEnvironment);
+        var runtime = new DockerRuntime(executable, probeEnvironment);
         async Task Verify()
         {
             var identity = await client.InspectContextAsync(desktop.Identity.Context, ct).ConfigureAwait(false);
@@ -384,24 +394,53 @@ internal sealed class LocalProjectFiles
         var labels = labelOwners.Where(pair => pair.Value.Count == 1).ToDictionary(pair => pair.Key, pair => pair.Value.Single());
         var listed = await client.ListImageReferencesAsync(desktop.Identity.Context, ct).ConfigureAwait(false);
         var rows = new List<JsonObject>();
+        var scannerReferences = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var project in projects)
+        {
+            var config = ReadYaml(project.ConfigurationPath);
+            foreach (var section in new[] { config }.Concat(Find(config, "profiles") is YamlMappingNode profiles ? profiles.Children.Values : []))
+                if (Scalar(section, "sonar", "scanner", "image") is { Length: > 0 } reference && !reference.Contains("${", StringComparison.Ordinal))
+                    scannerReferences.Add(reference);
+        }
+        var partial = false;
+        var result = new List<ProjectFileNode>();
+        var working = store.Read(new(current, projects.First(project => project.Project.Id == current).ConfigurationPath))?.WorkingImage;
+        void Publish(ProjectFileMeasurement measurement)
+        {
+            progress?.Invoke(new("Образы", null, ProjectFileKind.Images)
+            {
+                Children = result.ToArray(), Measurement = measurement,
+                Description = working is null ? "Рабочий образ проекта не выбран"
+                    : result.Any(node => node.IsWorkingImage) ? ""
+                    : measurement == ProjectFileMeasurement.Pending ? "Проверяем рабочий образ проекта"
+                    : "Выбранный рабочий образ отсутствует или недоступен"
+            });
+        }
+        Publish(ProjectFileMeasurement.Pending);
         foreach (var image in listed.GroupBy(image => image.Id, StringComparer.Ordinal))
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
                 var text = await runtime.ProbeAsync(operation,
-                    ["--context", desktop.Identity.Context, "image", "inspect", image.Key, "--format", LocalImageCatalog.MetadataFormat], ct).ConfigureAwait(false);
+                    ["--context", desktop.Identity.Context, "image", "inspect", image.Key, "--format", ProjectFilesImages.MetadataFormat], ct).ConfigureAwait(false);
                 var row = JsonNode.Parse(text)?.AsObject() ?? throw new JsonException();
-                if (row["Id"]?.GetValue<string>() != image.Key) continue;
-                row["RepoTags"] = new JsonArray(image.Where(item => item.Reference != item.Id).Select(item => (JsonNode?)JsonValue.Create(item.Reference)).ToArray());
-                row["Config"] = new JsonObject { ["Labels"] = row["Labels"]?.DeepClone() };
+                if (row["Id"]?.GetValue<string>() != image.Key) throw new IOException("Идентичность образа изменилась");
+                await Verify().ConfigureAwait(false);
                 rows.Add(row);
+                var tags = row["RepoTags"]?.AsArray().Select(value => value?.GetValue<string>()).OfType<string>() ?? [];
+                var digests = row["RepoDigests"]?.AsArray().Select(value => value?.GetValue<string>()).OfType<string>() ?? [];
+                var scanner = tags.Concat(digests).Any(scannerReferences.Contains);
+                var nodes = ProjectFilesImages.Read("[" + row.ToJsonString() + "]", current, bindings, labels, scanner ? [image.Key] : []);
+                result.AddRange(nodes.Select(node => node.Owner is null && scanner
+                    ? node with { Description = "SonarScanner · проверяется и обновляется при обновлении CI-образа" } : node));
+                Publish(ProjectFileMeasurement.Pending);
             }
-            catch (Exception error) when (error is IOException or JsonException or InvalidOperationException) { }
+            catch (Exception error) when (error is IOException or JsonException or InvalidOperationException or TimeoutException)
+            { partial = true; }
         }
         await Verify().ConfigureAwait(false);
-        var scannerUsed = projects.Any(project => Find(ReadYaml(project.ConfigurationPath), "sonar") is not null);
-        var scannerIds = rows.Where(row => scannerUsed && row["RepoTags"]?.AsArray().Any(tag => tag?.GetValue<string>() == SonarScannerDownload.Reference) == true)
-            .Select(row => row["Id"]!.GetValue<string>()).ToArray();
-        return ProjectFilesImages.Read(JsonSerializer.Serialize(rows), current, bindings, labels, scannerIds);
+        Publish(partial ? ProjectFileMeasurement.Partial : ProjectFileMeasurement.Complete);
+        return result;
     }
 }

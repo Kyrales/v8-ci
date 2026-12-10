@@ -72,12 +72,12 @@ public partial class ServersView
         var directories = profiles.Select(profile => profile.ImageFilesDirectory).Where(path => path.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var desktop = localDesktop;
         var store = Shell.LocalImages;
-        async Task<IReadOnlyList<ProjectFileNode>> Images(CancellationToken ct)
+        async Task Images(Action<ProjectFileNode> progress, CancellationToken ct)
         {
             if (desktop is null) throw new IOException("Docker Desktop недоступен");
-            return await LocalProjectFiles.ReadImagesAsync(DockerExecutable(), LocalOwner(documents), desktop, all, documents.Project.Id, store, ct);
+            await LocalProjectFiles.ReadImagesAsync(DockerExecutable(), LocalOwner(documents), desktop, all, documents.Project.Id, store, ct, progress);
         }
-        var source = new LocalProjectFiles(current, others, UserStorage.Root, directories, Images);
+        var source = new LocalProjectFiles(current, others, UserStorage.Root, directories, readImageProgress: Images);
         OpenProjectFilesDialog("Менеджер файлов на текущем ПК по проекту", "Текущий ПК     Проект · " + documents.Project.Name,
             documents, source.KnownPaths(), source.ReadAsync, ConnectionToken);
     }

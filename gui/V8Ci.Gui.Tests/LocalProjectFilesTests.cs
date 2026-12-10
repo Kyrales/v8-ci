@@ -1,4 +1,8 @@
 using System.IO;
+using System.Text.Json.Nodes;
+using V8Ci.Gui.Docker;
+using V8Ci.Gui.Execution;
+using V8Ci.Gui.Servers;
 using V8Ci.Gui.ProjectFiles;
 using V8Ci.Gui.Projects;
 
@@ -162,6 +166,57 @@ public sealed class LocalProjectFilesTests : IDisposable
         Assert.Single(nodes,node=>node.Path==build);
         var component=Assert.Single(nodes,node=>node.Name=="01_AstraLinux");
         Assert.Equal(configured?ProjectFileCleanup.Contents:ProjectFileCleanup.None,component.Cleanup);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LocalImageMetadataUsesActualTagsAndReportsFailedRowsAsPartial(bool failure)
+    {
+        Write("repo/v8ci.yaml","project: v8project.yaml\n");
+        var id="sha256:"+new string('a',64);var badId="sha256:"+new string('b',64);
+        var state=Write("docker-state.json",new JsonObject{["components"]=true,["context"]="desktop-linux",["endpoint"]="npipe:////./pipe/dockerDesktopLinuxEngine",
+            ["targetReference"]="repo:old",["candidateId"]=id,["scenario"]="success",["metadataFailId"]=failure?badId:null,
+            ["images"]=new JsonArray(new JsonObject{["reference"]="repo:old",["id"]=id,["size"]=100,["labels"]=new JsonObject(),
+                ["metadataTags"]=new JsonArray("repo:actual")},new JsonObject{["reference"]="repo:second",["id"]=badId,["size"]=200,["labels"]=new JsonObject()})}.ToJsonString());
+        var probe=new Dictionary<string,string>{["V8CI_TEST_DOCKER_STATE"]=state};
+        var executable=Path.Combine(AppContext.BaseDirectory,"TestProcess","V8Ci.Gui.TestProcess.exe");
+        var project=ProjectCatalog.Resolve(Path.Combine(root,"repo"));
+        var owner=new OperationSnapshot(Guid.NewGuid(),project,OperationKind.Plan,executable,[],project.RepositoryPath,probe,[]);
+        using var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        var desktop=await new LocalDesktop(executable,registry,probe).ProbeAsync(owner,default);
+        var store=new LocalImageSettingsStore(Path.Combine(root,"settings"));
+        await store.SaveAsync(new(project.Id,Path.Combine(project.RepositoryPath,"v8ci.yaml")),new(new(),
+            [new(null,new("repo:old",id,100,"desktop-linux",desktop.Identity.Endpoint,desktop.Identity.Fingerprint),desktop.EngineId),
+             new("second",new("repo:second",badId,200,"desktop-linux",desktop.Identity.Endpoint,desktop.Identity.Fingerprint),desktop.EngineId)]),default);
+        var updates=new List<ProjectFileNode>();
+        var rows=await LocalProjectFiles.ReadImagesAsync(executable,owner,desktop,[new(project,Path.Combine(project.RepositoryPath,"v8ci.yaml"))],project.Id,store,
+            default,progress:updates.Add,probeEnvironment:probe);
+        Assert.Contains(rows,node=>node.Path=="repo:actual");
+        Assert.DoesNotContain(rows,node=>node.Path=="repo:old");
+        Assert.Equal(failure?ProjectFileMeasurement.Partial:ProjectFileMeasurement.Complete,updates[^1].Measurement);
+        Assert.Contains(updates,node=>node.Children.Any(child=>child.Path=="repo:actual"));
+        Assert.Empty(registry.Records);
+    }
+
+    [Fact]
+    public async Task ScannerImageFollowsTheConfiguredReference()
+    {
+        var config=Write("repo/v8ci.yaml","sonar:\n  scanner:\n    image: sonarsource/sonar-scanner-cli:fixed\n");
+        var id="sha256:"+new string('a',64);var second="sha256:"+new string('b',64);
+        var state=Write("scanner-state.json",new JsonObject{["components"]=true,["context"]="desktop-linux",["endpoint"]="npipe:////./pipe/dockerDesktopLinuxEngine",
+            ["targetReference"]="unused:tag",["candidateId"]=id,["scenario"]="success",["images"]=new JsonArray(
+                new JsonObject{["reference"]="sonarsource/sonar-scanner-cli:latest",["id"]=id,["size"]=100,["labels"]=new JsonObject()},
+                new JsonObject{["reference"]="sonarsource/sonar-scanner-cli:fixed",["id"]=second,["size"]=200,["labels"]=new JsonObject()})}.ToJsonString());
+        var probe=new Dictionary<string,string>{["V8CI_TEST_DOCKER_STATE"]=state};
+        var executable=Path.Combine(AppContext.BaseDirectory,"TestProcess","V8Ci.Gui.TestProcess.exe");
+        var project=ProjectCatalog.Resolve(Path.Combine(root,"repo"));
+        var owner=new OperationSnapshot(Guid.NewGuid(),project,OperationKind.Plan,executable,[],project.RepositoryPath,probe,[]);
+        using var registry=new OperationRegistry(Path.Combine(root,"operations"));
+        var desktop=await new LocalDesktop(executable,registry,probe).ProbeAsync(owner,default);
+        var rows=await LocalProjectFiles.ReadImagesAsync(executable,owner,desktop,[new(project,config)],project.Id,new(Path.Combine(root,"settings")),default,probeEnvironment:probe);
+        Assert.Contains(rows,node=>node.Path=="sonarsource/sonar-scanner-cli:fixed"&&node.Owner is null);
+        Assert.DoesNotContain(rows,node=>node.Path=="sonarsource/sonar-scanner-cli:latest");
     }
 
     public void Dispose() => Directory.Delete(root, true);
