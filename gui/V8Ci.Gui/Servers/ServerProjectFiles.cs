@@ -100,15 +100,6 @@ internal sealed class ServerProjectFiles
                 if (inputs.RunnerServerPath is { } runner) Add(runner, "Дистрибутив запуска");
             }
         }
-        if (profile.ImageInputs?.Base.ExistingServerPath is null)
-        {
-            var unknown = new ProjectFileNode("База проекта", null, ProjectFileKind.File)
-            { Owner = owner, Description = "База для сборки образа", Measurement = ProjectFileMeasurement.Unknown };
-            ProjectFileNode AddUnknown(ProjectFileNode node) => node.Path == StorageRoot + "/inputs"
-                ? node with { Children = node.Children.Append(unknown).ToArray() }
-                : node with { Children = node.Children.Select(AddUnknown).ToArray() };
-            roots = roots.Select(AddUnknown).ToList();
-        }
         roots.Add(new("Образы", null, ProjectFileKind.Images) { Description = WorkingReference is null ? "Рабочий образ проекта не выбран" : "Проверяем рабочий образ проекта" });
         return knownLayout = new(owner, roots) { CleanupRules = Rules() };
     }

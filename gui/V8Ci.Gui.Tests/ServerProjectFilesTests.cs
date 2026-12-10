@@ -228,11 +228,11 @@ public sealed class ServerProjectFilesTests
     }
 
     [Fact]
-    public void MissingBaseBindingHasExplicitUnknownNonCopyableRow()
+    public void MissingBaseBindingDoesNotCreateSyntheticFileRow()
     {
         var source=new ServerProjectFiles(Profile,Project,new FakeSsh((_,_)=>throw new IOException()));
-        Assert.Contains(Flatten(source.KnownPaths().Roots),node=>node.Description=="База для сборки образа"
-            &&node.Measurement==ProjectFileMeasurement.Unknown&&node.CopyValue is null);
+        Assert.DoesNotContain(Flatten(source.KnownPaths().Roots),node=>node.Name=="База проекта"
+            || node.Kind==ProjectFileKind.File&&node.Path is null);
     }
 
     [Fact]
