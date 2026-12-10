@@ -24,8 +24,19 @@ public sealed record ProjectFileNode(string Name, string? Path, ProjectFileKind 
     public string CleanupRule { get; init; } = "";
     public string? RetentionRoot { get; init; }
     public string? CopyValue => Path;
+    public string DescriptionSuffix => Kind == ProjectFileKind.Images && Measurement != ProjectFileMeasurement.Complete
+        ? Measurement == ProjectFileMeasurement.Pending ? " · Проверяем…" : " · Часть сведений недоступна"
+        : Description.Length == 0 ? "" : " · " + Description;
+    public string OtherProjectText => IsOtherProject ? " · Другой проект" : "";
+    public string CleanupAccessibleLabel => Cleanup switch
+    {
+        ProjectFileCleanup.Directory => "Папка целиком. " + CleanupRule,
+        ProjectFileCleanup.Contents => "Отдельные файлы внутри папки. " + CleanupRule,
+        ProjectFileCleanup.File => "Этот файл. " + CleanupRule, _ => "Автоочистка не подтверждена"
+    };
+    public string AccessibleLabel => Name + DescriptionSuffix + OtherProjectText + ". " + CleanupAccessibleLabel;
     public string SizeText => Kind == ProjectFileKind.Images ? "" : ProjectFilesTree.FormatMeasurement(Bytes, Measurement);
-    public string DateText => Modified?.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.GetCultureInfo("ru-RU"))
+    public string DateText => Kind == ProjectFileKind.Images ? "" : Modified?.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.GetCultureInfo("ru-RU"))
         ?? (Measurement == ProjectFileMeasurement.Pending ? "Проверяем…" : "—");
 }
 

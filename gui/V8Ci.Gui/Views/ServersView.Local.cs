@@ -54,6 +54,7 @@ public partial class ServersView
                     Shell.Run?.ImageSelectionChanged();ShowResult("Предыдущий образ выбран для CI.");await ShowLocalCardAsync(ct);
                 },preferences.PendingApply is null&&Shell.Operations.CanUseProject(documents.Project)));
             ContentPanel.Children.Add(Row("Рабочий CI-образ", binding?.Image.Reference ?? (string.IsNullOrWhiteSpace(configuredImage)?"Образ для запуска не выбран":configuredImage), actions.ToArray()));
+            ContentPanel.Children.Add(ProjectFilesButton(true, OpenLocalProjectFiles));
             if (preferences.PendingApply is not null)
                 ContentPanel.Children.Add(Row("Незавершённое применение образа", "Проверьте состояние прежней операции перед новым запуском.", Button("Проверить результат", async () =>
                 {
