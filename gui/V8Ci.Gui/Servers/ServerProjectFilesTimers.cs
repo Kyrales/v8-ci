@@ -24,6 +24,8 @@ internal static class ServerProjectFilesTimers
         var timers = JsonSerializer.Deserialize<Timer[]>(result.Output) ?? [];
         var descriptions = new List<string>();
         var confirmed = new List<string>();
+        var ciConfirmed = false;
+        var sshConfirmed = false;
         foreach (var timer in timers)
         {
             if (!timer.Active || string.IsNullOrWhiteSpace(timer.Calendar) || string.IsNullOrWhiteSpace(timer.Next)) continue;
@@ -33,10 +35,12 @@ internal static class ServerProjectFilesTimers
             else roots = PolicyRoots(timer.Policy, timer.RootId);
             if (roots.Length == 0) continue;
             confirmed.AddRange(roots);
+            if (timer.Root is null) ciConfirmed = true; else sshConfirmed = true;
             descriptions.Add($"{(timer.Root is null ? "CI" : "SSH")}. Срок хранения {timer.Retention}. Расписание {timer.Calendar}. {(timer.Timezone is { Length: > 0 } zone ? "Часовой пояс сервера " + zone + ". " : "")}Следующий запуск {timer.Next}. Каталоги {string.Join(", ", roots)}.");
         }
-        return new("1. Автоматически очищать старые данные v8-ci. " + (descriptions.Count > 0
-            ? string.Join(" ", descriptions) : "Расписание недоступно"), confirmed.Distinct(StringComparer.Ordinal).ToArray());
+        if (!ciConfirmed) descriptions.Add("CI. Расписание недоступно.");
+        if (!sshConfirmed) descriptions.Add("SSH. Расписание недоступно.");
+        return new("1. Автоматически очищать старые данные v8-ci. " + string.Join(" ", descriptions), confirmed.Distinct(StringComparer.Ordinal).ToArray());
     }
 
     internal static string[] PolicyRoots(string? text, string? rootId = null)

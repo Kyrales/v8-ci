@@ -240,6 +240,48 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.Contains(Flatten(currentView.Roots),node=>node.Path=="/srv/v8-ci/inputs/alternate/base.dt"&&!node.IsOtherProject);
     }
 
+    [Fact]
+    [Trait("Category","Workstation")]
+    public async Task ActualTimerScriptAcceptsInstalledMultiRootOneshotWithoutExecutingIt()
+    {
+        var source=V8Ci.Gui.Docker.DockerRecipeTemplate.Render("project-files-timers.py",new Dictionary<string,string>(),false);
+        var harness="source="+JsonSerializer.Serialize(source)+"\n"+"""
+import base64,contextlib,io,json,pathlib,subprocess,sys,tempfile,types
+with tempfile.TemporaryDirectory() as temp:
+ policy=pathlib.Path(temp)/'policy.yaml';policy.write_text('continuation:\n  managed_state_roots:\n    first: /data/first\n    second: /data/second\n')
+ service='[Service]\nType=oneshot\n'+''.join('ExecStart="/usr/local/bin/v8-ci" "--policy" "'+str(policy)+'" "clean" "--older-than" "72h" "--root-id" "'+name+'"\n' for name in ['first','second'])
+ calls=[]
+ def run(args,**kwargs):
+  calls.append(args)
+  assert args[0] in ['systemctl','timedatectl'],args
+  if args[0]=='timedatectl': output='Europe/Moscow'
+  elif 'list-unit-files' in args: output='v8-ci-clean.timer enabled enabled'
+  elif '--property=Triggers' in args: output='v8-ci-clean.service'
+  elif 'is-enabled' in args: output='enabled'
+  elif 'is-active' in args: output='active'
+  elif '--property=NextElapseUSecRealtime' in args: output='Fri 2026-12-11 06:00:00 MSK'
+  elif 'cat' in args: output=service if args[2].endswith('.service') else '[Timer]\nOnCalendar=*-*-* 06,18:00:00 Europe/Moscow\n'
+  else: raise AssertionError(args)
+  return types.SimpleNamespace(returncode=0,stdout=output,stderr='')
+ subprocess.run=run
+ payload=dict(BinaryPath='/usr/local/bin/v8-ci',PolicyPath=str(policy),StateRoot='/srv/v8-ci',Sweep='unused')
+ sys.argv=['probe',base64.b64encode(json.dumps(payload).encode()).decode()]
+ output=io.StringIO()
+ with contextlib.redirect_stdout(output):exec(source,{'__name__':'__main__'})
+ rows=json.loads(output.getvalue())
+ assert len(rows)==2,rows
+ assert {row['RootId'] for row in rows}=={'first','second'}
+ assert all(row['Calendar']=='*-*-* 06,18:00:00 Europe/Moscow' and row['Retention']=='72h' for row in rows)
+ print('multi-root timer inspected without running cleanup')
+""";
+        using var process=Process.Start(new ProcessStartInfo("wsl.exe","-d Ubuntu --exec python3 -")
+        {RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,UseShellExecute=false,CreateNoWindow=true})!;
+        var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(harness);process.StandardInput.Close();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(process.ExitCode==0,await error+await output);
+    }
+
     private static IEnumerable<ProjectFileNode> Flatten(IEnumerable<ProjectFileNode> roots) =>
         roots.SelectMany(node => new[] { node }.Concat(Flatten(node.Children)));
 
