@@ -40,6 +40,25 @@ public sealed class ProjectFilesTreeTests
         Assert.Equal(9_000_000, tree.Roots[0].Bytes);
     }
 
+    [Theory]
+    [InlineData("/srv/run", "/srv/run-backup")]
+    [InlineData("C:\\data\\run", "C:\\data\\run-backup")]
+    public void SiblingWithSharedNamePrefixDoesNotCauseDescendantToBeCountedTwice(string path, string siblingPath)
+    {
+        var folder = new ProjectFileNode("run", path, ProjectFileKind.Directory)
+        { Bytes = 100, HasDirectMeasurement = true, Measurement = ProjectFileMeasurement.Complete };
+        var sibling = folder with { Name = "run-backup", Path = siblingPath, Bytes = 30 };
+        var alias = File(path + "/file", 20);
+        var parent = new ProjectFileNode("parent", null, ProjectFileKind.Group)
+        { Children = [folder, alias, sibling], Measurement = ProjectFileMeasurement.Complete };
+
+        var tree = ProjectFilesTree.Build(new("current", [parent]), false);
+
+        Assert.Equal(130, tree.TotalBytes);
+        Assert.Equal(130, tree.Roots[0].Bytes);
+        Assert.Equal(ProjectFileMeasurement.Complete, tree.Measurement);
+    }
+
     [Fact]
     public void PartialMeasurementRetainsKnownLowerBoundAndMissingIsNotZero()
     {

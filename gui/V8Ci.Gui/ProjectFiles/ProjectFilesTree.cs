@@ -100,10 +100,10 @@ public static class ProjectFilesTree
         var selected = measurements.Where(node => node.Path is null).ToList();
         string? previous = null;
         string? coveredPrefix = null;
-        // Lexical order places a directory before its descendants. One covering prefix
-        // replaces the quadratic pairwise comparison for large build/run directories.
+        // Sort separators before filename characters to keep each subtree contiguous,
+        // including when a sibling shares the directory's name prefix (run-backup).
         foreach (var entry in measurements.Where(node => node.Path is not null)
-            .Select(node => (Node: node, Key: PathKey(node.Path!))).OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .Select(node => (Node: node, Key: PathKey(node.Path!))).OrderBy(entry => entry.Key.Replace('/', '\0'), StringComparer.Ordinal)
             .ThenByDescending(entry => entry.Node.Measurement == ProjectFileMeasurement.Complete && entry.Node.Bytes.HasValue)
             .ThenByDescending(entry => entry.Node.HasDirectMeasurement))
         {

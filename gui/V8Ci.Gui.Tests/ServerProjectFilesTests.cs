@@ -440,6 +440,51 @@ with tempfile.TemporaryDirectory() as temp:
     }
 
     [Fact]
+    public async Task FailedNextMetadataPagePreservesKnownFilesAndIncompleteSize()
+    {
+        const string path = "/srv/v8-ci/inputs/software";
+        var nextPageRequested = false;
+        var ssh = new FakeSsh((command, _) =>
+        {
+            if (!command.Contains("project-files-read")) throw new IOException();
+            var encoded = command.Split('\n')[1].Split(' ').Last().Trim('\'');
+            using var payload = JsonDocument.Parse(Convert.FromBase64String(encoded));
+            var data = payload.RootElement;
+            if (data.GetProperty("Mode").GetString() == "discover")
+                return Task.FromResult(new ServerCommandResult(0, "{\"Nodes\":[],\"NextOffset\":null}", ""));
+            var requestedPath = data.GetProperty("Path").GetString()!;
+            var paged = requestedPath == path && data.GetProperty("Scan").GetBoolean();
+            if (paged && data.GetProperty("Offset").GetInt32() > 0)
+            {
+                nextPageRequested = true;
+                throw new IOException("SSH connection lost on next page");
+            }
+            var node = new ProjectFileNode(requestedPath.Split('/').Last(), requestedPath, ProjectFileKind.Directory)
+            { Measurement = ProjectFileMeasurement.Complete };
+            if (paged) node = node with
+            {
+                Children = [new("known.run", path + "/known.run", ProjectFileKind.File)
+                { Bytes = 200, Measurement = ProjectFileMeasurement.Complete }]
+            };
+            return Task.FromResult(new ServerCommandResult(0,
+                JsonSerializer.Serialize(new { Nodes = new[] { node }, NextOffset = paged ? (int?)128 : null }), ""));
+        });
+        ProjectFilesSnapshot? last = null;
+        await foreach (var snapshot in new ServerProjectFiles(Profile, Project, ssh).ReadAsync(default)) last = snapshot;
+
+        Assert.True(nextPageRequested);
+        var directory = Assert.Single(Flatten(last!.Roots), node => node.Path == path);
+        Assert.Contains(directory.Children, node => node.Path == path + "/known.run" && node.Bytes == 200);
+        var tree = ProjectFilesTree.Build(last, false);
+        var measured = Assert.Single(Flatten(tree.Roots), node => node.Path == path);
+        Assert.Equal(200, measured.Bytes);
+        Assert.Equal(ProjectFileMeasurement.Partial, measured.Measurement);
+        Assert.False(directory.ChildrenComplete);
+        Assert.Equal(200, tree.TotalBytes);
+        Assert.Equal(ProjectFileMeasurement.Partial, tree.Measurement);
+    }
+
+    [Fact]
     public async Task MetadataOnlyVisitIsUpgradedToSoftwareTraversal()
     {
         var requests=new List<(string Path,bool Scan)>();

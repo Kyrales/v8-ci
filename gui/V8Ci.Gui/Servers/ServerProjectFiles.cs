@@ -461,7 +461,7 @@ internal sealed class ServerProjectFiles
             }
             catch (IOException)
             {
-                var unavailable = request.Node with { Measurement = ProjectFileMeasurement.Unavailable };
+                var unavailable = request.Node with { Measurement = ProjectFileMeasurement.Unavailable, ChildrenComplete = false };
                 await publish(current => current with { Roots = Replace(current.Roots, unavailable) });
             }
         }
