@@ -506,8 +506,9 @@ internal sealed class LocalProjectFiles
         foreach (var project in projects)
         {
             var config = ReadYaml(project.ConfigurationPath);
+            var inheritedReference = Scalar(config, "sonar", "scanner", "image") ?? SonarScannerDownload.Reference;
             foreach (var section in new[] { config }.Concat(Find(config, "profiles") is YamlMappingNode profiles ? profiles.Children.Values : []))
-                if (Scalar(section, "sonar", "scanner", "image") is { Length: > 0 } reference && !reference.Contains("${", StringComparison.Ordinal))
+                if ((Scalar(section, "sonar", "scanner", "image") ?? inheritedReference) is { Length: > 0 } reference && !reference.Contains("${", StringComparison.Ordinal))
                     scannerReferences.Add(reference);
         }
         var partial = false;

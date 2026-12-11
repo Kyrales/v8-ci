@@ -332,10 +332,14 @@ public sealed class LocalProjectFilesTests : IDisposable
         Assert.Empty(registry.Records);
     }
 
-    [Fact]
-    public async Task ScannerImageFollowsTheConfiguredReference()
+    [Theory]
+    [InlineData("", "sonarsource/sonar-scanner-cli:latest")]
+    [InlineData("sonar:\n  server_url: http://sonar\n", "sonarsource/sonar-scanner-cli:latest")]
+    [InlineData("sonar:\n  scanner:\n    image: sonarsource/sonar-scanner-cli:fixed\n", "sonarsource/sonar-scanner-cli:fixed")]
+    [InlineData("sonar:\n  scanner:\n    image: sonarsource/sonar-scanner-cli:fixed\nprofiles:\n  test:\n    run: {}\n", "sonarsource/sonar-scanner-cli:fixed")]
+    public async Task ScannerImageFollowsTheEffectiveReference(string configuration, string expectedReference)
     {
-        var config=Write("repo/v8ci.yaml","sonar:\n  scanner:\n    image: sonarsource/sonar-scanner-cli:fixed\n");
+        var config=Write("repo/v8ci.yaml",configuration);
         var id="sha256:"+new string('a',64);var second="sha256:"+new string('b',64);
         var state=Write("scanner-state.json",new JsonObject{["components"]=true,["context"]="desktop-linux",["endpoint"]="npipe:////./pipe/dockerDesktopLinuxEngine",
             ["targetReference"]="unused:tag",["candidateId"]=id,["scenario"]="success",["images"]=new JsonArray(
@@ -348,8 +352,10 @@ public sealed class LocalProjectFilesTests : IDisposable
         using var registry=new OperationRegistry(Path.Combine(root,"operations"));
         var desktop=await new LocalDesktop(executable,registry,probe).ProbeAsync(owner,default);
         var rows=await LocalProjectFiles.ReadImagesAsync(executable,owner,desktop,[new(project,config)],project.Id,new(Path.Combine(root,"settings")),default,probeEnvironment:probe);
-        Assert.Contains(rows,node=>node.Path=="sonarsource/sonar-scanner-cli:fixed"&&node.Owner is null);
-        Assert.DoesNotContain(rows,node=>node.Path=="sonarsource/sonar-scanner-cli:latest");
+        var scanner=Assert.Single(rows);
+        Assert.Equal(expectedReference,scanner.Path);
+        Assert.Null(scanner.Owner);
+        Assert.Contains("проверяется и обновляется",scanner.Description);
     }
 
     [Fact]
