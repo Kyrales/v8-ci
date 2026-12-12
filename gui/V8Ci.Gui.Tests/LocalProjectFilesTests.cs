@@ -248,6 +248,32 @@ public sealed class LocalProjectFilesTests : IDisposable
     }
 
     [Fact]
+    public async Task ActiveEnumerationCanExceedTheIdleTimeout()
+    {
+        var config = Write("repo/v8ci.yaml", "project: v8project.yaml\n");
+        var entries = Enumerable.Range(0, 7).Select(i => Write($"repo/build/{i}.bin", "x")).ToArray();
+        var buildPath = Path.GetDirectoryName(entries[0]);
+        IEnumerable<string> Enumerate(string path)
+        {
+            if (path == buildPath)
+            {
+                foreach (var entry in entries)
+                {
+                    Thread.Sleep(250);
+                    yield return entry;
+                }
+            }
+            else foreach (var entry in Directory.EnumerateFileSystemEntries(path)) yield return entry;
+        }
+        var source = new LocalProjectFiles(new(new("current", Path.Combine(root, "repo")), config),
+            [], Path.Combine(root, "user/.v8-ci"), [], timeout: TimeSpan.FromSeconds(1), enumerate: Enumerate);
+        var snapshot = await Read(source).WaitAsync(TimeSpan.FromSeconds(8));
+        var build = Assert.Single(All(ProjectFilesTree.Build(snapshot, false).Roots), node => node.Path == buildPath);
+        Assert.Equal(7, build.Bytes);
+        Assert.Equal(ProjectFileMeasurement.Complete, build.Measurement);
+    }
+
+    [Fact]
     public async Task OnlyConfiguredManagedComponentManifestAddsCleanupAnnotation()
     {
         Write("repo/v8ci.yaml", "project: v8project.yaml\n");
