@@ -115,6 +115,8 @@ internal sealed class RegistryImageDownload(HttpClient http)
                 if(!await ValidAsync(target,Hex(diffIds[i]),null,ct))
                 {
                     var temporary=target+"."+Guid.NewGuid().ToString("N")+".partial";
+                    using var cleanup = Storage.TemporaryCleanup.Track(temporary, ProjectFiles.ProjectFileCleanup.File,
+                        "2. Временный файл подготовки SonarScanner удаляется при завершении операции, включая обработанный сбой");
                     try
                     {
                         await using(var input=File.OpenRead(blob))
@@ -132,6 +134,8 @@ internal sealed class RegistryImageDownload(HttpClient http)
             }
             var importReference="local/v8-ci-scanner-import:"+Hex(manifestDigest);
             var temporaryArchive=archivePath+"."+Guid.NewGuid().ToString("N")+".partial";
+            using var archiveCleanup = Storage.TemporaryCleanup.Track(temporaryArchive, ProjectFiles.ProjectFileCleanup.File,
+                "2. Временный архив SonarScanner удаляется при завершении подготовки, включая обработанный сбой");
             try
             {
                 progress?.Report(new(source.CacheComponent,"scanner-image.tar","Подготовка архива"));
@@ -165,6 +169,8 @@ internal sealed class RegistryImageDownload(HttpClient http)
         if(await ValidAsync(path,hash,bytes,ct))return path;
         progress?.Report(new(source.CacheComponent,hash[..12],"Скачивание",0,bytes));
         var temporary=path+"."+Guid.NewGuid().ToString("N")+".partial";
+        using var cleanup = Storage.TemporaryCleanup.Track(temporary, ProjectFiles.ProjectFileCleanup.File,
+            "2. Временный файл загрузки SonarScanner удаляется при завершении операции, включая обработанный сбой");
         try
         {
             using var response=await GetAsync(new(baseUrl+"/blobs/sha256:"+hash),true,ct);

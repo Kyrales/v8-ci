@@ -38,6 +38,7 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
         var secrets = owner.SensitiveValues.Concat(settings.BuildSensitiveValues).Where(value => value.Length != 0).Distinct(StringComparer.Ordinal).ToArray();
         OperationSnapshot? reservation = null; ComponentBuildCheckpoint? checkpoint = null; DockerClient? client = null;
         DockerContextIdentity? expected = null; var reserved = false; var uncertain = false; DockerImage? resultImage = null;
+        IDisposable? workspaceCleanup = null;
         void Stage(string text) { Status = text; Output?.Invoke(new(CliOutputStream.StandardOutput, text)); Changed?.Invoke(); }
         void Save(ComponentBuildCheckpoint value) { registry.RecordComponentCheckpoint(id, value); checkpoint = value; }
         async Task EnsureContext(CancellationToken token)
@@ -127,6 +128,8 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
             expected = await client.InspectContextAsync(settings.Context, ct);
             var oldTarget = await client.FindTagAsync(settings.Context, target, ct);
             WorkspaceDirectory = ComponentImageRecipe.CreateWorkspace(storageRoot);
+            workspaceCleanup = Storage.TemporaryCleanup.Track(WorkspaceDirectory, ProjectFiles.ProjectFileCleanup.Directory,
+                "1. Рабочий каталог сборки Docker удаляется после подтверждённого завершения; при неизвестном результате сохраняется для проверки");
             var hashes = owner.FileHashes.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
             await using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
                 hashes[source] = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(input, ct));
@@ -240,7 +243,7 @@ public sealed class ComponentBuildOperation(string executable, OperationRegistry
                     { Error = (resultImage is null ? "Временный контекст не удалён: " : "Образ проверен, временный контекст не удалён: ") + Mask(error.Message, secrets); }
                 }
             }
-            finally { ActiveOperationId = null; cancellation!.Dispose(); cancellation = null; IsBusy = false; Changed?.Invoke(); }
+            finally { workspaceCleanup?.Dispose(); ActiveOperationId = null; cancellation!.Dispose(); cancellation = null; IsBusy = false; Changed?.Invoke(); }
         }
         Status = uncertain ? "Результат операции неизвестен · проверьте Docker" : resultImage is not null ? "Образ собран" : "Сборка не выполнена";
         var summary = "Итог: " + Status;

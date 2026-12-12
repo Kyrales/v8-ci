@@ -1,0 +1,219 @@
+import base64,datetime,fcntl,hashlib,json,os,pathlib,re,stat,sys,uuid
+p=json.loads(base64.b64decode(sys.argv[1]))
+mounts=set()
+with open('/proc/self/mountinfo',encoding='utf-8') as stream:
+ for line in stream:
+  raw=line.split()[4]
+  for old,new in [('\\040',' '),('\\011','\t'),('\\012','\n'),('\\134','\\')]: raw=raw.replace(old,new)
+  mounts.add(raw)
+
+def open_physical(path,directory=False):
+ if not path.startswith('/') or '..' in path.split('/'): raise ValueError('Invalid path')
+ roots=[root.rstrip('/') or '/' for root in p.get('AllowedRoots',[]) if path==root.rstrip('/') or path.startswith(root.rstrip('/')+'/')]
+ boundary=max(roots,key=len) if roots else path
+ fd=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
+ try:
+  parts=[part for part in path.split('/') if part]
+  current=''
+  for index,part in enumerate(parts):
+   current+='/'+part
+   if current in mounts and current!=boundary and current.startswith(boundary.rstrip('/')+'/'): raise ValueError('Unapproved nested mount')
+   flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
+   if index<len(parts)-1 or directory: flags|=os.O_DIRECTORY
+   nextfd=os.open(part,flags,dir_fd=fd)
+   os.close(fd);fd=nextfd
+  return fd
+ except BaseException:
+  os.close(fd);raise
+
+def record(path,owner=None):
+ with os.fdopen(open_physical(path),'r',encoding='utf-8') as stream:
+  info=os.fstat(stream.fileno())
+  if not stat.S_ISREG(info.st_mode) or info.st_size>65536 or owner is not None and info.st_uid!=owner: raise ValueError('Invalid marker')
+  return json.load(stream)
+
+def node(path,info=None,state=1):
+ directory=info is not None and stat.S_ISDIR(info.st_mode)
+ regular=info is not None and stat.S_ISREG(info.st_mode)
+ return dict(Name=path.rsplit('/',1)[-1],Path=path,Kind=0 if directory else 1,Measurement=state,
+  Bytes=info.st_size if regular and state==1 else None,
+  Modified=datetime.datetime.fromtimestamp(info.st_mtime,datetime.timezone.utc).isoformat() if info else None)
+
+def owned_file(path):
+ fd=open_physical(path)
+ try:
+  info=os.fstat(fd)
+  return stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid()
+ finally: os.close(fd)
+
+def owned_directory(path):
+ fd=open_physical(path,True)
+ try: return os.fstat(fd).st_uid==os.geteuid()
+ finally: os.close(fd)
+
+def inactive_worker(path):
+ try: fd=open_physical(path+'/worker.lock')
+ except FileNotFoundError: return True
+ try:
+  info=os.fstat(fd)
+  if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid(): return False
+  try: fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+  except BlockingIOError: return False
+  return True
+ finally: os.close(fd)
+
+def retention(row):
+ if row['Kind']!=0 or not p.get('ExpectedOwner'): return
+ path=row['Path'];folder=pathlib.PurePosixPath(path);direct=p.get('State','').rstrip('/')+'/direct'
+ if str(folder.parent.parent)==direct:
+  name=folder.name
+  legacy=re.fullmatch(r'[a-f0-9-]{36}',name) is not None
+  if legacy:
+   if str(uuid.UUID(name))!=name: return
+  elif not re.fullmatch(r'\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-[2-9][0-9]*|-[1-9][0-9]+)?',name): return
+  project=folder.parent
+  if not owned_directory(str(project)) or not owned_directory(path) or not inactive_worker(path): return
+  if re.fullmatch(r'[a-f0-9]{64}',project.name):
+   if project.name!=p['ExpectedOwner']: return
+  else:
+   if not re.fullmatch(r'[\w.-]{1,120}',project.name) or project.name.startswith('.'): return
+   identity=record(str(project/'.project.json'),os.geteuid()).get('identity')
+   if not isinstance(identity,str) or hashlib.sha256(identity.encode()).hexdigest()!=p['ExpectedOwner']: return
+  data=record(path+'/submission.json',os.geteuid())
+  identifier=data.get('Id')
+  if not isinstance(identifier,str) or str(uuid.UUID(identifier))!=identifier or legacy and identifier!=name: return
+  if data.get('Version')!=1 or data.get('Root')!=path: return
+  timestamp=data.get('SubmittedUnixMs')
+  if type(timestamp)!=int or not 0<=timestamp<=253402300799999: return
+  config=data.get('ConfigurationPath');policy=data.get('PolicyPath')
+  if not isinstance(config,str) or not config.startswith(path+'/workspace/') or not isinstance(policy,str) or not policy.startswith(path+'/'): return
+  if not all(owned_file(item) for item in [config,policy,path+'/exit.txt']): return
+  int(text_record(path+'/exit.txt'))
+  row['RetentionRoot']=direct
+  row['RetentionTimestamp']=datetime.datetime.fromtimestamp(timestamp/1000,datetime.timezone.utc).isoformat()
+  return
+ identity=record(path+'/identity.json');context=record(path+'/ci-context.json');state=record(path+'/run.json')
+ project=identity.get('project');pipeline=context.get('pipeline_id')
+ if project not in p.get('CiProjects',[]) or context.get('project')!=project or identity.get('run_id')!=folder.name: return
+ if not isinstance(pipeline,str) or pipeline in ['.','..'] or not re.fullmatch(r'[A-Za-z0-9._-]{1,256}',pipeline): return
+ if identity.get('pipeline_id')!=pipeline or identity.get('commit_sha')!=context.get('commit_sha'): return
+ for field in ['config_fingerprint','plan_sha256','ci_context_sha256']:
+  if not isinstance(identity.get(field),str) or not re.fullmatch(r'[a-fA-F0-9]{64}',identity[field]): return
+ if identity.get('binary',{}).get('product')!='v8-ci' or state.get('lifecycle',{}).get('phase')!='terminal': return
+ fields=['provider','project','pipeline_id','pipeline_number','logical_job_name','commit_sha','ref_name','ref_kind','source','actor','pipeline_url']
+ if any(field not in context or context[field] is not None and not isinstance(context[field],str) for field in fields): return
+ canonical=json.dumps({field:context[field] for field in fields},ensure_ascii=False,separators=(',',':'))
+ if hashlib.sha256(canonical.encode()).hexdigest()!=identity['ci_context_sha256'].lower(): return
+ for root in p.get('ManagedRoots',[]):
+  expected=root.rstrip('/')+'/'+hashlib.sha256(project.encode()).hexdigest()+'/'+pipeline+'/'+folder.name
+  if expected!=path: continue
+  timestamp=state.get('started_unix_ms')
+  if type(timestamp)!=int or not 0<=timestamp<=253402300799999: return
+  row['RetentionRoot']=root
+  row['RetentionTimestamp']=datetime.datetime.fromtimestamp(timestamp/1000,datetime.timezone.utc).isoformat()
+
+def decorate(row):
+ path=row['Path'];name=row['Name'];folder=str(pathlib.PurePosixPath(path).parent)
+ meanings={'build.log':'Журнал сборки образа','load.log':'Журнал загрузки образа','scanner.log':'Журнал SonarScanner',
+  'status':'Состояние операции','finished-at':'Время завершения операции','operation.json':'Идентификатор и принадлежность операции',
+  '.project.json':'Принадлежность проекта','scanner.tar':'Временный архив SonarScanner','context':'Временный контекст сборки'}
+ row['Description']=meanings.get(name,'')
+ if row['Measurement']==3: return row
+ try:
+  retention(row)
+ except (OSError,ValueError,TypeError,AttributeError,KeyError,OverflowError): pass
+ try:
+  if path.startswith('/srv/v8-ci/offline-cache/files/') and re.fullmatch(r'[0-9a-f]{64}(?:\.manifest(?:\.[0-9a-f]{32})?|\.[0-9a-f]{32}\.partial)?',name):
+   row['Cleanup']=3;row['CleanupRule']='2. Управляемая запись прежнего кеша, очищается при штатном обслуживании без активных потребителей'
+  operation=pathlib.PurePosixPath(folder)
+  scanner_attempt=re.fullmatch(r'scanner-[0-9a-f]{32}',operation.name)
+  if scanner_attempt: operation=operation.parent
+  if not str(operation).startswith('/srv/v8-ci/ci-image-builds/'): return row
+  try: recognized=record(str(operation/'operation.json')).get('Version')==1
+  except (OSError,ValueError,TypeError,AttributeError): recognized=re.fullmatch(r'[0-9a-f]{32}',operation.name) is not None
+  if not recognized: return row
+  state=text_record(str(operation/'status')).split('\t',1)[0]
+  if state not in ['staging','running','failed','succeeded','ready']: return row
+  if (not scanner_attempt and name=='scanner.tar') or (scanner_attempt and (name in ['scanner.tar','scanner.py','scanner.json','scanner-installed.json','scanner-installed.json.tmp'] or re.fullmatch(r'scanner\.tar\.[0-9a-f]{32}\.partial',name))):
+   row['Cleanup']=3;row['CleanupRule']='2. Временный файл SonarScanner, очищается при штатном обслуживании завершённых операций'
+  elif not scanner_attempt and name in ['context','builder','runner-out','overlay','system']:
+   try:
+    fd=open_physical(str(operation/'import.json'));os.close(fd);imported=True
+   except FileNotFoundError: imported=False
+   if not imported:
+    row['Cleanup']=1;row['CleanupRule']='2. Временная папка операции, очищается при штатном обслуживании после завершения или прекращения активности'
+ except (OSError,ValueError,TypeError,AttributeError): pass
+ return row
+
+def text_record(path):
+ with os.fdopen(open_physical(path),'r',encoding='utf-8') as stream:
+  info=os.fstat(stream.fileno())
+  if not stat.S_ISREG(info.st_mode) or info.st_size>65536: raise ValueError('Invalid marker')
+  return stream.read().strip()
+
+def discover():
+ result=[]
+ for base,field,marker in [('/srv/v8-ci/inputs','inputs','.v8-ci-owner'),('/srv/v8-ci/ci-image-builds','Scope','.project.json'),(p['State'].rstrip('/')+'/direct','identity','.project.json')]:
+  if p.get('DiscoverRoots') is not None and base not in p['DiscoverRoots']: continue
+  try: fd=open_physical(base,True)
+  except (OSError,ValueError): continue
+  try:
+   for name in sorted(os.listdir(fd))[:4096]:
+    path=base+'/'+name
+    try:
+     info=os.stat(name,dir_fd=fd,follow_symlinks=False)
+     if not stat.S_ISDIR(info.st_mode) or path in mounts: continue
+     owners=[]
+     try:
+      if field=='inputs':
+       value=text_record(path+'/'+marker)
+       owners=[item['Owner'] for item in p['Projects'] if value in item['InputScopes']]
+      else:
+       value=record(path+'/'+marker).get(field)
+       owners=[item['Owner'] for item in p['Projects'] if item['Scope']==value] if field=='Scope' else [item['Owner'] for item in p['Projects'] if isinstance(value,str) and hashlib.sha256(value.encode()).hexdigest()==item['ProjectId']]
+     except (OSError,ValueError,TypeError,AttributeError):
+      if field=='identity': owners=[item['Owner'] for item in p['Projects'] if item['LegacyDirect']==path]
+     if len(set(owners))!=1: continue
+     row=node(path,info,0);row['Owner']=owners[0];row['Description']='Исходные файлы для образа проекта' if field=='inputs' else 'Операции сборки проекта' if field=='Scope' else 'Запуски проекта по SSH'
+     result.append(row)
+    except OSError: continue
+  finally: os.close(fd)
+ for path in sorted(set(item['LegacyBuild'] for item in p['Projects'])):
+  if p.get('DiscoverRoots') is not None and not any(path.startswith(root.rstrip('/')+'/') for root in p['DiscoverRoots']): continue
+  owners=[item['Owner'] for item in p['Projects'] if item['LegacyBuild']==path]
+  if len(set(owners))!=1: continue
+  try:
+   fd=open_physical(path,True)
+   try:
+    row=node(path,os.fstat(fd),0);row['Owner']=owners[0];row['Description']='Прежние операции сборки проекта';result.append(row)
+   finally: os.close(fd)
+  except (OSError,ValueError): continue
+ return dict(Nodes=result,NextOffset=None)
+
+def metadata():
+ path=p['Path']
+ try: fd=open_physical(path)
+ except FileNotFoundError: return dict(Nodes=[node(path,state=4)],NextOffset=None)
+ except (OSError,ValueError): return dict(Nodes=[node(path,state=3)],NextOffset=None)
+ try:
+  info=os.fstat(fd)
+  if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode): return dict(Nodes=[node(path,state=3)],NextOffset=None)
+  row=decorate(node(path,info))
+  children=[];next_offset=None
+  if stat.S_ISDIR(info.st_mode) and p['Scan']:
+   # Each response is bounded independently. Completed packages survive a later SSH failure.
+   names=sorted(os.listdir(fd));offset=p['Offset']
+   for name in names[offset:offset+128]:
+    child=path.rstrip('/')+'/'+name
+    try:
+     entry=os.stat(name,dir_fd=fd,follow_symlinks=False)
+     safe=stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode)
+     children.append(decorate(node(child,entry,1 if safe and child not in mounts else 3)))
+    except OSError: children.append(node(child,state=3))
+   if offset+128<len(names): next_offset=offset+128
+   if not names: row['Bytes']=0
+   row['Children']=children
+  return dict(Nodes=[row],NextOffset=next_offset)
+ finally: os.close(fd)
+
+print(json.dumps(text_record(p['Path']) if p['Mode']=='policy' else discover() if p['Mode']=='discover' else metadata(),ensure_ascii=False))

@@ -1,0 +1,56 @@
+import base64,hashlib,json,os,pathlib,re,stat,subprocess,sys
+p=json.loads(base64.b64decode(sys.argv[1]))
+docker=['docker']+(['--config',p['Config']] if p.get('Config') else [])
+def query(args):
+ result=subprocess.run(docker+args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=3)
+ if result.returncode: raise ValueError('Docker metadata unavailable')
+ return result.stdout.strip()
+def physical(path):
+ current=pathlib.Path('/')
+ for part in pathlib.Path(path).parts[1:]:
+  current=current/part
+  if current.is_symlink(): return False
+ return True
+engine=query(['info','--format','{{.ID}}'])
+if not engine: raise ValueError('Unknown Docker Engine')
+if p['Mode']=='list':
+ sizes={}
+ for line in query(['image','ls','--no-trunc','--format','{{.ID}}\t{{.Size}}']).splitlines():
+  parts=line.split('\t',1)
+  if len(parts)==2 and re.fullmatch(r'sha256:[a-f0-9]{64}',parts[0]): sizes[parts[0]]=parts[1]
+ ids=sorted(sizes)
+ shared=[];cache=pathlib.Path('/srv/v8-ci/offline-cache/images')/hashlib.sha256(engine.encode()).hexdigest()
+ if physical(cache) and cache.is_dir():
+  for item in cache.iterdir():
+   if not re.fullmatch(r'(?:base|system)-[a-f0-9]{64}\.image',item.name): continue
+   try:
+    fd=os.open(item,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'r',encoding='utf-8') as stream:
+     info=os.fstat(stream.fileno())
+     if not stat.S_ISREG(info.st_mode) or info.st_size>100: continue
+     value=stream.read().strip()
+     if value in ids: shared.append(value)
+   except OSError: continue
+ scanner_lock=pathlib.Path('/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock')
+ legacy=pathlib.Path('/srv/v8-ci/.scanner-'+hashlib.sha256(b'sonarsource/sonar-scanner-cli:latest').hexdigest()+'.lock')
+ if any(physical(lock) and lock.is_file() for lock in [scanner_lock,legacy]):
+  try:
+   scanner=json.loads(query(['image','inspect','--','sonarsource/sonar-scanner-cli:latest']))[0]
+   if scanner['Id'] in ids: shared.append(scanner['Id'])
+  except (ValueError,KeyError,IndexError,subprocess.SubprocessError): pass
+ print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=False,ListedSizes=sizes)))
+else:
+ if engine!=p['EngineId']: raise ValueError('Docker Engine changed')
+ rows=[];partial=False
+ for value in p['Ids']:
+  if not re.fullmatch(r'sha256:[a-f0-9]{64}',value): raise ValueError('Invalid Docker identity')
+  try:
+   row=json.loads(query(['image','inspect','--',value]))[0]
+   if row['Id']!=value: raise ValueError('Image changed')
+   labels=(row.get('Config') or {}).get('Labels') or {}
+   projected={key:row.get(key) for key in ['Id','RepoTags','RepoDigests','Size','Created']}
+   projected['Metadata']={'LastTagTime':(row.get('Metadata') or {}).get('LastTagTime')}
+   projected['Config']={'Labels':{key:labels[key] for key in ['v8-ci.project','v8-ci.offline-recipe'] if isinstance(labels.get(key),str) and len(labels[key])<=256}}
+   rows.append(projected)
+  except (ValueError,KeyError,IndexError,subprocess.SubprocessError): partial=True
+ print(json.dumps(dict(EngineId=engine,Ids=p['Ids'],SharedIds=[],Images=rows,Partial=partial)))
