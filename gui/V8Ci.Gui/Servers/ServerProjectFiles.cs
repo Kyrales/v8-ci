@@ -347,10 +347,9 @@ internal sealed class ServerProjectFiles
             LegacyBuild = StorageRoot + "/ci-image-builds/" + BuildScope(pair.Value),
             LegacyDirect = profile.StateRoot.TrimEnd('/') + "/direct/" + ProjectId(pair.Key)
         }).ToArray();
-        Package discovered;
-        try { discovered = await ReadPackage(new { Mode = "discover", State = profile.StateRoot, Projects = discovery, AllowedRoots = allowedRoots.ToArray() }, script, ct).ConfigureAwait(false); }
-        catch (IOException) { discovered = new([], null); }
-        foreach (var node in discovered.Nodes)
+        var (discovered, complete) = await ReadDiscovery(offset => new { Mode = "discover", Offset = offset,
+            State = profile.StateRoot, Projects = discovery, AllowedRoots = allowedRoots.ToArray() }, script, ct).ConfigureAwait(false);
+        foreach (var node in discovered)
         {
             if (node.Path is null || node.Owner is null || !projects.Keys.Any(key => ProjectId(key) == node.Owner)) continue;
             var accepted = node.Path.StartsWith(StorageRoot + "/ci-image-builds/", StringComparison.Ordinal)
@@ -363,6 +362,8 @@ internal sealed class ServerProjectFiles
         }
         knownAllowed = allowedRoots; knownManaged = managedRoots;
         await ReadFileQueue(paths.Select(node => (node, recursive.Contains(node.Path!))), allowedRoots, managedRoots, publish, ct).ConfigureAwait(false);
+        if (!complete)
+            await publish(current => current with { Roots = IncompleteDiscovery(current.Roots) });
     }
 
     internal async Task<ProjectFilesSnapshot> RefreshDirectoryAsync(ProjectFilesSnapshot snapshot, ProjectFileNode directory, CancellationToken ct)
@@ -383,9 +384,9 @@ internal sealed class ServerProjectFiles
         }
         var working = snapshot with { Roots = [branch] };
         var script = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string,string>(), false);
-        var discovered = scoped.Length == 0 ? new Package([], null) : await ReadPackage(new
+        var (discovered, complete) = scoped.Length == 0 ? (Array.Empty<ProjectFileNode>(), true) : await ReadDiscovery(offset => new
         {
-            Mode = "discover", State = profile.StateRoot, AllowedRoots = knownAllowed.ToArray(), DiscoverRoots = scoped,
+            Mode = "discover", Offset = offset, State = profile.StateRoot, AllowedRoots = knownAllowed.ToArray(), DiscoverRoots = scoped,
             Projects = projects.Select(pair => new
             {
                 Owner = ProjectId(pair.Key), ProjectId = ProjectId(pair.Key), Scope = pair.Value.ProjectScope ?? pair.Value.ProjectUrl ?? BuildScope(pair.Value),
@@ -394,7 +395,7 @@ internal sealed class ServerProjectFiles
                 LegacyDirect = profile.StateRoot.TrimEnd('/') + "/direct/" + ProjectId(pair.Key)
             }).ToArray()
         }, script, ct).ConfigureAwait(false);
-        foreach (var node in discovered.Nodes.Where(node => node.Path is not null && Inside(node.Path, path)
+        foreach (var node in discovered.Where(node => node.Path is not null && Inside(node.Path, path)
             && node.Owner is not null && projects.Keys.Any(key => ProjectId(key) == node.Owner)))
         { recursive.Add(node.Path!); working = working with { Roots = WithInserted(working.Roots, node) }; }
         // The known CI project branch remains valid even when it does not yet exist.
@@ -405,6 +406,7 @@ internal sealed class ServerProjectFiles
             : Flatten(working.Roots).Where(node => node.Path is not null).Select(node => (node, recursive.Contains(node.Path!))).ToArray();
         ValueTask Publish(Func<ProjectFilesSnapshot, ProjectFilesSnapshot> update) { working = update(working); return ValueTask.CompletedTask; }
         await ReadFileQueue(requests, knownAllowed, knownManaged, Publish, ct).ConfigureAwait(false);
+        if (!complete) working = working with { Roots = IncompleteDiscovery(working.Roots) };
         var updated = ApplyRetention(Finish(working.Roots), knownRetention).Single(node => node.Path == path);
         var roots = ProjectFilesTree.ReplaceBranch(snapshot.Roots, updated);
         return snapshot with { Roots = roots, CleanupPaths = CleanupPaths(roots, knownRetention) };
@@ -473,6 +475,35 @@ internal sealed class ServerProjectFiles
     }
 
     private sealed record Package(ProjectFileNode[] Nodes, int? NextOffset);
+    private async Task<(ProjectFileNode[] Nodes, bool Complete)> ReadDiscovery(
+        Func<int, object> request, string script, CancellationToken ct)
+    {
+        var nodes = new List<ProjectFileNode>();
+        var offset = 0;
+        try
+        {
+            while (true)
+            {
+                var page = await ReadPackage(request(offset), script, ct).ConfigureAwait(false);
+                nodes.AddRange(page.Nodes);
+                if (page.NextOffset is not { } next) return (nodes.ToArray(), true);
+                if (next <= offset) break;
+                offset = next;
+            }
+        }
+        catch (Exception error) when (error is IOException or TimeoutException) { }
+        return (nodes.ToArray(), false);
+    }
+
+    private IReadOnlyList<ProjectFileNode> IncompleteDiscovery(IEnumerable<ProjectFileNode> nodes) => nodes.Select(node =>
+    {
+        var children = IncompleteDiscovery(node.Children);
+        if (node.Path == StorageRoot + "/inputs" || node.Path == StorageRoot + "/ci-image-builds"
+            || node.Path == profile.StateRoot.TrimEnd('/') + "/direct")
+            return node with { Children = children, ChildrenComplete = false, Measurement = ProjectFileMeasurement.Unavailable,
+                Bytes = null, HasDirectMeasurement = false };
+        return node with { Children = children };
+    }).ToArray();
     private static string ProjectId(string key) => JsonSerializer.Deserialize<string[]>(key)![0];
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     private static string BuildScope(ServerProfile value) => value.Id.ToString("N") + "/" + Hash(value.ProjectUrl ?? "");

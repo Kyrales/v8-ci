@@ -527,6 +527,55 @@ with tempfile.TemporaryDirectory() as temp:
         Assert.Equal("/custom/state/direct/"+projectId,known.GetProperty("LegacyDirect").GetString());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiscoveryFollowsEmptyPageAndKeepsFoundProjectsIfNextPageFails(bool interrupted)
+    {
+        const string direct = "/custom/state/direct";
+        var firstPath = direct + "/first";
+        var lastPath = direct + "/last";
+        var offsets = new List<int>();
+        var ssh = new FakeSsh((command, _) =>
+        {
+            if (!command.StartsWith("# v8-ci-project-files-read\n", StringComparison.Ordinal)) throw new IOException();
+            using var json = JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
+            var request = json.RootElement;
+            var offset = request.GetProperty("Offset").GetInt32();
+            ProjectFileNode Directory(string path) => new(path.Split('/').Last(), path, ProjectFileKind.Directory)
+                { Owner = Project.ProjectId, Measurement = ProjectFileMeasurement.Complete, Bytes = 20 };
+            if (request.GetProperty("Mode").GetString() == "discover")
+            {
+                offsets.Add(offset);
+                if (offset == 256 && interrupted) throw new IOException();
+                ProjectFileNode[] nodes = offset switch { 0 => [Directory(firstPath)], 256 => [Directory(lastPath)], _ => [] };
+                return Reply(nodes, offset < 256 ? offset + 128 : null);
+            }
+            var path = request.GetProperty("Path").GetString()!;
+            return Reply([Directory(path)], null);
+        });
+        static Task<ServerCommandResult> Reply(ProjectFileNode[] nodes, int? next) => Task.FromResult(
+            new ServerCommandResult(0, JsonSerializer.Serialize(new { Nodes = nodes, NextOffset = next }), ""));
+
+        var source = new ServerProjectFiles(Profile, Project, ssh);
+        var result = source.KnownPaths();
+        await foreach (var snapshot in source.ReadAsync(default)) result = snapshot;
+        AssertDiscovery(result);
+        offsets.Clear();
+        var directory = Assert.Single(Flatten(result.Roots), node => node.Path == direct);
+        AssertDiscovery(await source.RefreshDirectoryAsync(result, directory, default));
+
+        void AssertDiscovery(ProjectFilesSnapshot snapshot)
+        {
+            Assert.Equal(new[] { 0, 128, 256 }, offsets);
+            var branch = Assert.Single(Flatten(ProjectFilesTree.Build(snapshot, false).Roots), node => node.Path == direct);
+            Assert.Equal(interrupted ? 20 : 40, branch.Bytes);
+            Assert.Equal(interrupted ? ProjectFileMeasurement.Partial : ProjectFileMeasurement.Complete, branch.Measurement);
+            Assert.Contains(branch.Children, node => node.Path == firstPath);
+            Assert.Equal(!interrupted, branch.Children.Any(node => node.Path == lastPath));
+        }
+    }
+
     [Fact]
     public void DifferentConfigurationsOfSameRepositoryHaveSameProjectOwnership()
     {

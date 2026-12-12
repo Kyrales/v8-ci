@@ -152,13 +152,15 @@ def text_record(path):
   return stream.read().strip()
 
 def discover():
- result=[]
+ result=[];offset=p.get('Offset',0);next_offset=None;page_size=128
  for base,field,marker in [('/srv/v8-ci/inputs','inputs','.v8-ci-owner'),('/srv/v8-ci/ci-image-builds','Scope','.project.json'),(p['State'].rstrip('/')+'/direct','identity','.project.json')]:
   if p.get('DiscoverRoots') is not None and base not in p['DiscoverRoots']: continue
   try: fd=open_physical(base,True)
   except (OSError,ValueError): continue
   try:
-   for name in sorted(os.listdir(fd))[:4096]:
+   names=sorted(os.listdir(fd))
+   if len(names)>offset+page_size: next_offset=offset+page_size
+   for name in names[offset:offset+page_size]:
     path=base+'/'+name
     try:
      info=os.stat(name,dir_fd=fd,follow_symlinks=False)
@@ -178,7 +180,7 @@ def discover():
      result.append(row)
     except OSError: continue
   finally: os.close(fd)
- for path in sorted(set(item['LegacyBuild'] for item in p['Projects'])):
+ for path in sorted(set(item['LegacyBuild'] for item in p['Projects'])) if offset==0 else []:
   if p.get('DiscoverRoots') is not None and not any(path.startswith(root.rstrip('/')+'/') for root in p['DiscoverRoots']): continue
   owners=[item['Owner'] for item in p['Projects'] if item['LegacyBuild']==path]
   if len(set(owners))!=1: continue
@@ -188,7 +190,7 @@ def discover():
     row=node(path,os.fstat(fd),0);row['Owner']=owners[0];row['Description']='Прежние операции сборки проекта';result.append(row)
    finally: os.close(fd)
   except (OSError,ValueError): continue
- return dict(Nodes=result,NextOffset=None)
+ return dict(Nodes=result,NextOffset=next_offset)
 
 def metadata():
  path=p['Path']
