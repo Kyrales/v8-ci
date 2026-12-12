@@ -65,13 +65,13 @@ public sealed class LocalImageCatalog(string executable, OperationRegistry regis
         foreach(var image in listed)
         {
             var data=metadataById[image.Id];
-            if(!data.GetProperty("Size").TryGetInt64(out var size)||size<0)throw new IOException("Docker не подтвердил размер образа.");
+            var size=image.ListedSizeBytes;
             var labels=data.TryGetProperty("Labels",out var value)&&value.ValueKind==JsonValueKind.Object?value:default;
             var ci=labels.ValueKind==JsonValueKind.Object && (labels.TryGetProperty("onec.version",out _) || labels.TryGetProperty("v8-ci.build-operation",out _));
             var digests=data.TryGetProperty("RepoDigests",out var dig)&&dig.ValueKind==JsonValueKind.Array?dig.EnumerateArray().Select(v=>v.GetString()!).ToArray():[];
             DateTimeOffset? created=data.TryGetProperty("Created",out var creation)&&DateTimeOffset.TryParse(creation.GetString(),out var parsed)?parsed:null;
             DateTimeOffset? placed=data.TryGetProperty("Metadata",out var metadata)&&metadata.ValueKind==JsonValueKind.Object&&metadata.TryGetProperty("LastTagTime",out var time)&&DateTimeOffset.TryParse(time.GetString(),out var tagged)&&tagged>DateTimeOffset.UnixEpoch?tagged:null;
-            result.Add(new(image.Reference,image.Id,digests,ci){SizeDisplay=(image with{SizeBytes=size}).SizeLabel,CreatedAt=created,PlacedAt=placed,
+            result.Add(new(image.Reference,image.Id,digests,ci){SizeDisplay=size is { } bytes?(image with{SizeBytes=bytes}).SizeLabel:null,CreatedAt=created,PlacedAt=placed,
                 ProjectName=labels.ValueKind==JsonValueKind.Object&&labels.TryGetProperty(ProjectImages.Label,out var project)&&project.ValueKind==JsonValueKind.String?project.GetString():null});
         }
         await EnsureAsync(owner,desktop,ct);return result;

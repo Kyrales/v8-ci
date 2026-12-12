@@ -16,7 +16,7 @@ internal sealed record OfflineCacheManifest(string Identity,CachedOfflineFile[] 
 // Updates to other components remain independent; no old file is deleted under a reader.
 internal sealed class OfflineComponentCache(Func<OfflineArtifact,CancellationToken,Task<Stream>> openSource)
 {
-    private static readonly HashSet<string> Components=["01_AstraLinux","02_SystemPackages","03_Scrot","04_Fonts","05_v8-runner"];
+    internal static readonly IReadOnlySet<string> Components = new HashSet<string> { "01_AstraLinux", "02_SystemPackages", "03_Scrot", "04_Fonts", "05_v8-runner" };
 
     internal async Task<OfflineComponentLease> PrepareAsync(string directory,string component,string version,
         IReadOnlyList<OfflineArtifact> artifacts,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null,

@@ -59,6 +59,7 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
         cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct); int? exit = null; int? releaseExit = null;
         string? iidDirectory = null; var confirmedFailure = false; var terminalBuildError = false; var registryRejected = false; var registryQuotaExceeded = false; var transportFailure = false; var componentAttached = false;
         string? publishedDigest=null;
+        IDisposable? temporaryCleanup = null;
         var launchAttempted=false;
         try
         {
@@ -83,6 +84,8 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
                 foreach (var pair in inputs) { hashes[pair.Key] = pair.Value; lockedPaths.Add(pair.Key); }
                 if (reserved) await registry.AddComponentInputLeasesAsync(owner.Id, inputs, cancellation.Token);
                 iidDirectory = V8Ci.Gui.Storage.UserStorage.CreateTemporaryDirectory("v8-ci-docker-iid-"); iidFile = Path.Combine(iidDirectory, "image-id.txt");
+                temporaryCleanup = Storage.TemporaryCleanup.Track(iidDirectory, ProjectFiles.ProjectFileCleanup.Directory,
+                    "1. Папка временного ID Docker-образа удаляется создавшей операцией после её завершения, включая обработанный сбой");
                 arguments.AddRange(["build", "--iidfile", iidFile, "--tag", reference, "--file", Path.GetFullPath(build.DockerfilePath)]);
                 if (build.NoCache) arguments.Add("--no-cache");
                 if (build.PullBase) arguments.Add("--pull");
@@ -228,7 +231,7 @@ public sealed class DockerOperation(string executable, OperationRegistry registr
             {
                 try { if (iidDirectory is not null && Directory.Exists(iidDirectory)) { foreach (var file in Directory.GetFiles(iidDirectory)) File.Delete(file); Directory.Delete(iidDirectory); } }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException) { Output?.Invoke(new(CliOutputStream.StandardError, "Не удалось удалить временный файл ID образа.")); }
-                finally { invocation = null; ActiveOperationId = null; cancellation.Dispose(); cancellation = null; IsBusy = false; Changed?.Invoke(); }
+                finally { temporaryCleanup?.Dispose(); invocation = null; ActiveOperationId = null; cancellation.Dispose(); cancellation = null; IsBusy = false; Changed?.Invoke(); }
             }
         }
     }

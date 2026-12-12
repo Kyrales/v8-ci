@@ -60,7 +60,7 @@ public partial class ServersView
                     var result = await new LocalImageApplication(Shell.LocalImages, Shell.Operations, DockerExecutable()).ReconcileAsync(key, documents, ct);
                     ShowResult(result.Message, !result.Uncertain); await ShowLocalCardAsync(ct);
                 })));
-            ContentPanel.Children.Add(Buttons(Button("История", () => { Shell.ReturnToLocal(); Shell.SelectedSection = 7; }),
+            ContentPanel.Children.Add(Buttons(ProjectFilesButton(true, OpenLocalProjectFiles), Button("История", () => { Shell.ReturnToLocal(); Shell.SelectedSection = 7; }),
                 Button("Запуск", () => { Shell.ReturnToLocal(); Shell.SelectedSection = 0; })));
         }
         catch (OperationCanceledException) { }

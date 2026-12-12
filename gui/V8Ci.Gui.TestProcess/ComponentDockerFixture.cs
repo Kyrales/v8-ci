@@ -42,7 +42,8 @@ internal static class ComponentDockerFixture
                 var reference = row!["reference"]!.GetValue<string>(); var digest = reference.IndexOf('@');
                 if(args[^1]=="{{.ID}}") {Console.WriteLine(row["id"]!.GetValue<string>());continue;}
                 var name = digest < 0 ? reference : reference[..digest]; var colon = name.LastIndexOf(':');
-                Console.WriteLine(JsonSerializer.Serialize(new { ID = row["id"]!.GetValue<string>(), Repository = colon < 0 ? name : name[..colon], Tag = colon < 0 ? "<none>" : name[(colon + 1)..], Digest = digest < 0 ? "<none>" : reference[(digest + 1)..] }));
+                Console.WriteLine(JsonSerializer.Serialize(new { ID = row["id"]!.GetValue<string>(), Repository = colon < 0 ? name : name[..colon], Tag = colon < 0 ? "<none>" : name[(colon + 1)..], Digest = digest < 0 ? "<none>" : reference[(digest + 1)..],
+                    Size = row["listedSize"]?.GetValue<string>() ?? (row["size"]?.GetValue<long>() ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture) + "B" }));
             }
             return 0;
         }
@@ -55,6 +56,17 @@ internal static class ComponentDockerFixture
                 foreach(var reference in args.Skip(4).TakeWhile(value=>value!="--format"))
                 {
                     var inspected=Find(reference);if(inspected is null)return 4;
+                    if(args[^1].Contains(".RepoTags",StringComparison.Ordinal))
+                    {
+                        if(state["metadataFailId"]?.GetValue<string>()==reference)return 9;
+                        var tags=inspected["metadataTags"]?.AsArray().Select(value=>value!.GetValue<string>()).ToArray()
+                            ??images.Where(row=>row!["id"]!.GetValue<string>()==reference)
+                                .Select(row=>row!["reference"]!.GetValue<string>()).Where(value=>!value.StartsWith("sha256:",StringComparison.Ordinal)&&!value.Contains('@')).ToArray();
+                        Console.WriteLine(JsonSerializer.Serialize(new{Id=inspected["id"]!.GetValue<string>(),Size=inspected["size"]!.GetValue<long>(),
+                            Created="2026-11-29T10:00:00Z",Metadata=new{LastTagTime="2026-11-29T11:00:00Z"},RepoTags=tags,RepoDigests=Array.Empty<string>(),
+                            Config=new{Labels=new Dictionary<string,string?>{["v8-ci.project"]=inspected["labels"]?["v8-ci.project"]?.GetValue<string>()}}}));
+                        continue;
+                    }
                     Console.WriteLine(JsonSerializer.Serialize(new{Id=inspected["id"]!.GetValue<string>(),Size=inspected["size"]!.GetValue<long>(),Created="2026-11-29T10:00:00Z",
                         Metadata=new{LastTagTime="2026-11-29T11:00:00Z"},Labels=inspected["labels"],RepoDigests=Array.Empty<string>()}));
                 }

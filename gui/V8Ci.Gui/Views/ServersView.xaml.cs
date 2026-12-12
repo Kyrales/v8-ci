@@ -235,6 +235,9 @@ public partial class ServersView : UserControl
         var stateRoot = Input(paths,"Путь к состоянию",profile.StateRoot,true);
         var binary = Input(paths,"Путь к v8-ci",profile.BinaryPath,true);
         var policy = Input(paths,"Путь к политике",profile.PolicyPath,true);
+        var filesButton = ProjectFilesButton(false, () => OpenServerProjectFiles(profile, transport, token,
+            stateRoot.Text != profile.StateRoot || binary.Text != profile.BinaryPath || policy.Text != profile.PolicyPath));
+        paths.Children.Insert(0, filesButton);
         paths.Children.Add(Button("Сохранить пути", async () =>
         {
             var updated = profile with

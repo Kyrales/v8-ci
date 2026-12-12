@@ -7,6 +7,7 @@ namespace V8Ci.Gui.Docker;
 
 public sealed record DockerImage(string Reference, string Id, long SizeBytes, string Context, string Endpoint, string ContextFingerprint)
 {
+    public long? ListedSizeBytes { get; init; }
     public string ShortId => Id.StartsWith("sha256:", StringComparison.Ordinal) && Id.Length == 71 ? Id.Substring(7, 12) : Id;
     public string SizeLabel => SizeBytes >= 1024L * 1024 * 1024 ? $"{SizeBytes / (1024d * 1024 * 1024):0.##} GiB" : $"{SizeBytes / (1024d * 1024):0.##} MiB";
 }
@@ -53,11 +54,13 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
         var before = await runtime.InspectContextAsync(owner, context, ct).ConfigureAwait(false);
         var text = await runtime.ProbeAsync(owner, ["--context", context, "image", "ls", "--no-trunc", "--format", "{{json .}}"], ct).ConfigureAwait(false);
         var images = new List<DockerImage>(); var sizes = new Dictionary<string, long>(StringComparer.Ordinal);
+        var listedSizes = new Dictionary<string, long?>(StringComparer.Ordinal);
         var references = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var line in Lines(text))
         {
             using var parsed = Parse(line); var row = parsed.RootElement;
             var id = row.GetProperty("ID").GetString() ?? throw new JsonException(); ValidateId(id);
+            listedSizes[id] = row.TryGetProperty("Size", out var listedSize) && listedSize.ValueKind == JsonValueKind.String ? DockerImageSize.Parse(listedSize.GetString()) : null;
             var repository = row.GetProperty("Repository").GetString() ?? throw new JsonException();
             var tag = row.GetProperty("Tag").GetString() ?? throw new JsonException();
             var reference = repository == "<none>" || tag == "<none>" ? id : repository + ":" + tag;
@@ -72,7 +75,7 @@ public sealed class DockerClient(string executable, OperationSnapshot owner, IRe
             if (!ids.Contains(id)) throw new IOException("Тег образа изменился во время чтения списка. Обновите список.");
             var size = 0L;
             if (includeSize && !sizes.TryGetValue(id, out size)) { size = await ReadSizeAsync(context, id, id, ct).ConfigureAwait(false); sizes.Add(id, size); }
-            images.Add(new(reference, id, size, context, before.Endpoint, before.Fingerprint));
+            images.Add(new(reference, id, size, context, before.Endpoint, before.Fingerprint) { ListedSizeBytes = includeSize ? null : listedSizes.GetValueOrDefault(id) });
         }
         if (before != await runtime.InspectContextAsync(owner, context, ct).ConfigureAwait(false)) throw new IOException("Docker context изменился во время чтения списка.");
         return images.OrderBy(image => image.Reference, StringComparer.OrdinalIgnoreCase).ToArray();

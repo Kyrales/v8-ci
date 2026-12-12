@@ -565,6 +565,8 @@ public sealed partial class ServerImageBuild
         if (name == "platform.run" && path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
         {
             var temporary = Path.Combine(V8Ci.Gui.Storage.UserStorage.TemporaryRoot, "v8-ci-platform-" + Guid.NewGuid().ToString("N"));
+            using var cleanup = Storage.TemporaryCleanup.Track(temporary, ProjectFiles.ProjectFileCleanup.File,
+                "1. Временный файл платформы удаляется при закрытии файла создавшей операцией");
             using var extracted = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
                 128 * 1024, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
             await BuildContext.CopyZipInstallerAsync(source, extracted, ct);
