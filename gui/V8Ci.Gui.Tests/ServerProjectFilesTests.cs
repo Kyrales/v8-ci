@@ -674,6 +674,7 @@ print('remote metadata projection verified')
         var timestamp=DateTimeOffset.UtcNow.AddDays(old?-10:-1);
         var run=new ProjectFileNode("run",path,ProjectFileKind.Directory){Owner=Project.ProjectId,Bytes=0,
             Measurement=ProjectFileMeasurement.Complete,RetentionRoot="/custom/state/direct",RetentionTimestamp=timestamp};
+        var eligible = true;
         var ssh=new FakeSsh((command,_)=>
         {
             if(command.Contains("project-files-timers"))return Task.FromResult(new ServerCommandResult(0,
@@ -682,12 +683,25 @@ print('remote metadata projection verified')
             using var json=JsonDocument.Parse(Convert.FromBase64String(command.Split('\n')[1].Split(' ').Last().Trim('\'')));
             var mode=json.RootElement.GetProperty("Mode").GetString();
             if(mode=="discover"||json.RootElement.GetProperty("Path").GetString()==path)
-                return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new{Nodes=new[]{run},NextOffset=(int?)null}),""));
+                return Task.FromResult(new ServerCommandResult(0,JsonSerializer.Serialize(new
+                {
+                    Nodes = new[] { eligible ? run : run with { RetentionRoot = null, RetentionTimestamp = null } },
+                    NextOffset = (int?)null
+                }),""));
             throw new IOException();
         });
         ProjectFilesSnapshot? last=null;
-        await foreach(var snapshot in new ServerProjectFiles(Profile,Project,ssh).ReadAsync(default))last=snapshot;
-        Assert.Equal(old?ProjectFileCleanup.Directory:ProjectFileCleanup.None,Assert.Single(Flatten(last!.Roots),node=>node.Path==path).Cleanup);
+        var source = new ServerProjectFiles(Profile, Project, ssh);
+        await foreach(var snapshot in source.ReadAsync(default))last=snapshot;
+        var initial = Assert.Single(Flatten(last!.Roots), node => node.Path == path);
+        Assert.Equal(old ? ProjectFileCleanup.Directory : ProjectFileCleanup.None, initial.Cleanup);
+
+        eligible = false;
+        var refreshed = await source.RefreshDirectoryAsync(last, initial, default);
+        var updated = Assert.Single(Flatten(refreshed.Roots), node => node.Path == path);
+        Assert.Equal(ProjectFileMeasurement.Complete, updated.Measurement);
+        Assert.Equal(ProjectFileCleanup.None, updated.Cleanup);
+        Assert.Empty(updated.CleanupRule);
     }
 
     [Fact]

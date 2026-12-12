@@ -192,12 +192,16 @@ internal sealed class ServerProjectFiles
 
     private sealed record ImagesPackage(string EngineId, string[] Ids, string[] SharedIds, JsonElement Images, bool Partial, Dictionary<string,string>? ListedSizes = null);
 
-    private static IReadOnlyList<ProjectFileNode> ApplyRetention(IReadOnlyList<ProjectFileNode> nodes, IReadOnlyList<ServerProjectFilesTimers.RetentionRule> roots) => nodes.Select(node => node with
+    private const string RetentionCleanupRule = "1. Старые завершённые запуски удаляются по подтверждённому расписанию. Активные запуски пропускаются.";
+
+    private static IReadOnlyList<ProjectFileNode> ApplyRetention(IReadOnlyList<ProjectFileNode> nodes, IReadOnlyList<ServerProjectFilesTimers.RetentionRule> roots) => nodes.Select(node =>
     {
-        Children = ApplyRetention(node.Children, roots),
-        Cleanup = RetainedBy(node, roots) ? ProjectFileCleanup.Directory : node.Cleanup,
-        CleanupRule = RetainedBy(node, roots)
-            ? "1. Старые завершённые запуски удаляются по подтверждённому расписанию. Активные запуски пропускаются." : node.CleanupRule
+        var current = node with { Children = ApplyRetention(node.Children, roots) };
+        if (RetainedBy(current, roots))
+            return current with { Cleanup = ProjectFileCleanup.Directory, CleanupRule = RetentionCleanupRule };
+        return current.CleanupRule == RetentionCleanupRule
+            ? current with { Cleanup = ProjectFileCleanup.None, CleanupRule = "" }
+            : current;
     }).ToArray();
 
     private static bool RetainedBy(ProjectFileNode node, IReadOnlyList<ServerProjectFilesTimers.RetentionRule> rules) =>
@@ -461,7 +465,8 @@ internal sealed class ServerProjectFiles
             }
             catch (IOException)
             {
-                var unavailable = request.Node with { Measurement = ProjectFileMeasurement.Unavailable, ChildrenComplete = false };
+                var unavailable = request.Node with { Measurement = ProjectFileMeasurement.Unavailable,
+                    ChildrenComplete = false, RetentionRoot = null, RetentionTimestamp = null };
                 await publish(current => current with { Roots = Replace(current.Roots, unavailable) });
             }
         }
