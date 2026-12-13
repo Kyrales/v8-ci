@@ -28,7 +28,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
 
     public async Task<DockerExecutionIdentity> InspectAsync(OperationSnapshot owner, string? context, string imageReference, CancellationToken ct)
     {
-        if (!Regex.IsMatch(imageReference, @"\A[a-zA-Z0-9][a-zA-Z0-9._/:-]*(?:@sha256:[a-fA-F0-9]{64})?\z", RegexOptions.CultureInvariant))
+        if (!Regex.IsMatch(imageReference, @"\A[a-zA-Z0-9\[][a-zA-Z0-9._/:\[\]-]*(?:@sha256:[a-fA-F0-9]{64})?\z", RegexOptions.CultureInvariant))
             throw new InvalidOperationException("Укажите образ Docker без неразрешённых переменных.");
         context ??= owner.Environment.GetValueOrDefault("DOCKER_CONTEXT");
         if (string.IsNullOrWhiteSpace(context)) context = (await ProbeAsync(owner, ["context", "show"], ct).ConfigureAwait(false)).Trim();
@@ -76,6 +76,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
     }
 
     internal const string RepoTagsCountFormat = "{{if .RepoTags}}{{len .RepoTags}}{{else}}0{{end}}";
+    internal const string ProbeDiagnosticKey = "v8-ci.docker.probe";
 
     internal static bool IsInspectionArguments(IReadOnlyList<string> args) => args.SequenceEqual(new[] { "context", "show" }) ||
         args.Count == 5 && args[0] == "--context" && args[2] == "info" && args[3] == "--format" && args[4] == "{{json .}}" ||
@@ -99,22 +100,56 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
         var invocation = await new CliClient().StartAsync(snapshot, ct).ConfigureAwait(false);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(ProbeTimeout);
         var text = new StringBuilder(); var oversized = false;
+        var imageInspection = args.Count >= 5 && args[2] == "image" && args[3] == "inspect";
+        var missingImage = false;
+        var unavailable = false;
+        var hasContext = args.Count > 2 && args[0] == "--context";
+        Exception Failure(Exception error, string outcome)
+        {
+            error.Data[ProbeDiagnosticKey] = $"docker {string.Join(" ", args)} · {outcome}";
+            return error;
+        }
         try
         {
             await foreach (var line in invocation.Output.ReadAllAsync(deadline.Token).ConfigureAwait(false))
+            {
                 if (line.Stream == CliOutputStream.StandardOutput)
                 {
                     if (text.Length + line.Text.Length > 128 * 1024) oversized = true;
                     else text.AppendLine(line.Text);
                 }
-            if (await invocation.Completion.WaitAsync(deadline.Token).ConfigureAwait(false) != 0 || oversized || invocation.DroppedOutputLines != 0)
-                throw new IOException("Docker не ответил на проверку. Проверьте context, доступность Docker Desktop и наличие образа.");
+                else
+                {
+                    missingImage |= imageInspection && (line.Text.Contains("No such image", StringComparison.OrdinalIgnoreCase) ||
+                        line.Text.Contains("No such object", StringComparison.OrdinalIgnoreCase));
+                    unavailable |= line.Text.Contains("Cannot connect to the Docker daemon", StringComparison.OrdinalIgnoreCase) ||
+                        line.Text.Contains("error during connect", StringComparison.OrdinalIgnoreCase) ||
+                        line.Text.Contains("failed to connect", StringComparison.OrdinalIgnoreCase) ||
+                        line.Text.Contains("docker daemon is not running", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            var exit = await invocation.Completion.WaitAsync(deadline.Token).ConfigureAwait(false);
+            if (oversized || invocation.DroppedOutputLines != 0)
+                throw Failure(new IOException("Docker вернул неполный результат проверки."), $"неполный вывод, код {exit}");
+            if (exit != 0)
+            {
+                var outcome = $"код {exit}";
+                if (missingImage)
+                    throw Failure(new IOException($"Образ «{args[4]}» отсутствует в Docker. Загрузите его или выберите другой образ."), outcome);
+                if (unavailable)
+                    throw Failure(new IOException("Docker недоступен. Проверьте, что Docker запущен."), outcome);
+                if (args.Count == 3 && args[0] == "context" && args[1] == "inspect")
+                    throw Failure(new IOException($"Не удалось проверить подключение Docker (код {exit})."), outcome);
+                throw Failure(new IOException($"Команда Docker `{(hasContext ? args[2] : args[0])}` завершилась с кодом {exit}."), outcome);
+            }
             return text.ToString();
         }
         catch (OperationCanceledException)
         {
             await invocation.StopProbeAsync().ConfigureAwait(false); ct.ThrowIfCancellationRequested();
-            throw new TimeoutException("Истекло время проверки Docker.");
+            throw Failure(new TimeoutException(imageInspection
+                ? $"Docker не ответил за {ProbeTimeout.TotalSeconds:g} с при проверке образа «{args[4]}»."
+                : $"Docker не ответил за {ProbeTimeout.TotalSeconds:g} с при проверке подключения."), $"таймаут {ProbeTimeout.TotalSeconds:g} с");
         }
     }
     internal static Dictionary<string, string> CreateHostEnvironment(IReadOnlyDictionary<string, string> environment)

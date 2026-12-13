@@ -54,12 +54,13 @@ public sealed class SavedImagePathsTests
         {
             var inputs = new RemoteImageInputs { BaseFormat = RemoteBaseFormat.File, Base = new(@"C:\ib\1Cv8.1CD", "/srv/old/1Cv8.1CD"),
                 Platform = new(@"C:\distr\platform.zip", "/srv/platform.run"), PlatformVersion = "8.5.4.2072",
-                Edt = new(@"C:\distr\edt.tar.gz", "/srv/edt.tar.gz"), EdtVersion = "2026.2.2" };
+                Edt = new(@"C:\distr\edt.tar.gz", "/srv/edt.tar.gz"), EdtVersion = "2026.2.2",
+                RunnerFilePath = @"C:\distr\v8-runner.tar.gz", RunnerVersion = "0.19.14", RunnerServerPath = "/srv/v8-runner" };
             var calls = 0;
             var view = new ImageCompositionView(new ServersView(), null, ssh, draft: new() { Platform = new(@"C:\unsaved.zip") },
                 pathHistory: () => { calls++; return [inputs, inputs]; });
             Assert.Equal(0, calls);
-            foreach (var label in new[] { "Исходная база", "Платформа 1С", "EDT" })
+            foreach (var label in new[] { "Исходная база", "Платформа 1С", "EDT", "v8-runner" })
             {
                 var button = CurrentPcServersViewTests.Walk(view).OfType<Button>().Single(item => AutomationProperties.GetName(item) == "Сохранённые пути: " + label);
                 button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -78,7 +79,10 @@ public sealed class SavedImagePathsTests
             Assert.Equal(inputs.Platform.LocalPath, selected.Platform.LocalPath); Assert.Equal(inputs.PlatformVersion, selected.PlatformVersion);
             Assert.Equal(inputs.Edt.LocalPath, selected.Edt!.LocalPath); Assert.Equal(inputs.EdtVersion, selected.EdtVersion);
             Assert.Null(selected.Base.ExistingServerPath); Assert.Null(selected.Platform.ExistingServerPath); Assert.Null(selected.Edt.ExistingServerPath);
-            Assert.Equal(3, calls);
+            Assert.Equal(inputs.RunnerFilePath, selected.RunnerFilePath);
+            Assert.Null(selected.RunnerServerPath);
+            Assert.Null(selected.RunnerSha256);
+            Assert.Equal(4, calls);
         });
     }
 }

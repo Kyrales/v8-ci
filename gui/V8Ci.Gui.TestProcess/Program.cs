@@ -129,7 +129,11 @@ if (Environment.GetEnvironmentVariable("V8CI_TEST_DOCKER_STATE") is { } dockerSt
     }
     else if (args.Length == 7 && args[0] == "--context" && args[1] == context && args[2] == "image" && args[3] == "inspect")
     {
-        if (state.RootElement.TryGetProperty("imageMissing", out var missing) && missing.GetBoolean()) return 1;
+        if (state.RootElement.TryGetProperty("imageMissing", out var missing) && missing.GetBoolean())
+        {
+            Console.Error.WriteLine("Error response from daemon: No such image: " + args[4]);
+            return 1;
+        }
         if (args[6] == "{{json .Id}}")
         {
             var inspectedId = args[4].StartsWith("sha256:", StringComparison.Ordinal) ? args[4] : state.RootElement.GetProperty("imageId").GetString();

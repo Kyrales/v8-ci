@@ -1213,6 +1213,7 @@ async fn execute_managed_prefix(
             store.verify_resumed_runner(executor_context.identity())
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
         }
+        eprintln!("v8-runner version {}", executor_context.identity().version);
         store
             .write_runner_identity(executor_context.identity())
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -2373,14 +2374,6 @@ async fn run_pipeline(
         .to_owned();
     let progress = ProgressReporter::stderr(config.redactions.clone());
     let started = std::time::Instant::now();
-    progress.emit(
-        ProgressLevel::Info,
-        format!(
-            "Run started: {run_id}; version={}; profile={}",
-            env!("CARGO_PKG_VERSION"),
-            config.selected_profile.as_deref().unwrap_or("default")
-        ),
-    );
     store
         .write_profile(config.selected_profile.as_deref())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -2453,10 +2446,19 @@ async fn run_pipeline(
             }
         };
         if config.requires_runner() {
+            eprintln!("v8-runner version {}", context.identity().version);
             store
                 .write_runner_identity(context.identity())
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
         }
+        progress.emit(
+            ProgressLevel::Info,
+            format!(
+                "Run started: {run_id}; version={}; profile={}",
+                env!("CARGO_PKG_VERSION"),
+                config.selected_profile.as_deref().unwrap_or("default")
+            ),
+        );
         if let Some(identity) = context.docker_identity() {
             store
                 .write_docker_identity(identity)

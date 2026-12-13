@@ -45,7 +45,21 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
     public async Task<ReadinessResult> CheckAsync(OperationSnapshot snapshot, CancellationToken ct, Func<CliInvocation, Task>? invocationStarted = null)
     {
         string? executableHash = null;
-        ReadinessResult Failed(params string[] diagnostics) => new(snapshot, false, diagnostics, executableHash);
+        string Redact(string detail)
+        {
+            foreach (var secret in snapshot.SensitiveValues.Where(value => value.Length > 0).OrderByDescending(value => value.Length))
+                detail = detail.Replace(secret, "[скрыто]", StringComparison.Ordinal);
+            return detail;
+        }
+        ReadinessResult Failed(string diagnostic, Exception? error = null)
+        {
+            var message = Redact(diagnostic);
+            return new(snapshot, false, [message], executableHash)
+            {
+                TechnicalDiagnostics = error?.Data[DockerRuntime.ProbeDiagnosticKey] is string details
+                    ? [message, Redact(details)] : [message]
+            };
+        }
         if (!snapshot.ConfigurationReady) return Failed("Сохраните настройки, устраните ошибки и подтвердите политику хоста.");
         try
         {
@@ -77,9 +91,9 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
                 {
                     scannerIdentity = await docker.InspectAsync(snapshot, Argument(snapshot.Arguments, "--sonar-docker-context"), scannerImage, ct).ConfigureAwait(false);
                 }
-                catch (IOException error)
+                catch (Exception error) when (error is IOException or TimeoutException)
                 {
-                    return Failed($"Ошибка проверки образа SonarScanner {scannerImage}. {error.Message}");
+                    return Failed($"Ошибка проверки образа SonarScanner. {error.Message}", error);
                 }
                 if (Argument(snapshot.Arguments, "--expected-sonar-docker-endpoint") is { } scannerEndpoint && scannerIdentity.Endpoint != scannerEndpoint ||
                     Argument(snapshot.Arguments, "--expected-sonar-docker-image-id") is { } scannerId && scannerIdentity.ImageId != scannerId)
@@ -157,7 +171,7 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             return new(snapshot, true, [], executableHash, prepared, docker, identity, scannerIdentity);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException or TimeoutException)
-        { return Failed("Не удалось проверить проект. Проверьте файлы, CLI и выбранную политику хоста."); }
+        { return Failed(error.Message, error); }
     }
 
     private static string LocalizeDiagnostic(string text)
@@ -193,7 +207,8 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             return "Расположите этапы Vanessa Automation подряд в YAML.";
         if (text.Contains("all VA groups must declare the same needs", StringComparison.Ordinal))
             return "У всех групп Vanessa Automation должны быть одинаковые зависимости needs. Проверьте этапы v8.test.va в YAML.";
-        return "Проверка не пройдена. Подробности ошибки — в журнале команды CLI.";
+        var detail = text.StartsWith("v8-ci: ", StringComparison.Ordinal) ? text["v8-ci: ".Length..] : text;
+        return "Ошибка CLI. " + detail;
     }
 
     private static OperationSnapshot ValidationSnapshot(OperationSnapshot snapshot)

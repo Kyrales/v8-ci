@@ -16,7 +16,7 @@ public sealed class ReadinessTests
     [InlineData("invalid YAML configuration: unexpected token", "YAML")]
     [InlineData("unknown pipeline step v8.unknown", "v8.unknown")]
     [InlineData("all VA groups must declare the same needs", "needs")]
-    [InlineData("unexpected internal validation error", "журнал")]
+    [InlineData("unexpected internal validation error", "Ошибка CLI. unexpected internal validation error")]
     public async Task FailedValidationExplainsProblemInRussianAndKeepsTechnicalDetails(string diagnostic, string expected)
     {
         await WithReadyProject(async (project, documents, _) => {
@@ -214,6 +214,14 @@ public sealed class ReadinessTests
             Assert.Contains(imageId, result.PreparedSnapshot.Arguments);
             Assert.Contains("docker-tag|npipe:////./pipe/dockerDesktopLinuxEngine|registry.example/ci:latest", result.PreparedSnapshot.ResourceKeys);
             Assert.True(await result.IsCurrentAsync(result.PreparedSnapshot, CancellationToken.None));
+            await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux",
+                endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine", imageId, imageMissing = true }));
+            var missing = await new ReadinessService(docker).CheckAsync(snapshot, CancellationToken.None);
+            Assert.False(missing.CanRun);
+            var error = Assert.Single(missing.Diagnostics);
+            Assert.Contains("Образ «registry.example/ci:latest» отсутствует в Docker", error);
+            Assert.DoesNotContain("desktop-linux", error);
+            Assert.Contains(missing.TechnicalDiagnostics, line => line.Contains("docker --context desktop-linux image inspect") && line.Contains("код 1"));
             await File.WriteAllTextAsync(state, JsonSerializer.Serialize(new { context = "desktop-linux", endpoint = "tcp://changed.example:2376", imageId }));
             Assert.False(await result.IsCurrentAsync(result.PreparedSnapshot, CancellationToken.None));
         });
