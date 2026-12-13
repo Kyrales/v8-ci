@@ -161,13 +161,18 @@ impl<'a> LocalExecutor<'a> {
                         env.entry(name.into()).or_insert(path);
                     }
                 }
-                // EDT installed via the per-user launcher can be visible only on PATH.
-                if let std::collections::btree_map::Entry::Vacant(path) = env.entry("PATH".into())
-                    && let Ok(edt) = crate::process::resolve_executable(Path::new("1cedtcli.exe"))
-                    && let Some(directory) = edt.parent()
-                    && let Ok(search_path) = std::env::join_paths([directory])
-                {
-                    path.insert(search_path);
+                // EDT and its JVM may be installed outside the runner's default search roots.
+                if let std::collections::btree_map::Entry::Vacant(path) = env.entry("PATH".into()) {
+                    let directories = ["1cedtcli.exe", "java.exe"]
+                        .into_iter()
+                        .filter_map(|tool| crate::process::resolve_executable(Path::new(tool)).ok())
+                        .filter_map(|tool| tool.parent().map(Path::to_owned))
+                        .collect::<Vec<_>>();
+                    if !directories.is_empty()
+                        && let Ok(search_path) = std::env::join_paths(directories)
+                    {
+                        path.insert(search_path);
+                    }
                 }
             }
         }
