@@ -152,11 +152,22 @@ impl<'a> LocalExecutor<'a> {
             // needs UTF-8 to open the Cyrillic filenames referenced in XML.
             env.entry("LANG".into()).or_insert_with(|| "C.UTF-8".into());
             #[cfg(windows)]
-            // Designer needs the Windows user profile to initialize in batch mode.
-            for name in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
-                if let Some(path) = std::env::var_os(name).filter(|path| Path::new(path).is_absolute())
+            {
+                // Designer needs the Windows user profile to initialize in batch mode.
+                for name in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+                    if let Some(path) =
+                        std::env::var_os(name).filter(|path| Path::new(path).is_absolute())
+                    {
+                        env.entry(name.into()).or_insert(path);
+                    }
+                }
+                // EDT installed via the per-user launcher can be visible only on PATH.
+                if let std::collections::btree_map::Entry::Vacant(path) = env.entry("PATH".into())
+                    && let Ok(edt) = crate::process::resolve_executable(Path::new("1cedtcli.exe"))
+                    && let Some(directory) = edt.parent()
+                    && let Ok(search_path) = std::env::join_paths([directory])
                 {
-                    env.entry(name.into()).or_insert(path);
+                    path.insert(search_path);
                 }
             }
         }
