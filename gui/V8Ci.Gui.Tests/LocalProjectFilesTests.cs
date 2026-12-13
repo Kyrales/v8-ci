@@ -274,6 +274,32 @@ public sealed class LocalProjectFilesTests : IDisposable
     }
 
     [Fact]
+    public async Task ServerDistributionsAreExcludedFromLocalBuildAndShowOnlyLatestScannerArchive()
+    {
+        var config = Write("repo/v8ci.yaml", "project: v8project.yaml\n");
+        var project = new LocalProjectFilesProject(new("current", Path.Combine(root, "repo")), config);
+        var distribution = Path.Combine(root, "repo", "build", "offline");
+        var prefix = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(SonarScannerDownload.Reference)));
+        var first = Write($"repo/build/offline/06_SonarScanner/{prefix}-{new string('a', 64)}.tar", "first");
+        var latest = Write($"repo/build/offline/06_SonarScanner/{prefix}-{new string('b', 64)}.tar", "latest");
+        File.SetLastWriteTimeUtc(first, DateTime.UtcNow.AddDays(-1));
+        File.WriteAllText(first + ".json", "{}");
+        File.WriteAllText(latest + ".json", "{}");
+        Write("repo/build/offline/06_SonarScanner/blob-data", "temporary");
+        var user = Path.Combine(root, "user/.v8-ci");
+        var local = new LocalProjectFiles(project, [], user, [], excludedDistributionRoots: [distribution]);
+        Assert.DoesNotContain(All((await Read(local)).Roots), node => node.Path == distribution);
+
+        var serverFiles = new LocalProjectFiles(project, [], user, [distribution]);
+        var scanner = Assert.Single(serverFiles.ReadDistributionRoot(distribution, default).Children);
+        var archive = Assert.Single(scanner.Children);
+        Assert.Equal(latest, archive.Path);
+        Assert.Equal(ProjectFileCleanup.Contents, scanner.Cleanup);
+        Assert.Equal(ProjectFileCleanup.File, archive.Cleanup);
+    }
+
+    [Fact]
     public async Task OnlyConfiguredManagedComponentManifestAddsCleanupAnnotation()
     {
         Write("repo/v8ci.yaml", "project: v8project.yaml\n");
@@ -423,7 +449,7 @@ public sealed class LocalProjectFilesTests : IDisposable
             var nodes=All((await Read(source)).Roots).ToArray();
             Assert.Contains(nodes,node=>node.Path==temporary&&node.Cleanup==ProjectFileCleanup.File);
             Assert.Contains(nodes,node=>node.Path==folder&&node.Cleanup==ProjectFileCleanup.Directory);
-            Assert.Contains(nodes,node=>node.Path==scanner&&node.Cleanup==ProjectFileCleanup.File);
+            Assert.DoesNotContain(nodes,node=>node.Path==scanner);
             Assert.Contains(nodes,node=>node.Name=="temporary"&&node.Cleanup==ProjectFileCleanup.Contents);
         }
         var after=All((await Read(Source())).Roots).ToArray();

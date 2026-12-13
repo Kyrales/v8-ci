@@ -50,7 +50,7 @@ public sealed class RegistryImageDownloadTests
         finally {root.Delete(true);}
     }
     [Fact]
-    public async Task ChangedLatestWithUnchangedLayersStillInstallsNewConfigAndKeepsOldArchive()
+    public async Task ChangedLatestKeepsOnlyTheNewArchiveAndLeavesUnmanagedFilesAlone()
     {
         var root=Directory.CreateTempSubdirectory();
         try
@@ -58,16 +58,23 @@ public sealed class RegistryImageDownloadTests
             var handler=new RegistryFixture();using var http=new HttpClient(handler);var download=new RegistryImageDownload(http);
             string firstPath;
             using(var first=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default))firstPath=first.ArchivePath;
+            var cache = Path.GetDirectoryName(firstPath)!;
+            var unrelated = Path.Combine(cache, "manual.tar");
+            File.WriteAllText(unrelated, "keep");
             var reads=handler.BlobReads;handler.RuntimeVersion="new";
             using var second=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default);
-            Assert.NotEqual(firstPath,second.ArchivePath);Assert.True(File.Exists(firstPath));
-            Assert.Equal(reads+1,handler.BlobReads);
+            Assert.NotEqual(firstPath,second.ArchivePath);Assert.False(File.Exists(firstPath));
+            Assert.False(File.Exists(firstPath + ".json"));
+            Assert.True(File.Exists(unrelated));
+            Assert.Empty(Directory.GetFiles(cache, "blob-*"));
+            Assert.Empty(Directory.GetFiles(cache, "layer-*"));
+            Assert.Equal(reads+2,handler.BlobReads);
             Assert.Equal("new",second.Metadata.RuntimeConfig.GetProperty("Labels").GetProperty("version").GetString());
         }
         finally {root.Delete(true);}
     }
     [Fact]
-    public async Task LatestIsResolvedEachTimeButVerifiedBlobsAndArchiveAreReusedWithoutDocker()
+    public async Task LatestIsResolvedEachTimeButVerifiedArchiveIsReusedWithoutDocker()
     {
         var root=Directory.CreateTempSubdirectory();
         try
@@ -88,12 +95,12 @@ public sealed class RegistryImageDownloadTests
             var blobs=handler.BlobReads;
             using(var second=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default))
                 Assert.Equal(archive,second.ArchivePath);
-            Assert.Equal(blobs,handler.BlobReads);
+            Assert.Equal(blobs+1,handler.BlobReads);
             Assert.Equal(2,handler.LatestReads);
             File.WriteAllText(archive,"broken");
             using(var repaired=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default))
                 Assert.True(new FileInfo(repaired.ArchivePath).Length>100);
-            Assert.Equal(blobs,handler.BlobReads);
+            Assert.Equal(blobs+3,handler.BlobReads);
         }
         finally {root.Delete(true);}
     }

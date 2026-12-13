@@ -22,6 +22,7 @@ internal sealed class LocalProjectFiles
     private readonly LocalProjectFilesProject[] projects;
     private readonly string userRoot;
     private readonly string[] distributionRoots;
+    private readonly HashSet<string> excludedDistributionRoots;
     private readonly Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages;
     private readonly Func<Action<ProjectFileNode>, CancellationToken, Task>? readImageProgress;
     private readonly TimeSpan timeout;
@@ -31,12 +32,15 @@ internal sealed class LocalProjectFiles
         string userRoot, IReadOnlyList<string> distributionRoots,
         Func<CancellationToken, Task<IReadOnlyList<ProjectFileNode>>>? readImages = null, TimeSpan? timeout = null,
         Func<string, IEnumerable<string>>? enumerate = null,
-        Func<Action<ProjectFileNode>, CancellationToken, Task>? readImageProgress = null)
+        Func<Action<ProjectFileNode>, CancellationToken, Task>? readImageProgress = null,
+        IEnumerable<string>? excludedDistributionRoots = null)
     {
         this.current = current;
         projects = new[] { current }.Concat(others.Where(other => other.Project.Id != current.Project.Id)).ToArray();
         this.userRoot = Path.GetFullPath(userRoot);
         this.distributionRoots = distributionRoots.Where(path => !string.IsNullOrWhiteSpace(path)).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        this.excludedDistributionRoots = (excludedDistributionRoots ?? []).Where(Path.IsPathFullyQualified)
+            .Select(path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path))).ToHashSet(StringComparer.OrdinalIgnoreCase);
         this.readImages = readImages;
         this.readImageProgress = readImageProgress;
         this.timeout = timeout ?? TimeSpan.FromSeconds(45);
@@ -129,19 +133,9 @@ internal sealed class LocalProjectFiles
             foreach (var project in projects.Skip(1)) ReadProjectAndPublish(project);
             foreach (var directory in distributionRoots)
             {
-                if (Protected(directory)) continue;
                 if (directory.Equals(userRoot, StringComparison.OrdinalIgnoreCase) || IsInside(directory, userRoot)) continue;
-                var components = new List<ProjectFileNode>();
-                foreach (var component in OfflineComponentCache.Components.Append("06_SonarScanner"))
-                {
-                    FileProgress();
-                    var path = Path.Combine(directory, component);
-                    if (!Directory.Exists(path)) continue;
-                    components.Add(Scan(path, null, "Компоненты для сборки образа", fileToken, activity: FileProgress));
-                }
-                if (components.Count == 0) continue;
-                var root = new ProjectFileNode(directory, directory, ProjectFileKind.Directory)
-                { Description = "Каталог файлов для образа на текущем ПК", Children = components };
+                var root = ReadDistributionRoot(directory, fileToken, FileProgress);
+                if (root.Children.Count == 0) continue;
                 channel.Writer.TryWrite(value => ContainsPath(value.Roots, directory) ? value : value with
                 { Roots = value.Roots.Where(node => node.Kind != ProjectFileKind.Images).Append(root)
                     .Concat(value.Roots.Where(node => node.Kind == ProjectFileKind.Images)).ToArray() });
@@ -176,6 +170,21 @@ internal sealed class LocalProjectFiles
         }
         ct.ThrowIfCancellationRequested();
         yield return snapshot with { Roots = Finish(snapshot.Roots), CleanupPaths = CleanupPaths(snapshot.Roots) };
+    }
+
+    internal ProjectFileNode ReadDistributionRoot(string directory, CancellationToken ct, Action? activity = null)
+    {
+        var root = Metadata(directory, null, "Дистрибутивы для выбранного сервера на текущем ПК", ProjectFileKind.Directory);
+        if (root.Measurement != ProjectFileMeasurement.Complete || root.Kind != ProjectFileKind.Directory || Protected(directory)) return root;
+        var components = new List<ProjectFileNode>();
+        foreach (var component in OfflineComponentCache.Components.Append(SonarScannerDownload.Source.CacheComponent))
+        {
+            ct.ThrowIfCancellationRequested();
+            activity?.Invoke();
+            var path = Path.Combine(directory, component);
+            if (Directory.Exists(path)) components.Add(Scan(path, null, "Компоненты для сборки образа", ct, activity: activity));
+        }
+        return root with { Children = components, Bytes = components.Count == 0 ? 0 : null };
     }
 
     private ProjectFileNode ReadProject(LocalProjectFilesProject project, CancellationToken ct, Action<ProjectFileNode> progress, Action? activity = null)
@@ -279,6 +288,25 @@ internal sealed class LocalProjectFiles
         ct.ThrowIfCancellationRequested();
         var node = Metadata(path, owner, description, ProjectFileKind.Directory);
         if (node.Measurement != ProjectFileMeasurement.Complete || node.Kind != ProjectFileKind.Directory) return node;
+        if (node.Name == SonarScannerDownload.Source.CacheComponent && distributionRoots.Contains(Path.GetDirectoryName(path), StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                const string rule = "Прежний архив удаляется после проверки актуального образа SonarScanner";
+                var latest = enumerate(path).Where(file => SonarScannerDownload.IsArchiveName(Path.GetFileName(file)) && File.Exists(file + ".json"))
+                    .Select(file => Metadata(file, owner, "Архив образа SonarScanner", ProjectFileKind.File))
+                    .Where(file => file.Kind == ProjectFileKind.File && file.Measurement == ProjectFileMeasurement.Complete)
+                    .OrderByDescending(file => file.Modified).ThenBy(file => file.Name, StringComparer.Ordinal).FirstOrDefault();
+                return latest is null ? node with { Bytes = 0 } : node with
+                {
+                    Description = "Архив для установки SonarScanner на сервере",
+                    Children = [latest with { Cleanup = ProjectFileCleanup.File, CleanupRule = rule }],
+                    Cleanup = ProjectFileCleanup.Contents, CleanupRule = rule
+                };
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { return node with { Measurement = ProjectFileMeasurement.Unavailable }; }
+        }
         // Only the aggregate metadata leaves the protected store; names and contents stay private.
         if (path.Equals(Path.Combine(userRoot, "security", "secrets"), StringComparison.OrdinalIgnoreCase))
             return MeasureOpaque(node, ct, activity);
@@ -289,6 +317,7 @@ internal sealed class LocalProjectFiles
             {
                 ct.ThrowIfCancellationRequested();
                 activity?.Invoke();
+                if (excludedDistributionRoots.Contains(Path.TrimEndingDirectorySeparator(child))) continue;
                 var childDescription = userStore ? UserDescription(child) : "";
                 var metadata = Metadata(child, owner, childDescription, ProjectFileKind.File);
                 if (metadata.Kind == ProjectFileKind.Directory)
