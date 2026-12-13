@@ -1034,10 +1034,12 @@ fn cleanup_deletes_only_registered_database_payloads() {
     let mut store = create_store(temp.path()).expect("create store");
     let payload = store.root().join("prepared/1Cv8.1CD");
     let ibcmd = store.root().join("ibcmd-data");
+    let runner_ibcmd = store.root().join("steps/v8.make.cf/attempt-1/private/runner-work/ibcmd-data");
     let seed = store.root().join("seed/1Cv8.1CD");
     let log = store.root().join("steps/prepare/stdout.log");
     write_file(&payload, b"database");
     write_file(&ibcmd.join("data.bin"), b"database");
+    write_file(&runner_ibcmd.join("data.bin"), b"database");
     write_file(&seed, b"seed");
     write_file(&log, b"log");
     store
@@ -1046,13 +1048,17 @@ fn cleanup_deletes_only_registered_database_payloads() {
     store
         .register_infobase(DatabasePayloadKind::IbcmdData, &ibcmd)
         .expect("register ibcmd");
+    store
+        .register_infobase(DatabasePayloadKind::IbcmdData, &runner_ibcmd)
+        .expect("register modern runner ibcmd");
 
     let outcome = store.cleanup_infobases().expect("cleanup");
     assert!(outcome.remaining.is_empty());
-    assert_eq!(outcome.total_bytes, 16);
+    assert_eq!(outcome.total_bytes, 24);
     assert_eq!(outcome.entries[0].kind, DatabasePayloadKind::PreparedOneCd);
     assert!(!payload.exists());
     assert!(!ibcmd.exists());
+    assert!(!runner_ibcmd.exists());
     assert_eq!(fs::read(seed).expect("seed preserved"), b"seed");
     assert_eq!(fs::read(log).expect("log preserved"), b"log");
 }

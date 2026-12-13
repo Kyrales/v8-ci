@@ -574,15 +574,16 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
         }
         if server_mutation {
-            if result.is_err()
+            if let Err(primary) = &result
                 && let Err(error) = self.provider.reconcile_external_state_shared(store).await
             {
                 if let Err(error) = preserve_primary(store) {
                     return infra(&self.config.redactions, "prepare.primary-record", error);
                 }
-                return StepExecutionOutcome::infra(
+                return infra(
+                    &self.config.redactions,
                     "prepare.reconcile",
-                    format!("prepare failed and server mutation reconciliation failed: {error}"),
+                    format!("{primary}; server mutation reconciliation failed: {error}"),
                 );
             }
             if let Err(error) = store.with(|store| store.complete_reservation_mutation()) {
@@ -1155,6 +1156,11 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         }.map_err(|error| error.to_string())?;
 
         if temporary {
+            let data = config.path().parent().ok_or("missing release config directory")?
+                .join("runner-work/ibcmd-data");
+            std::fs::create_dir(&data).map_err(|error| error.to_string())?;
+            store.register_infobase(DatabasePayloadKind::IbcmdData, &data)
+                .map_err(|error| error.to_string())?;
             let create_args: &[_] = match layout.format {
                 SourceFormat::Designer => &["--empty"],
                 SourceFormat::Edt => &[],
@@ -4006,14 +4012,12 @@ impl RuntimeServerOperations<'_, '_> {
         let root = self.executor.run_root().join("steps/v8-prepare/private/server-runner");
         let state = self.executor.map_path(&root.join("state"))
             .map_err(|error| failed(error.to_string()))?;
-        let (server_host, port) = server_host_port(&self.server)?;
+        let (server_host, _) = server_host_port(&self.server)?;
         let (cluster_host, _) = server_host_port(&self.cluster_host)?;
-        let server = if cluster_host.eq_ignore_ascii_case(&server_host) {
-            self.server.clone()
-        } else {
-            format!("{cluster_host}:{port}")
-        };
-        let connection = format!("Srvr={server};Ref={}", reference_name(reference)?);
+        if !cluster_host.eq_ignore_ascii_case(&server_host) {
+            return Err(failed(format!("v8-runner cannot use a different cluster_host ({cluster_host}) from the database server ({server_host})")));
+        }
+        let connection = format!("Srvr={};Ref={}", self.server, reference_name(reference)?);
         let mut infobase = serde_json::json!({"connection": connection, "cluster":{"ras":self.ras_endpoint}});
         if let Some(auth) = &self.cluster_auth {
             infobase["cluster"]["user"] = serde_json::json!(auth.user);
@@ -4067,8 +4071,8 @@ impl RuntimeServerOperations<'_, '_> {
                 {
                     ServerOperationError::Uncertain { message: error.to_string() }
                 }
-                ManagedError::Executor(ExecutorError::Process(ProcessError::Cancelled))
-                    if operation != "infobase.restore" => ServerOperationError::Cancelled,
+                ManagedError::Executor(ExecutorError::Process(ProcessError::Cancelled)) =>
+                    ServerOperationError::Cancelled,
                 ManagedError::Executor(_) | ManagedError::Receipt { .. }
                     if operation == "infobase.restore" => ServerOperationError::Uncertain { message: error.to_string() },
                 _ => failed(error.to_string()),

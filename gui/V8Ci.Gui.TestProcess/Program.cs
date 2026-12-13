@@ -229,7 +229,11 @@ if (args.Contains("validate"))
     }
     if (Environment.GetEnvironmentVariable("V8CI_TEST_MUTATE_PATH") is { } mutated) await File.AppendAllTextAsync(mutated, "# changed during validation\n");
     var exit = int.Parse(Environment.GetEnvironmentVariable("V8CI_TEST_VALIDATE_EXIT") ?? "0");
-    if (exit != 0) Console.Error.WriteLine(Environment.GetEnvironmentVariable("V8CI_TEST_VALIDATE_DIAGNOSTIC") ?? "validation failed");
+    if (exit != 0)
+    {
+        Console.Error.WriteLine("v8-ci version 0.1.28, profile local, pipeline ci");
+        Console.Error.WriteLine(Environment.GetEnvironmentVariable("V8CI_TEST_VALIDATE_DIAGNOSTIC") ?? "validation failed");
+    }
     Console.WriteLine(JsonSerializer.Serialize(new { protocol = 1, @event = "invocation-finished", exit_code = exit }));
     return exit;
 }

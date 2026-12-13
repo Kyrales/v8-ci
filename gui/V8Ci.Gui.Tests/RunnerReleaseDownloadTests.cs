@@ -54,7 +54,8 @@ public sealed class RunnerReleaseDownloadTests:IDisposable
     [InlineData(true, "0.20.1")]
     public async Task LocalRunnerUsesSelectedBytesWithoutRepository(bool archive, string version)
     {
-        binary = [.. Binary(), .. System.Text.Encoding.ASCII.GetBytes("v8-runner" + version + "\0")];
+        binary = [.. Binary(), .. System.Text.Encoding.ASCII.GetBytes("v8-runner" + version + "\0"),
+            .. "V8TR_MAINTENANCE_CODE\0restore-pending\0retain-junit\0"u8];
         var path = Path.Combine(root, archive ? "runner.tar.gz" : "runner");
         await File.WriteAllBytesAsync(path, archive ? Archive() : binary);
         var inputs = new RemoteImageInputs { RunnerRepository = "offline", RunnerFilePath = path };
@@ -84,7 +85,7 @@ public sealed class RunnerReleaseDownloadTests:IDisposable
     public async Task ChangedLocalRunnerCannotBeReplacedByOldCachedBytes()
     {
         var path = Path.Combine(root, "runner");
-        binary = [.. Binary(), .. "v8-runner0.19.14\0"u8];
+        binary = [.. Binary(), .. "v8-runner0.19.14\0V8TR_MAINTENANCE_CODE\0restore-pending\0retain-junit\0"u8];
         await File.WriteAllBytesAsync(path, binary);
         using var prepared = await RunnerReleaseDownload.PrepareLocalAsync(path, default);
         binary[^1] = 1;
@@ -95,6 +96,16 @@ public sealed class RunnerReleaseDownloadTests:IDisposable
             RunnerVersion = prepared.Version, RunnerSha256 = prepared.Sha256
         };
         await Assert.ThrowsAsync<IOException>(() => RunnerReleaseDownload.PrepareAsync(inputs, default));
+    }
+
+    [Fact]
+    public async Task LocalRunnerRejectsModernBinaryWithoutTheRequiredContract()
+    {
+        var path = Path.Combine(root, "runner");
+        binary = [.. Binary(), .. "v8-runner0.19.14\0retain-junit\0"u8];
+        await File.WriteAllBytesAsync(path, binary);
+        var error = await Assert.ThrowsAsync<IOException>(() => RunnerReleaseDownload.PrepareLocalAsync(path, default));
+        Assert.Contains("несовместима с v8-ci", error.Message);
     }
 
     [Fact]

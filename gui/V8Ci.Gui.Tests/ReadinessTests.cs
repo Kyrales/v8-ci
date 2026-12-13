@@ -28,6 +28,7 @@ public sealed class ReadinessTests
             Assert.All(result.Diagnostics, text => Assert.Matches("[А-Яа-яЁё]", text));
             Assert.Contains(result.Diagnostics, text => text.Contains(expected, StringComparison.Ordinal));
             Assert.DoesNotContain(diagnostic, result.Diagnostics);
+            Assert.DoesNotContain(result.Diagnostics, text => text.Contains("v8-ci version"));
             Assert.Contains(diagnostic, result.TechnicalDiagnostics);
         });
     }

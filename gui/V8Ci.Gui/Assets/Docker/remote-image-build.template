@@ -99,6 +99,23 @@ else
     version=${BASH_REMATCH[1]}
     [[ $expected_version == - || $version == "$expected_version" ]]
 fi
+runner_core=${version%%+*}
+case "$runner_core" in
+    0.11.2|0.11.3) ;;
+    *)
+        if [[ ! $runner_core =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+            [[ $(printf '%s\n' 0.19.14 "$runner_core" | sort -V | head -n 1) != 0.19.14 ]]; then
+            echo "Неподдерживаемая версия v8-runner: $version" >&2
+            exit 1
+        fi
+        for marker in V8TR_MAINTENANCE_CODE restore-pending retain-junit; do
+            if ! grep -aqF -- "$marker" context/inputs/v8-runner; then
+                echo "Эта сборка v8-runner несовместима с v8-ci. Нужна поддержка обслуживания базы и сохранения JUnit." >&2
+                exit 1
+            fi
+        done
+        ;;
+esac
 printf '%s\n' "$actual · $commit"
 sed -i "s/{{RUNNER_PLACEHOLDER}}/$version/g" context/Dockerfile
 

@@ -141,8 +141,11 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
                 if (exit != 0)
                 {
                     var details = diagnostics.Count == 0 ? [$"Проверка CLI завершилась с кодом {exit}."] : diagnostics.ToArray();
-                    var errors = details.Where(text => !text.Contains("[INFO]", StringComparison.Ordinal)).ToArray();
-                    return new(snapshot, false, (errors.Length == 0 ? details : errors).Select(LocalizeDiagnostic).Distinct().ToArray(), executableHash)
+                    var errors = details.Where(text => !text.Contains("[INFO]", StringComparison.Ordinal)
+                        && !text.StartsWith("v8-ci version ", StringComparison.Ordinal)
+                        && !text.StartsWith("v8-runner version ", StringComparison.Ordinal)).ToArray();
+                    return new(snapshot, false, (errors.Length == 0 ? [$"Проверка CLI завершилась с кодом {exit}."] :
+                        errors.Select(LocalizeDiagnostic).Distinct().ToArray()), executableHash)
                     { TechnicalDiagnostics = details };
                 }
             }
@@ -164,10 +167,12 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             }
             if (!await FilesMatchAsync(snapshot, ct).ConfigureAwait(false) || await HashAsync(snapshot.Executable, ct).ConfigureAwait(false) != executableHash)
                 return Failed("Настройки или CLI изменились во время проверки. Повторите проверку.");
-            if (docker is not null && identity is not null && !await docker.IsCurrentAsync(prepared, identity, ct).ConfigureAwait(false))
-                return Failed("Docker context или образ изменился во время проверки.");
-            if (docker is not null && scannerIdentity is not null && !await docker.IsCurrentAsync(prepared, scannerIdentity, ct).ConfigureAwait(false))
-                return Failed("Docker context или образ SonarScanner изменился во время проверки.");
+            if (docker is not null && identity is not null &&
+                await docker.InspectAsync(prepared, identity.Context, identity.ImageReference, ct).ConfigureAwait(false) != identity)
+                return Failed("Подключение Docker или образ запуска CI изменилось во время проверки.");
+            if (docker is not null && scannerIdentity is not null &&
+                await docker.InspectAsync(prepared, scannerIdentity.Context, scannerIdentity.ImageReference, ct).ConfigureAwait(false) != scannerIdentity)
+                return Failed("Подключение Docker или образ SonarScanner изменилось во время проверки.");
             return new(snapshot, true, [], executableHash, prepared, docker, identity, scannerIdentity);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException or TimeoutException)

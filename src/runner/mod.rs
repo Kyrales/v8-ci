@@ -697,10 +697,13 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 .map_err(|error| RunnerClientError::ExternalLog(error.to_string()))?;
             }
         }
-        if validate_external_log_chain(operation_root, Path::new("logs/platform")).is_ok()
-            && let Ok(platform_dir) = operation_dir.open_dir("logs/platform")
-            && let Ok(entries) = platform_dir.entries()
-        {
+        for log_directory in ["logs/platform", "private/runner-work/logs/platform"] {
+            let Ok(()) = validate_external_log_chain(operation_root, Path::new(log_directory)) else {
+                continue;
+            };
+            let Ok(entries) = operation_dir.open_dir(log_directory).and_then(|dir| dir.entries()) else {
+                continue;
+            };
             let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
@@ -710,10 +713,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     .and_then(|value| value.to_str())
                     == Some("log")
                 {
-                    sources.push((
-                        format!("logs/platform/{}", name.to_string_lossy()),
-                        operation_root.join("logs/platform").join(name),
-                    ));
+                    let path = operation_root.join(log_directory).join(&name);
+                    if !sources.iter().any(|(_, existing)| existing == &path) {
+                        sources.push((format!("{log_directory}/{}", name.to_string_lossy()), path));
+                    }
                 }
             }
         }

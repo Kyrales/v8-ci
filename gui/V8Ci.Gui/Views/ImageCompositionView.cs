@@ -314,7 +314,15 @@ internal sealed class ImageCompositionView : StackPanel
         AddSavedPaths(edtFile, ImageInputKind.Edt, "EDT", item =>
         { selectLocal[edtFile](); edtVersion.Text = item.Version ?? ""; edtFile.Text = item.Path; });
         AddSavedPaths(runnerFile, ImageInputKind.Runner, "v8-runner", item =>
-        { selectLocal[runnerFile](); runnerFile.Text = item.Path; });
+        {
+            if (runnerMode.SelectedIndex == 2 && runnerFile.Text == item.Path)
+                _ = CheckRunnerFileAsync();
+            else
+            {
+                selectLocal[runnerFile]();
+                runnerFile.Text = item.Path;
+            }
+        });
         Refresh();
         if (runnerMode.SelectedIndex == 2) _ = CheckRunnerFileAsync();
     }

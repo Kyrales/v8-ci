@@ -1,9 +1,10 @@
 use crate::config::RedactionSet;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
-use crate::process::{ProcessLogContext, ProcessSensitivity, ProcessStatus};
+use crate::process::{ProcessError, ProcessLogContext, ProcessSensitivity, ProcessStatus};
 use serde_json::Value;
 use std::{
     ffi::OsString,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -86,6 +87,17 @@ impl ManagedConfig {
         maintenance_code: Option<crate::config::SecretString>,
         cancellation: CancellationToken,
     ) -> Result<super::envelope::ModernEnvelope<Value>, ManagedError> {
+        let critical_restore = operation == "infobase.restore" && maintenance_code.is_some();
+        if cancellation.is_cancelled() {
+            return Err(ExecutorError::Process(ProcessError::Cancelled).into());
+        }
+        // The runner owns the non-interruptible write and its maintenance marker.
+        // An outer timeout or process-tree kill would bypass that contract.
+        let timeout = if critical_restore {
+            Duration::MAX
+        } else {
+            Duration::from_secs(600)
+        };
         let config = executor.map_path(&self.directory.join("effective.yaml"))?;
         let mut command_args = vec![
             "--config".into(),
@@ -103,19 +115,41 @@ impl ManagedConfig {
             args: command_args,
             cwd: self.directory.clone(),
             env: Default::default(),
-            timeout: Duration::from_secs(600),
+            timeout,
             sensitivity: ProcessSensitivity::sensitive(redactions.clone()),
             id: ExecutionId::recorded(operation, 0),
-            log,
+            log: log.clone(),
         };
         let output = match maintenance_code {
             Some(code) => {
                 executor
                     .run_runner_maintenance(command, code, cancellation)
-                    .await?
+                    .await
             }
-            None => executor.run(command, cancellation).await?,
+            None => executor.run(command, cancellation).await,
         };
+        if let Some(log) = log {
+            let filename = match operation {
+                "infobase.restore" => Some("infobase-restore.log"),
+                "infobase.dump" => Some("infobase-dump.log"),
+                "download" => Some("configuration-export.log"),
+                _ => None,
+            };
+            if let Some(filename) = filename {
+                let relative = Path::new("work/logs/platform").join(filename);
+                if super::validate_external_log_chain(&self.directory, &relative).is_ok()
+                    && let Ok(directory) = cap_std::fs::Dir::open_ambient_dir(&self.directory, cap_std::ambient_authority())
+                    && let Ok(file) = super::open_external_log_nofollow(&directory, &relative)
+                {
+                    let mut bytes = Vec::new();
+                    if file.take(64 * 1024).read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+                        let detail = redactions.redact(&String::from_utf8_lossy(&bytes));
+                        let _ = log.stage.message("ЛОГ-ФАЙЛ", format!("{operation} · {filename}\n{detail}")).await;
+                    }
+                }
+            }
+        }
+        let output = output?;
         let reply: super::envelope::ModernEnvelope<Value> =
             serde_json::from_str(&output.stdout.text).map_err(|error| ManagedError::Receipt {
                 operation,

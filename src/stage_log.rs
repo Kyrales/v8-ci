@@ -346,7 +346,8 @@ async fn run_writer(
                                 write_structural(&path, &mut writer, &redactions, category, &message, &mut line_open).await?;
                             }
                             StageLogEvent::ProcessStarted { process, command, timeout } => {
-                                let message = format!("Начало: {process}; таймаут={}", format_human_duration(timeout));
+                                let limit = if timeout == Duration::MAX { "без ограничения".to_owned() } else { format_human_duration(timeout) };
+                                let message = format!("Начало: {process}; таймаут={limit}");
                                 write_structural(&path, &mut writer, &redactions, "ПРОЦЕСС", &message, &mut line_open).await?;
                                 write_structural(&path, &mut writer, &redactions, "КОМАНДА", &command, &mut line_open).await?;
                             }

@@ -101,6 +101,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(ProbeTimeout);
         var text = new StringBuilder(); var oversized = false;
         var imageInspection = args.Count >= 5 && args[2] == "image" && args[3] == "inspect";
+        var singleImage = imageInspection && args.Count == 7;
         var missingImage = false;
         var unavailable = false;
         var hasContext = args.Count > 2 && args[0] == "--context";
@@ -134,8 +135,10 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
             if (exit != 0)
             {
                 var outcome = $"код {exit}";
-                if (missingImage)
+                if (missingImage && singleImage)
                     throw Failure(new IOException($"Образ «{args[4]}» отсутствует в Docker. Загрузите его или выберите другой образ."), outcome);
+                if (missingImage)
+                    throw Failure(new IOException("Один или несколько образов отсутствуют в Docker."), outcome);
                 if (unavailable)
                     throw Failure(new IOException("Docker недоступен. Проверьте, что Docker запущен."), outcome);
                 if (args.Count == 3 && args[0] == "context" && args[1] == "inspect")
@@ -148,7 +151,7 @@ public sealed class DockerRuntime(string executable, IReadOnlyDictionary<string,
         {
             await invocation.StopProbeAsync().ConfigureAwait(false); ct.ThrowIfCancellationRequested();
             throw Failure(new TimeoutException(imageInspection
-                ? $"Docker не ответил за {ProbeTimeout.TotalSeconds:g} с при проверке образа «{args[4]}»."
+                ? $"Docker не ответил за {ProbeTimeout.TotalSeconds:g} с при проверке {(singleImage ? $"образа «{args[4]}»" : "образов")}."
                 : $"Docker не ответил за {ProbeTimeout.TotalSeconds:g} с при проверке подключения."), $"таймаут {ProbeTimeout.TotalSeconds:g} с");
         }
     }

@@ -4206,7 +4206,19 @@ impl DatabasePayloadKind {
                     .is_some_and(|part| part.as_os_str() == "steps")
                     && (legacy || attempt)
             }
-            Self::IbcmdData => path == Path::new("ibcmd-data"),
+            Self::IbcmdData => {
+                if path == Path::new("ibcmd-data") {
+                    return true;
+                }
+                let parts = path.components().collect::<Vec<_>>();
+                matches!(parts.as_slice(), [steps, _, attempt, private, work, data]
+                    if steps.as_os_str() == "steps"
+                        && attempt.as_os_str().to_str().and_then(|value| value.strip_prefix("attempt-"))
+                            .and_then(|value| value.parse::<u32>().ok()).is_some_and(|value| value > 0)
+                        && private.as_os_str() == "private"
+                        && work.as_os_str() == "runner-work"
+                        && data.as_os_str() == "ibcmd-data")
+            }
         }
     }
 

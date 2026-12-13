@@ -1636,6 +1636,9 @@ async fn continue_pipeline(
                         policy.continuation().process_lease,
                     ) {
                         execution_cancellation.cancel();
+                        // Drain the active operation before dropping its process owner.
+                        // A server restore may still be completing a critical write.
+                        let _ = execution.await;
                         return Err(AppError::Unavailable(format!(
                             "cannot renew generation process lease: {error}"
                         )));
