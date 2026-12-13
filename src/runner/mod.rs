@@ -22,7 +22,7 @@ use crate::domain::StepId;
 use crate::executor::{ExecutionId, ExecutorCommand, ExecutorContext, ExecutorError};
 use crate::process::{ProcessError, ProcessSensitivity};
 use crate::run_store::{ArtifactDestination, RunStore, RunStoreAccess, RunStoreError};
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use serde::Serialize;
 use sha2::Digest;
@@ -217,6 +217,15 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         junit_output: &Path,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
+        if crate::executor::runner_contract(&self.executor.identity().version)
+            == Some(crate::executor::RunnerContract::Modern)
+        {
+            return self.invoke_exact(
+                step, &config, RunnerCommand::TestYaxunit,
+                &["test", "--no-push", "yaxunit", "--retain-junit", "all"].map(OsString::from),
+                Some(junit_output), cancellation,
+            ).await;
+        }
         let mapped = self.executor.map_path(junit_output)?;
         self.invoke(
             step,
@@ -246,7 +255,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         args.push(OsString::from("va"));
         self.invoke_exact(
             step,
-            config,
+            &config,
             RunnerCommand::TestVa,
             &args,
             None,
@@ -266,6 +275,20 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             .await
     }
 
+    pub(crate) async fn release_command(
+        &mut self,
+        step: &str,
+        config: &EffectiveConfigGuard,
+        command: RunnerCommand,
+        args: &[OsString],
+        cancellation: CancellationToken,
+    ) -> Result<CommandOutcome, RunnerClientError> {
+        let mut argv: Vec<_> = command.argv().iter().map(OsString::from).collect();
+        argv.extend_from_slice(args);
+        self.invoke_exact(step, config, command, &argv, None, cancellation)
+            .await
+    }
+
     async fn invoke(
         &mut self,
         step: &str,
@@ -281,14 +304,14 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             .map(OsString::from)
             .collect::<Vec<_>>();
         args.extend_from_slice(extra_args);
-        self.invoke_exact(step, config, command, &args, preserve_output, cancellation)
+        self.invoke_exact(step, &config, command, &args, preserve_output, cancellation)
             .await
     }
 
     async fn invoke_exact(
         &mut self,
         step: &str,
-        config: EffectiveConfigGuard,
+        config: &EffectiveConfigGuard,
         command: RunnerCommand,
         command_args: &[OsString],
         preserve_output: Option<&Path>,
@@ -388,9 +411,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         match result {
             Ok(output) => {
                 self.test_summary = None;
-                let preserved = match preserve_output {
-                    Some(path) => read_after_bind_mount(path).await,
-                    None => None,
+                let preserved = match (preserve_output, &config.report_work) {
+                    (Some(_), Some(root)) => self.read_retained_junit(root, &output.stdout.text).ok(),
+                    (Some(path), None) => read_after_bind_mount(path).await,
+                    (None, _) => None,
                 };
                 let handled = (|| {
                     let raw = self.redactions.redact(&output.stdout.text);
@@ -399,12 +423,26 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     self.publish(&diagnostic_step, "v8-runner.json", raw.as_bytes())?;
                     self.publish(&diagnostic_step, "stdout.log", stdout.as_bytes())?;
                     self.publish(&diagnostic_step, "stderr.log", stderr.as_bytes())?;
-                    let classified = classify(
-                        command,
-                        output.status,
-                        output.stdout.text.as_bytes(),
-                        self.executor.identity(),
-                    );
+                    let mut modern_summary = None;
+                    let bytes = output.stdout.text.as_bytes();
+                    let identity = self.executor.identity();
+                    let classified = match (crate::executor::runner_contract(&identity.version), command) {
+                        (Some(crate::executor::RunnerContract::Modern), RunnerCommand::TestYaxunit | RunnerCommand::TestVa) => {
+                            compat::modern_test(command, output.status, bytes)
+                                .map(|(outcome, summary, empty)| {
+                                    modern_summary = Some((summary, empty));
+                                    outcome
+                                })
+                        }
+                        (Some(crate::executor::RunnerContract::Modern), RunnerCommand::CreateFileInfobase | RunnerCommand::Push | RunnerCommand::Download) => {
+                            let arg = |flag| command_args.windows(2)
+                                .find(|pair| pair[0] == flag)
+                                .and_then(|pair| pair[1].to_str());
+                            let expected_output = arg("--output").map(|path| (path, arg("--extension")));
+                            compat::modern_result(command, output.status, bytes, config.temporary_release, expected_output)
+                        }
+                        _ => classify(command, output.status, bytes, identity),
+                    };
                     match classified {
                         Ok(outcome) => {
                             if command == RunnerCommand::Syntax {
@@ -417,8 +455,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                                     CommandOutcome::Succeeded | CommandOutcome::TestFailed
                                 )
                             {
-                                let (summary, empty) =
-                                    compat::test_summary(command, output.stdout.text.as_bytes())?;
+                                let (summary, empty) = match modern_summary {
+                                    Some(summary) => summary,
+                                    None => compat::test_summary(command, output.stdout.text.as_bytes())?,
+                                };
                                 self.test_summary = summary;
                                 self.confirmed_empty_selection = empty;
                             }
@@ -523,6 +563,22 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                 Ok(outcome)
             }
         }
+    }
+
+    fn read_retained_junit(&self, root: &Path, stdout: &str) -> std::io::Result<Vec<u8>> {
+        let invalid = || std::io::Error::other("runner JUnit path does not identify a report in this attempt");
+        let receipt: envelope::ModernEnvelope<envelope::TestData> = serde_json::from_str(stdout)?;
+        if receipt.command != "test" {
+            return Err(invalid());
+        }
+        let report = receipt.data.retained_paths
+            .as_ref()
+            .and_then(|paths| paths.get("junit_xml"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(invalid)?;
+        let mapped = self.executor.map_path(root).map_err(std::io::Error::other)?;
+        let relative = retained_report_path(mapped.as_str(), report).ok_or_else(invalid)?;
+        read_confined_junit(root, Path::new(&relative))
     }
 
     pub(crate) async fn import_external_logs(
@@ -923,11 +979,13 @@ impl RunnerCommand {
     fn argv(self) -> &'static [&'static str] {
         match self {
             Self::Version => &["version"],
+            Self::CreateFileInfobase => &["infobase", "create"],
             Self::Push => &["push"],
             Self::Launch => &["launch"],
             Self::TestYaxunit => &["test", "--no-push", "yaxunit", "--junit-output"],
             Self::TestVa => &["test", "--no-push", "va"],
             Self::Make => &["make"],
+            Self::Download => &["download"],
             Self::Syntax => &["syntax"],
         }
     }
@@ -967,6 +1025,50 @@ fn validate_external_log_chain(root: &Path, relative: &Path) -> std::io::Result<
         }
     }
     Ok(())
+}
+
+fn normalize_runner_path(value: &str) -> String {
+    let value = value.replace('\\', "/");
+    if let Some(unc) = value.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else {
+        value.strip_prefix("//?/").unwrap_or(&value).to_owned()
+    }
+}
+
+fn retained_report_path(root: &str, report: &str) -> Option<String> {
+    let root = normalize_runner_path(root);
+    let report = normalize_runner_path(report);
+    let relative = report.strip_prefix(root.trim_end_matches('/'))?.strip_prefix('/')?;
+    let mut parts = relative.split('/');
+    if parts.next() != Some("temp") || parts.any(|part| matches!(part, "" | "." | "..") || part.contains(':')) {
+        return None;
+    }
+    relative.ends_with("/report.xml").then(|| relative.to_owned())
+}
+
+fn read_confined_junit(root: &Path, relative: &Path) -> std::io::Result<Vec<u8>> {
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let invalid = || std::io::Error::other("runner JUnit path does not identify a report in this attempt");
+    let mut components = relative.components().peekable();
+    let parent = root.parent().ok_or_else(invalid)?;
+    let root_name = root.file_name().ok_or_else(invalid)?;
+    let mut directory = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?
+        .open_dir_nofollow(root_name)?;
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else { return Err(invalid()); };
+        if components.peek().is_none() {
+            let file = open_external_log_nofollow(&directory, Path::new(name))?;
+            let mut bytes = Vec::new();
+            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.is_empty() || bytes.len() > LIMIT {
+                return Err(invalid());
+            }
+            return Ok(bytes);
+        }
+        directory = directory.open_dir_nofollow(name)?;
+    }
+    Err(invalid())
 }
 
 fn open_external_log_nofollow(dir: &Dir, path: &Path) -> std::io::Result<fs::File> {
@@ -1036,6 +1138,27 @@ pub enum RunnerClientError {
 
 #[cfg(test)]
 mod readability_tests {
+    #[test]
+    fn retained_junit_uses_only_the_current_runner_work_path() {
+        use super::retained_report_path as relative;
+        assert_eq!(
+            relative("/v8-ci-run/private/run", "/v8-ci-run/private/run/temp/id/runs/attempt/report.xml").as_deref(),
+            Some("temp/id/runs/attempt/report.xml")
+        );
+        assert_eq!(
+            relative(r"\\?\C:\Project\work", r"C:\Project\work\temp\id\runs\attempt\report.xml").as_deref(),
+            Some("temp/id/runs/attempt/report.xml")
+        );
+        for path in [
+            "/v8-ci-run/private/run2/temp/report.xml",
+            "/v8-ci-run/private/run/temp/../report.xml",
+            "/v8-ci-run/private/run/temp/attempt/report.xml:stream",
+            "/v8-ci-run/private/run/temp//report.xml",
+        ] {
+            assert!(relative("/v8-ci-run/private/run", path).is_none(), "{path}");
+        }
+    }
+
     #[test]
     fn platform_log_hides_only_empty_stdout_and_stderr_sections() {
         let input = b"action: edt_export\nstdout:\n\nstderr:\n\nexit-code: 0\nstdout:\nreal output\nstderr:\nreal error\n";

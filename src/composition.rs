@@ -969,6 +969,18 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Err(error) = store.verify_reservation() {
             return StepExecutionOutcome::infra("make-cf.reservation", error.to_string());
         }
+        if self.modern_runner() && !matches!(self.prepared, Some(PreparedInfobase::Server(_))) {
+            let staged = server_cf_staging_path(store);
+            let result = self
+                .make_with_modern_runner(store, timeout, log, cancellation.clone(), &[(&staged, None)])
+                .await
+                .and_then(|()| publish_cf_artifacts(store, &staged, &cf_name).map_err(|error| error.to_string()));
+            return match result {
+                Ok(artifact) => self.complete_cf(artifact),
+                Err(_) if cancellation.is_cancelled() => StepExecutionOutcome::Cancelled,
+                Err(error) => infra(&self.config.redactions, "make-cf.failed", error),
+            };
+        }
         if let Some(prepared @ PreparedInfobase::Server(_)) = self.prepared.as_ref() {
             let staged = server_cf_staging_path(store);
             if let Err(error) = self
@@ -1072,6 +1084,115 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         StepExecutionOutcome::Succeeded
     }
 
+    fn modern_runner(&self) -> bool {
+        crate::executor::runner_contract(&self.executor.identity().version)
+            == Some(crate::executor::RunnerContract::Modern)
+    }
+
+    async fn make_with_modern_runner(
+        &self,
+        store: &mut RunStore,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+        exports: &[(&std::path::Path, Option<&str>)],
+    ) -> Result<(), String> {
+        use crate::runner::RunnerCommand;
+        use std::ffi::OsString;
+
+        let stage = log.stage_id.clone();
+        let stage_root = store.root().join("steps").join(&stage);
+        let step_root = (1..=u32::MAX)
+            .map(|attempt| stage_root.join(format!("attempt-{attempt}")))
+            .find(|path| !path.exists())
+            .ok_or("no available release attempt directory")?;
+        let temporary = self.prepared.is_none();
+        let database = match self.prepared.as_ref() {
+            None => {
+                let path = step_root.join("infobase/1Cv8.1CD");
+                store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &path)
+                    .map_err(|error| error.to_string())?;
+                path
+            }
+            Some(PreparedInfobase::File(file)) => {
+                store.verify_file_infobase(file.database()).map_err(|error| error.to_string())?;
+                file.database().to_path_buf()
+            }
+            Some(PreparedInfobase::Server(_)) => return Err("file infobase required".into()),
+        };
+        let layout = ProjectSourceLayout::for_executor(&self.config.project, self.executor)
+            .map_err(|error| error.to_string())?;
+        let builder = EffectiveConfigBuilder::for_step(
+            self.config.project.clone(),
+            step_root,
+            AssignedInfobase::File { database: database.clone() },
+        );
+        let config = if temporary {
+            builder.for_temporary_release().build_for_loading(self.executor, cancellation.clone()).await
+        } else {
+            builder.with_credentials(credentials(self.config)).build(self.executor)
+        }.map_err(|error| error.to_string())?;
+
+        if temporary {
+            let create_args: &[_] = match layout.format {
+                SourceFormat::Designer => &["--empty"],
+                SourceFormat::Edt => &[],
+            };
+            for (command, suffix, args) in [
+                (RunnerCommand::CreateFileInfobase, "create", create_args),
+                (RunnerCommand::Push, "push", &["--force"][..]),
+            ] {
+                let result = RunnerClient::new(self.executor, store, self.config.redactions.clone())
+                    .with_optional_log(Some(log.clone()))
+                    .with_timeout(timeout)
+                    .release_command(
+                        &format!("{stage}-runner-{suffix}"),
+                        &config,
+                        command,
+                        &args.iter().map(OsString::from).collect::<Vec<_>>(),
+                        cancellation.clone(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if result != CommandOutcome::Succeeded {
+                    return Err(format!("v8-runner {suffix} failed: {result:?}"));
+                }
+                store.verify_file_infobase(&database).map_err(|error| error.to_string())?;
+            }
+        }
+
+        for (index, (artifact, extension)) in exports.iter().enumerate() {
+            let parent = artifact.parent().ok_or("missing release output directory")?;
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            let mapped = self.executor.map_path(artifact).map_err(|error| error.to_string())?;
+            let mut args = match extension {
+                Some(name) => vec![OsString::from("--extension"), OsString::from(name)],
+                None => vec![OsString::from(layout.configuration_set.as_deref().ok_or("missing main source-set name")?)],
+            };
+            args.extend([OsString::from("--output"), mapped.as_os_str().to_owned()]);
+            let result = RunnerClient::new(self.executor, store, self.config.redactions.clone())
+                .with_optional_log(Some(log.clone()))
+                .with_timeout(timeout)
+                .release_command(
+                    &format!("{stage}-runner-download-{index}"),
+                    &config,
+                    RunnerCommand::Download,
+                    &args,
+                    cancellation.clone(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if result != CommandOutcome::Succeeded {
+                return Err(format!("v8-runner download failed: {result:?}"));
+            }
+            let file = std::fs::symlink_metadata(artifact).map_err(|error| error.to_string())?;
+            if !file.is_file() || file.file_type().is_symlink() || file.len() == 0 {
+                return Err("v8-runner did not produce a regular, nonempty release artifact".into());
+            }
+        }
+        Ok(())
+    }
+
     async fn make_cfe(
         &self,
         store: &mut RunStore,
@@ -1125,7 +1246,16 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let attempt = uuid::Uuid::new_v4().to_string();
         let staging = store.root().join("staging/cfe").join(&attempt);
         std::fs::create_dir_all(&staging).map_err(|err| err.to_string())?;
-        if let Some(prepared @ PreparedInfobase::Server(_)) = self.prepared.as_ref() {
+        if self.modern_runner() && !matches!(self.prepared, Some(PreparedInfobase::Server(_))) {
+            let outputs = extensions.iter()
+                .map(|name| (staging.join(release_cfe_name(name)), name))
+                .collect::<Vec<_>>();
+            let exports = outputs.iter()
+                .map(|(path, name)| (path.as_path(), Some(name.as_str())))
+                .collect::<Vec<_>>();
+            self.make_with_modern_runner(store, timeout, log, cancellation.clone(), &exports)
+                .await?;
+        } else if let Some(prepared @ PreparedInfobase::Server(_)) = self.prepared.as_ref() {
             self.provider
                 .reconcile_external_state(store)
                 .await

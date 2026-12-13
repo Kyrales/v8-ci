@@ -37,12 +37,12 @@ pub const RUN_CONTAINER_ROOT: &str = "/v8-ci-run";
 pub const SUPPORTED_RUNNER_VERSIONS: &str = "0.11.2 or 0.11.3";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RunnerContract {
+pub(crate) enum RunnerContract {
     Legacy,
     Modern,
 }
 
-fn runner_contract(version: &Version) -> Option<RunnerContract> {
+pub(crate) fn runner_contract(version: &Version) -> Option<RunnerContract> {
     if !version.pre.is_empty() {
         return None;
     }

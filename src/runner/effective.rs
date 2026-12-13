@@ -170,6 +170,7 @@ pub struct FrozenProjectLayers {
 pub struct ProjectSourceLayout {
     pub format: crate::infobase::bsp::SourceFormat,
     pub configuration_path: PathBuf,
+    pub(crate) configuration_set: Option<String>,
     extensions: Vec<Option<String>>,
 }
 
@@ -237,6 +238,7 @@ impl ProjectSourceLayout {
         Ok(Self {
             format,
             configuration_path,
+            configuration_set: configuration.get("name").and_then(Value::as_str).map(str::to_owned),
             extensions: sources
                 .iter()
                 .filter(|source| source.get("type").and_then(Value::as_str) == Some("EXTENSION"))
@@ -403,6 +405,8 @@ pub struct EffectiveConfigBuilder {
     va_selection: Option<VaStepSelection>,
     syntax: bool,
     writable_sources: Option<PathBuf>,
+    retained_junit: bool,
+    temporary_release: bool,
 }
 
 impl EffectiveConfigBuilder {
@@ -423,7 +427,19 @@ impl EffectiveConfigBuilder {
             va_selection: None,
             syntax: false,
             writable_sources: None,
+            retained_junit: false,
+            temporary_release: false,
         }
+    }
+
+    pub(crate) fn with_retained_junit(mut self) -> Self {
+        self.retained_junit = true;
+        self
+    }
+
+    pub(crate) fn for_temporary_release(mut self) -> Self {
+        self.temporary_release = true;
+        self.without_credentials()
     }
 
     pub fn with_frozen_layers(mut self, layers: std::sync::Arc<FrozenProjectLayers>) -> Self {
@@ -526,6 +542,16 @@ impl EffectiveConfigBuilder {
         }
 
         let private = self.step_root.join("private");
+        if self.temporary_release {
+            config.as_mapping_mut().unwrap().remove("infobases");
+            for operation in ["infobase.create", "push", "download"] {
+                set(&mut config, &["providers", operation], Value::String("ibcmd".into()))?;
+            }
+            let state = private.join("runner-state");
+            let mapped = mapper(&state)
+                .ok_or(EffectiveConfigError::Unmappable { path: state })?;
+            set(&mut config, &["localPath"], Value::String(mapped.into_string()))?;
+        }
         let mut source_copies = Vec::new();
         let source_root = self
             .writable_sources
@@ -598,10 +624,15 @@ impl EffectiveConfigBuilder {
             &mut mapper,
         )?;
 
-        fs::create_dir_all(&self.step_root).map_err(|error| io(&self.step_root, error))?;
+        let report_work = self.retained_junit.then(|| {
+            private.join(format!("runner-test-{}", uuid::Uuid::new_v4()))
+        });
+        let release_work = self.temporary_release.then(|| private.join("runner-work"));
+        let work = report_work.as_ref().or(release_work.as_ref()).unwrap_or(&self.step_root);
+        fs::create_dir_all(work).map_err(|error| io(work, error))?;
         let mapped_work =
-            mapper(&self.step_root).ok_or_else(|| EffectiveConfigError::Unmappable {
-                path: self.step_root.clone(),
+            mapper(work).ok_or_else(|| EffectiveConfigError::Unmappable {
+                path: work.clone(),
             })?;
         set(
             &mut config,
@@ -766,6 +797,8 @@ impl EffectiveConfigBuilder {
             files,
             source_root,
             source_copies,
+            report_work,
+            temporary_release: self.temporary_release,
         })
     }
 
@@ -866,6 +899,8 @@ pub struct EffectiveConfigGuard {
     files: Vec<PathBuf>,
     source_root: Option<PathBuf>,
     source_copies: Vec<SourceCopy>,
+    pub(crate) report_work: Option<PathBuf>,
+    pub(crate) temporary_release: bool,
 }
 
 struct SourceCopy {
@@ -877,6 +912,46 @@ struct SourceCopy {
 #[cfg(test)]
 mod writable_source_tests {
     use super::*;
+
+    #[test]
+    fn temporary_release_overrides_both_project_layers_without_retaining_credentials() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let primary = root.join("v8project.yaml");
+        let local = root.join("v8project.local.yaml");
+        let primary_yaml = "format: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\nbuilder: designer\n";
+        let local_yaml = "providers: {infobase.create: designer, download: designer}\ninfobases: {origin: {connection: 'Srvr=old;Ref=demo', user: admin, password: old-value}}\n";
+        fs::write(&primary, primary_yaml).unwrap();
+        fs::write(&local, local_yaml).unwrap();
+        let stage = root.join("steps/make-cf/attempt-1");
+        let guard = EffectiveConfigBuilder::for_step(
+            &primary,
+            &stage,
+            AssignedInfobase::File {
+                database: stage.join("infobase/1Cv8.1CD"),
+            },
+        )
+        .for_temporary_release()
+        .build_with_mapper(|path| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+        .unwrap();
+        let mut effective: Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+        let private_overlay: Value = serde_yaml::from_slice(
+            &fs::read(guard.path().with_file_name("v8project.local.yaml")).unwrap(),
+        ).unwrap();
+        merge(&mut effective, private_overlay);
+        for operation in ["infobase.create", "push", "download"] {
+            assert_eq!(effective["providers"][operation].as_str(), Some("ibcmd"));
+        }
+        let origin = &effective["infobases"]["origin"];
+        assert_eq!(
+            origin["connection"].as_str().unwrap(),
+            format!("File={}", stage.join("infobase").display())
+        );
+        assert!(origin.get("password").is_none());
+        assert!(origin.get("user").is_none());
+        assert_eq!(fs::read_to_string(primary).unwrap(), primary_yaml);
+        assert_eq!(fs::read_to_string(local).unwrap(), local_yaml);
+    }
 
     #[test]
     fn parent_relative_source_excludes_run_and_cannot_alias_it() {
@@ -1067,6 +1142,9 @@ impl Drop for EffectiveConfigGuard {
     fn drop(&mut self) {
         if let Some(root) = &self.source_root {
             let _ = fs::remove_dir_all(root);
+        }
+        if let Some(work) = &self.report_work {
+            let _ = fs::remove_dir_all(work);
         }
         for file in &self.files {
             let _ = fs::remove_file(file);

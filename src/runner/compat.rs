@@ -11,11 +11,13 @@ use serde::de::DeserializeOwned;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunnerCommand {
     Version,
+    CreateFileInfobase,
     Push,
     Launch,
     TestYaxunit,
     TestVa,
     Make,
+    Download,
     Syntax,
 }
 
@@ -24,19 +26,23 @@ pub(crate) fn test_summary(
     bytes: &[u8],
 ) -> Result<(Option<TestSummary>, bool), UnsupportedContract> {
     let envelope: Envelope<TestData> = parse(bytes, command)?;
-    let report_summary = envelope
-        .data
-        .report
+    summarize_test(command, envelope.ok, &envelope.data)
+}
+
+fn summarize_test(
+    command: RunnerCommand,
+    ok: bool,
+    data: &TestData,
+) -> Result<(Option<TestSummary>, bool), UnsupportedContract> {
+    let report_summary = data.report
         .as_ref()
         .and_then(|report| report.get("summary"));
-    let metrics = envelope.data.execution.metrics.as_ref();
+    let metrics = data.execution.metrics.as_ref();
     let parsed = report_summary
         .or(metrics)
         .cloned()
         .and_then(|summary| serde_json::from_value::<TestSummary>(summary).ok());
-    let selection = envelope
-        .data
-        .report
+    let selection = data.report
         .as_ref()
         .and_then(|report| report.get("selection"));
     let mut confirmed_empty = false;
@@ -65,11 +71,11 @@ pub(crate) fn test_summary(
             || !valid_signal
             || !parsed.is_some_and(zero)
             || !metrics_consistent
-            || !envelope.ok
-            || !envelope.data.ok
-            || envelope.data.execution.status != ExecutionStatus::Succeeded
-            || !envelope.data.execution.errors.is_empty()
-            || !envelope.data.execution.interruptions.is_empty()
+            || !ok
+            || !data.ok
+            || data.execution.status != ExecutionStatus::Succeeded
+            || !data.execution.errors.is_empty()
+            || !data.execution.interruptions.is_empty()
         {
             return Err(envelope_error(
                 command,
@@ -86,10 +92,12 @@ impl RunnerCommand {
     pub(crate) const fn envelope_name(self) -> &'static str {
         match self {
             Self::Version => "version",
+            Self::CreateFileInfobase => "infobase create",
             Self::Push => "push",
             Self::Launch => "launch",
             Self::TestYaxunit | Self::TestVa => "test",
             Self::Make => "make",
+            Self::Download => "download",
             Self::Syntax => "check",
         }
     }
@@ -144,11 +152,132 @@ pub fn classify(
         RunnerCommand::Launch => classify_launch(process_status, bytes),
         RunnerCommand::Push => classify_push(process_status, bytes),
         RunnerCommand::Make => classify_make(process_status, bytes),
+        RunnerCommand::CreateFileInfobase | RunnerCommand::Download => {
+            Err(envelope_error(command, "command requires the modern runner"))
+        }
         RunnerCommand::Syntax => super::syntax::classify_syntax(process_status, bytes),
         RunnerCommand::TestYaxunit | RunnerCommand::TestVa => {
             classify_test(command, process_status, bytes)
         }
     }
+}
+
+pub(crate) fn modern_result(
+    command: RunnerCommand,
+    status: ProcessStatus,
+    bytes: &[u8],
+    require_ibcmd: bool,
+    expected_output: Option<(&str, Option<&str>)>,
+) -> Result<CommandOutcome, UnsupportedContract> {
+    let response: super::envelope::ModernEnvelope<serde_json::Value> = serde_json::from_slice(bytes)
+        .map_err(|error| envelope_error(command, error.to_string()))?;
+    if response.command != command.envelope_name()
+        || response.ok != (status == ProcessStatus::Exited(0))
+        || response.ok == response.error.is_some()
+    {
+        return Err(envelope_error(command, "modern command and status fields disagree"));
+    }
+    if let Some(error) = response.error {
+        return Ok(if error.code == "cancelled" {
+            CommandOutcome::Cancelled
+        } else {
+            CommandOutcome::InfraFailed
+        });
+    }
+    let data = response.data;
+    if require_ibcmd && data.pointer("/provider/selected").and_then(serde_json::Value::as_str) != Some("ibcmd") {
+        return Err(envelope_error(command, "temporary file infobase requires the ibcmd provider"));
+    }
+    let successful = match command {
+        RunnerCommand::CreateFileInfobase | RunnerCommand::Push => {
+            data["ok"].as_bool() == Some(true)
+                && data["provider_dispatched"].is_boolean()
+                && data["steps"].as_array().is_some_and(|steps| {
+                    if command == RunnerCommand::Push {
+                        steps.iter().all(|step| step["ok"].as_bool() == Some(true))
+                            && (!require_ibcmd || (
+                                data["provider_dispatched"].as_bool() == Some(true)
+                                && steps.iter().any(|step| step["applied"].as_bool() == Some(true))
+                            ))
+                    } else {
+                        data["provider_dispatched"].as_bool() == Some(true)
+                            && steps.iter().any(|step| {
+                                step["target"].as_str() == Some("infobase")
+                                    && step["action"].as_str() == Some("create")
+                                    && step["status"].as_str() == Some("ok")
+                            })
+                            && steps.iter().all(|step| matches!(step["status"].as_str(), Some("ok" | "skipped")))
+                    }
+                })
+        }
+        RunnerCommand::Download => {
+            data["published"].as_bool() == Some(true)
+                && data.pointer("/execution/status").and_then(serde_json::Value::as_str) == Some("succeeded")
+                && expected_output.zip(data["output"].as_str()).is_some_and(|((expected, extension), actual)| {
+                    super::normalize_runner_path(actual) == super::normalize_runner_path(expected)
+                        && expected.rsplit_once('.').is_some_and(|(_, ext)| {
+                            data["artifact_kind"].as_str() == Some(ext)
+                                && match (ext, data["subject"]["kind"].as_str(), extension) {
+                                    ("cf", Some("main"), None) => true,
+                                    ("cfe", Some("extension"), Some(name)) => data["subject"]["name"].as_str() == Some(name),
+                                    _ => false,
+                                }
+                        })
+                })
+        }
+        _ => false,
+    };
+    if successful {
+        Ok(CommandOutcome::Succeeded)
+    } else {
+        Err(envelope_error(command, "modern command did not complete its operation"))
+    }
+}
+
+pub(crate) fn modern_test(
+    command: RunnerCommand,
+    status: ProcessStatus,
+    bytes: &[u8],
+) -> Result<(CommandOutcome, Option<TestSummary>, bool), UnsupportedContract> {
+    let response: super::envelope::ModernEnvelope<serde_json::Value> = serde_json::from_slice(bytes)
+        .map_err(|error| envelope_error(command, error.to_string()))?;
+    if response.command != command.envelope_name()
+        || response.ok != (status == ProcessStatus::Exited(0))
+        || response.ok == response.error.is_some()
+    {
+        return Err(envelope_error(command, "modern test command and status fields disagree"));
+    }
+    if let Some(error) = &response.error {
+        if error.code.is_empty() || error.kind.is_empty() || error.message.is_empty() {
+            return Err(envelope_error(command, "modern runner error is incomplete"));
+        }
+        if response.data.get("execution").is_none() {
+            let outcome = if error.code == "cancelled" {
+                CommandOutcome::Cancelled
+            } else {
+                CommandOutcome::InfraFailed
+            };
+            return Ok((outcome, None, false));
+        }
+    }
+    let test: TestData = serde_json::from_value(response.data)
+        .map_err(|error| envelope_error(command, error.to_string()))?;
+    if response.ok != test.ok {
+        return Err(envelope_error(command, "modern test execution status disagrees"));
+    }
+    let outcome = match test.execution.status {
+        ExecutionStatus::Succeeded if test.ok && test.error_kind.is_none() => CommandOutcome::Succeeded,
+        ExecutionStatus::Cancelled if !test.ok => CommandOutcome::Cancelled,
+        ExecutionStatus::Failed if !test.ok && test.error_kind == Some(TestErrorKind::TestFailures) => CommandOutcome::TestFailed,
+        ExecutionStatus::Failed | ExecutionStatus::InvalidOutput | ExecutionStatus::TimedOut if !test.ok => CommandOutcome::InfraFailed,
+        _ => return Err(envelope_error(command, "modern test execution status disagrees")),
+    };
+    let (summary, empty) = if matches!(outcome, CommandOutcome::Succeeded | CommandOutcome::TestFailed) {
+        summarize_test(command, response.ok, &test)?
+    } else {
+        (None, false)
+    };
+    Ok((outcome, summary, empty))
 }
 
 fn classify_version(
@@ -503,6 +632,43 @@ fn envelope_error(command: RunnerCommand, message: impl Into<String>) -> Unsuppo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn modern_release_requires_matching_success_and_the_selected_provider() {
+        use super::{CommandOutcome, RunnerCommand, modern_result};
+        use crate::process::ProcessStatus;
+        use serde_json::json;
+
+        for (command, data) in [
+            (
+                RunnerCommand::CreateFileInfobase,
+                json!({"ok":true,"provider_dispatched":true,"steps":[{"target":"infobase","action":"create","status":"ok"}]}),
+            ),
+            (
+                RunnerCommand::Push,
+                json!({"ok":true,"provider_dispatched":true,"steps":[{"ok":true,"applied":true}]}),
+            ),
+            (
+                RunnerCommand::Download,
+                json!({"published":true,"output":"C:/проект/output.cf","artifact_kind":"cf","subject":{"kind":"main"},"execution":{"status":"succeeded"}}),
+            ),
+        ] {
+            let mut receipt = json!({
+                "command": command.envelope_name(), "ok": true, "data": data,
+                "warning_details": [], "steps": [], "error": null
+            });
+            receipt["data"]["provider"] = json!({"selected":"ibcmd"});
+            let bytes = serde_json::to_vec(&receipt).unwrap();
+            assert_eq!(
+                modern_result(command, ProcessStatus::Exited(0), &bytes, true, Some(("C:/проект/output.cf", None))).unwrap(),
+                CommandOutcome::Succeeded
+            );
+            assert!(modern_result(command, ProcessStatus::Exited(4), &bytes, true, Some(("C:/проект/output.cf", None))).is_err());
+            receipt["data"]["provider"]["selected"] = json!("designer");
+            let bytes = serde_json::to_vec(&receipt).unwrap();
+            assert!(modern_result(command, ProcessStatus::Exited(0), &bytes, true, Some(("C:/проект/output.cf", None))).is_err());
+        }
+    }
+
     #[test]
     fn extracts_structured_test_summary() {
         let bytes = br#"{"ok":true,"command":"test","duration_ms":20,"data":{"ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],"retained_paths":null,"report":{"summary":{"total":148,"passed":144,"failed":0,"skipped":4,"errors":0}},"execution":{"status":"succeeded","errors":[],"diagnostics":[],"payload":null}},"warnings":[],"steps":[]}"#;
