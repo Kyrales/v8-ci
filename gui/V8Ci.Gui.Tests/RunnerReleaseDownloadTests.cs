@@ -52,6 +52,7 @@ public sealed class RunnerReleaseDownloadTests:IDisposable
     [Theory]
     [InlineData(false, "0.19.14")]
     [InlineData(true, "0.20.1")]
+    [InlineData(false, "0.19.14+ci.1")]
     public async Task LocalRunnerUsesSelectedBytesWithoutRepository(bool archive, string version)
     {
         binary = [.. Binary(), .. System.Text.Encoding.ASCII.GetBytes("v8-runner" + version + "\0"),

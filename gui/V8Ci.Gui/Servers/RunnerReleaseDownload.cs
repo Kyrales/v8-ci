@@ -135,15 +135,28 @@ internal static class RunnerReleaseDownload
             while (length < binary.Length && (binary[length] is >= (byte)'0' and <= (byte)'9' or (byte)'.'))
                 length++;
             if (length == 0 || length > 32 || length < binary.Length && binary[length] == (byte)'-') continue;
+            var core = System.Text.Encoding.ASCII.GetString(binary[..length]);
+            if (!Version.TryParse(core, out var version) || version.Build < 0 || version.Revision >= 0 ||
+                version.ToString(3) != core) continue;
+            if (length < binary.Length && binary[length] == (byte)'+')
+            {
+                var start = ++length;
+                while (length < binary.Length && length - start < 128 &&
+                    (char.IsAsciiLetterOrDigit((char)binary[length]) || binary[length] is (byte)'.' or (byte)'-'))
+                    length++;
+                var build = System.Text.Encoding.ASCII.GetString(binary[start..length]);
+                if (!Regex.IsMatch(build, @"\A[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\z")) continue;
+            }
             var value = System.Text.Encoding.ASCII.GetString(binary[..length]);
-            if (!Version.TryParse(value, out var version) || version.Build < 0 || version.Revision >= 0 ||
-                version.ToString(3) != value) continue;
             if (found is not null && found != value)
                 throw new IOException("В выбранном бинарнике найдено несколько версий v8-runner.");
             found = value;
         }
-        if (found is "0.11.2" or "0.11.3" || Version.TryParse(found, out var supported) && supported >= new Version(0, 19, 14))
-            return found!;
+        if (found is not null)
+        {
+            _ = RequiresModernContract(found);
+            return found;
+        }
         throw new IOException("Не удалось определить поддерживаемую версию в выбранном бинарнике v8-runner.");
     }
 
