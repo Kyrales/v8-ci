@@ -144,13 +144,21 @@ impl<'a> LocalExecutor<'a> {
             command.env,
             &self.policy,
         );
-        #[cfg(target_os = "linux")]
         if runner_contract(&self.identity.version) == Some(RunnerContract::Modern)
             && self.identity.executable.as_ref() == Some(&command.executable)
         {
+            #[cfg(target_os = "linux")]
             // A cleared environment otherwise selects the C locale. ibcmd
             // needs UTF-8 to open the Cyrillic filenames referenced in XML.
             env.entry("LANG".into()).or_insert_with(|| "C.UTF-8".into());
+            #[cfg(windows)]
+            // Designer needs the Windows user profile to initialize in batch mode.
+            for name in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+                if let Some(path) = std::env::var_os(name).filter(|path| Path::new(path).is_absolute())
+                {
+                    env.entry(name.into()).or_insert(path);
+                }
+            }
         }
         env.remove(std::ffi::OsStr::new(MAINTENANCE_CODE_ENV));
         if let Some(code) = code {
