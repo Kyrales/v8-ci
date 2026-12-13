@@ -27,7 +27,7 @@ fn configured_and_managed_scanners_verify_the_expected_image_id() {
     let config = root.path().join("v8ci.yaml.direct.json");
     fs::write(&config, serde_json::to_vec(&serde_json::json!({
         "version": 2, "executor": {"type": "local"}, "default_pipeline": "scan", "pipelines": {"scan": ["sonar.scan"]},
-        "sonar": {"server_url": "http://sonar:9000", "scanner": {"image": "sonarsource/sonar-scanner-cli:latest", "context": "wrong-local-context", "transport": "copy"}}
+        "sonar": {"server_url": "http://sonar:9000", "scanner": {"image": "sonarsource/sonar-scanner-cli:latest", "context": "default", "transport": "copy"}}
     })).unwrap()).unwrap();
     let policy = root.path().join("policy.json");
     fs::write(
@@ -82,7 +82,8 @@ fn configured_and_managed_scanners_verify_the_expected_image_id() {
             !invoke(
                 managed,
                 "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            ).status.success()
+            ).status.success(),
+            "scanner accepted a different image ID with managed={managed}"
         );
     }
 }

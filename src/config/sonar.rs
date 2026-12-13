@@ -127,12 +127,18 @@ impl RawSonarConfig {
             env,
             policy,
         )?;
-        let (name, digest) = image.split_once('@').map_or((image.as_str(), None), |(name, digest)| (name, Some(digest)));
-        if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b))
-            || digest.is_some_and(|digest| !digest.strip_prefix("sha256:").is_some_and(|hex| {
-                hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            }))
+        let (name, digest) = image
+            .split_once('@')
+            .map_or((image.as_str(), None), |(name, digest)| (name, Some(digest)));
+        if !name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._/:-[]".contains(&b))
+            || digest.is_some_and(|digest| {
+                !digest.strip_prefix("sha256:").is_some_and(|hex| {
+                    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            })
         {
             return Err(invalid("scanner.image must be a Docker image name, tag, or full sha256 reference"));
         }
