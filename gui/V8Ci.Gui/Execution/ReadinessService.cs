@@ -157,6 +157,7 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
     {
         foreach (var (pattern, translation) in new (string, string)[] {
             (@"unsupported v8-runner version (\S+); expected at least (\S+)", "Установите v8-runner $2 или новее: обнаружена версия $1. Проверьте V8_CI_RUNNER и PATH."),
+            (@"unsupported v8-runner version (\S+); supported versions: ([^\r\n]+)", "Обнаружена версия v8-runner $1. Поддерживаемые версии — $2. Проверьте V8_CI_RUNNER и PATH."),
             (@"required environment variable (\S+) is missing", "Не задана переменная окружения $1. Заполните её в настройках проекта."),
             (@"environment variable (\S+) is not administratively allowed", "Переменная окружения $1 не разрешена политикой хоста."),
             (@"pipeline (\S+) has (\d+) VA groups but databases.va has (\d+) names", "В конвейере $1 групп VA: $2, а баз в databases.va: $3. Укажите отдельную базу для каждой группы."),

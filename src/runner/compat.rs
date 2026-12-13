@@ -3,7 +3,7 @@ use super::envelope::{
     Envelope, ExecutionStatus, LaunchData, MakeData, PushData, RefusalData, TestData,
     TestErrorKind, VersionData,
 };
-use crate::executor::{MINIMUM_RUNNER_VERSION, RunnerIdentity, supports_runner_version};
+use crate::executor::{RunnerIdentity, SUPPORTED_RUNNER_VERSIONS, supports_runner_version};
 use crate::process::ProcessStatus;
 use semver::Version;
 use serde::de::DeserializeOwned;
@@ -106,7 +106,7 @@ pub enum CommandOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UnsupportedContract {
-    #[error("unsupported v8-runner version {actual}; expected at least {expected}")]
+    #[error("unsupported v8-runner version {actual}; supported versions: {expected}")]
     Version {
         expected: &'static str,
         actual: Version,
@@ -135,7 +135,7 @@ pub fn classify(
 ) -> Result<CommandOutcome, UnsupportedContract> {
     if !supports_runner_version(&identity.version) {
         return Err(UnsupportedContract::Version {
-            expected: MINIMUM_RUNNER_VERSION,
+            expected: SUPPORTED_RUNNER_VERSIONS,
             actual: identity.version.clone(),
         });
     }

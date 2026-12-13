@@ -1834,7 +1834,7 @@ pub async fn validate_runtime(
     }
     if !crate::executor::supports_runner_version(&runner_version_envelope.version) {
         return Err(ConfigError::UnsupportedRunnerVersion {
-            expected: crate::executor::MINIMUM_RUNNER_VERSION,
+            expected: crate::executor::SUPPORTED_RUNNER_VERSIONS,
             actual: runner_version_envelope.version,
         });
     }

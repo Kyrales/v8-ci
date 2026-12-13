@@ -1,0 +1,11 @@
+{
+  "ok": true,
+  "command": "version",
+  "duration_ms": 0,
+  "data": {
+    "name": "v8-runner",
+    "version": "0.19.14"
+  },
+  "warnings": [],
+  "steps": []
+}

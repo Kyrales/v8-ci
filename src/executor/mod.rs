@@ -34,12 +34,45 @@ use tokio_util::sync::CancellationToken;
 
 pub const PROJECT_CONTAINER_ROOT: &str = "/workspace";
 pub const RUN_CONTAINER_ROOT: &str = "/v8-ci-run";
-pub const MINIMUM_RUNNER_VERSION: &str = "0.11.2";
+pub const SUPPORTED_RUNNER_VERSIONS: &str = "0.11.2 or 0.11.3";
 
-pub(crate) fn supports_runner_version(version: &Version) -> bool {
-    version >= &Version::new(0, 11, 2)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunnerContract {
+    Legacy,
+    Modern,
 }
 
+fn runner_contract(version: &Version) -> Option<RunnerContract> {
+    if !version.pre.is_empty() {
+        return None;
+    }
+    match (version.major, version.minor, version.patch) {
+        (0, 11, 2 | 3) => Some(RunnerContract::Legacy),
+        release if release >= (0, 19, 14) => Some(RunnerContract::Modern),
+        _ => None,
+    }
+}
+
+pub(crate) fn supports_runner_version(version: &Version) -> bool {
+    // The modern command and artifact contract must be implemented before it is admitted.
+    runner_contract(version) == Some(RunnerContract::Legacy)
+}
+
+#[cfg(test)]
+#[test]
+fn modern_runner_contract_starts_at_01914() {
+    for (version, mode) in [
+        ("0.11.2", Some(RunnerContract::Legacy)),
+        ("0.11.3", Some(RunnerContract::Legacy)),
+        ("0.19.13", None),
+        ("0.19.14-rc.1", None),
+        ("0.19.14", Some(RunnerContract::Modern)),
+        ("0.19.15", Some(RunnerContract::Modern)),
+        ("1.0.0", Some(RunnerContract::Modern)),
+    ] {
+        assert!(runner_contract(&Version::parse(version).unwrap()) == mode, "{version}");
+    }
+}
 #[derive(Clone, Debug)]
 pub struct ExecutorLayout {
     pub project_root: PathBuf,
@@ -425,7 +458,7 @@ pub(crate) fn parse_version(
     if !supports_runner_version(&version) {
         return Err(ExecutorError::InvalidVersionEnvelope {
             message: format!(
-                "unsupported v8-runner version {version}; expected at least {MINIMUM_RUNNER_VERSION}"
+                "unsupported v8-runner version {version}; supported versions: {SUPPORTED_RUNNER_VERSIONS}"
             ),
         });
     }

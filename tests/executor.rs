@@ -550,9 +550,9 @@ fn version_json() -> &'static str {
 }
 
 #[tokio::test]
-async fn runner_probe_accepts_newer_versions() {
+async fn runner_probe_accepts_known_legacy_versions() {
     let harness = Harness::new();
-    for version in ["0.11.3", "0.12.0", "1.0.0"] {
+    for version in ["0.11.2", "0.11.3"] {
         let response = version_json().replace("0.11.2", version);
         let port = RecordingPort::new([output(&response)]);
         let context = LocalExecutor::prepare(
@@ -565,8 +565,31 @@ async fn runner_probe_accepts_newer_versions() {
             CancellationToken::new(),
         )
         .await
-        .expect("newer runner version");
+        .expect("known legacy runner version");
         assert_eq!(context.identity().version.to_string(), version);
+    }
+}
+
+#[tokio::test]
+async fn runner_probe_rejects_versions_without_a_supported_contract() {
+    let harness = Harness::new();
+    for version in ["0.11.4", "0.12.0", "0.19.14", "1.0.0"] {
+        let response = version_json().replace("0.11.2", version);
+        let port = RecordingPort::new([output(&response)]);
+        let result = LocalExecutor::prepare(
+            LocalExecutorConfig {
+                env: BTreeMap::new(),
+            },
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ExecutorError::InvalidVersionEnvelope { .. })),
+            "{version}"
+        );
     }
 }
 
