@@ -34,7 +34,8 @@ use tokio_util::sync::CancellationToken;
 
 pub const PROJECT_CONTAINER_ROOT: &str = "/workspace";
 pub const RUN_CONTAINER_ROOT: &str = "/v8-ci-run";
-pub const SUPPORTED_RUNNER_VERSIONS: &str = "0.11.2 or 0.11.3";
+pub const SUPPORTED_RUNNER_VERSIONS: &str = "0.11.2, 0.11.3, or a compatible build of 0.19.14 and newer";
+const MAINTENANCE_CODE_ENV: &str = "V8TR_MAINTENANCE_CODE";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunnerContract {
@@ -54,8 +55,15 @@ pub(crate) fn runner_contract(version: &Version) -> Option<RunnerContract> {
 }
 
 pub(crate) fn supports_runner_version(version: &Version) -> bool {
-    // The modern command and artifact contract must be implemented before it is admitted.
-    runner_contract(version) == Some(RunnerContract::Legacy)
+    runner_contract(version).is_some()
+}
+
+const MODERN_RUNNER_MARKERS: &[&str] = &["V8TR_MAINTENANCE_CODE", "restore-pending", "retain-junit"];
+
+fn modern_runner_receipt() -> ExecutorError {
+    ExecutorError::InvalidVersionEnvelope {
+        message: "v8-runner binary lacks the maintenance and retained JUnit contract required by v8-ci".into(),
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +297,23 @@ impl<'a> ExecutorContext<'a> {
         }
     }
 
+    pub(crate) async fn run_runner_maintenance(
+        &self,
+        mut command: ExecutorCommand,
+        code: crate::config::SecretString,
+        cancellation: CancellationToken,
+    ) -> Result<ProcessOutput, ExecutorError> {
+        command.executable = self.identity().executable.clone().unwrap_or_else(|| PathBuf::from("v8-runner"));
+        match self {
+            Self::Local(context) => context.run_with_code(command, Some(code), cancellation).await,
+            Self::Docker(context) => context.run_with_code(command, Some(code), cancellation).await,
+        }
+    }
+
+    pub(crate) fn uses_modern_runner(&self) -> bool {
+        runner_contract(&self.identity().version) == Some(RunnerContract::Modern)
+    }
+
     pub fn runtime_probe(&self) -> &dyn RuntimeProbe {
         self
     }
@@ -388,6 +413,8 @@ pub enum ExecutorError {
     DockerEndpointCheckTimeout { seconds: u64 },
     #[error("Docker image differs from the verified image ID")]
     DockerImageMismatch,
+    #[error("Docker image {image} is unavailable in context {context}")]
+    DockerImageUnavailable { image: String, context: String },
     #[error("Docker context endpoint differs from the verified endpoint")]
     DockerEndpointMismatch,
     #[error(transparent)]

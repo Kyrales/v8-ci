@@ -1209,6 +1209,10 @@ async fn execute_managed_prefix(
     .await
     .map_err(executor_bootstrap_error)?;
     if config.requires_runner() {
+        if continuation {
+            store.verify_resumed_runner(executor_context.identity())
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        }
         store
             .write_runner_identity(executor_context.identity())
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -1888,13 +1892,22 @@ async fn cleanup_local_workspace(
                 &process,
                 cancellation.clone(),
                 pinned,
-                executor::RunnerRequirement::NotRequired,
+                if store.requires_modern_runner() {
+                    executor::RunnerRequirement::Required
+                } else {
+                    executor::RunnerRequirement::NotRequired
+                },
             )
             .await
             .map_err(executor_bootstrap_error)?;
+            if store.requires_modern_runner() {
+                store.verify_resumed_runner(executor.identity())
+                    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            }
             composition::verify_retained_server_consumers(
                 &config,
                 &executor,
+                &mut store,
                 &resources,
                 cancellation.clone(),
             )

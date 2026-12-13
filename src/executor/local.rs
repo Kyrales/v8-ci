@@ -54,6 +54,15 @@ impl<'a> LocalExecutor<'a> {
         let output = port.run(request, cancellation).await?;
         let envelope = parse_version(&output)?;
         let executable = layout.runner_executable.clone();
+        if runner_contract(&envelope.version) == Some(RunnerContract::Modern) {
+            let bytes = std::fs::read(&executable).map_err(|_| modern_runner_receipt())?;
+            if !MODERN_RUNNER_MARKERS
+                .iter()
+                .all(|marker| bytes.windows(marker.len()).any(|bytes| bytes == marker.as_bytes()))
+            {
+                return Err(modern_runner_receipt());
+            }
+        }
         Ok(Self {
             config,
             policy,
@@ -109,6 +118,15 @@ impl<'a> LocalExecutor<'a> {
         command: ExecutorCommand,
         cancellation: CancellationToken,
     ) -> Result<ProcessOutput, ExecutorError> {
+        self.run_with_code(command, None, cancellation).await
+    }
+
+    pub(super) async fn run_with_code(
+        &self,
+        command: ExecutorCommand,
+        code: Option<crate::config::SecretString>,
+        cancellation: CancellationToken,
+    ) -> Result<ProcessOutput, ExecutorError> {
         let log = super::actual_process_log(
             command.log.clone(),
             command.id.step().to_owned(),
@@ -121,11 +139,23 @@ impl<'a> LocalExecutor<'a> {
             &command.env,
             &self.policy,
         );
-        let env = merge_filtered_env(
+        let mut env = merge_filtered_env(
             filtered_env(&self.config.env, &self.policy),
             command.env,
             &self.policy,
         );
+        #[cfg(target_os = "linux")]
+        if runner_contract(&self.identity.version) == Some(RunnerContract::Modern)
+            && self.identity.executable.as_ref() == Some(&command.executable)
+        {
+            // A cleared environment otherwise selects the C locale. ibcmd
+            // needs UTF-8 to open the Cyrillic filenames referenced in XML.
+            env.entry("LANG".into()).or_insert_with(|| "C.UTF-8".into());
+        }
+        env.remove(std::ffi::OsStr::new(MAINTENANCE_CODE_ENV));
+        if let Some(code) = code {
+            env.insert(MAINTENANCE_CODE_ENV.into(), code.expose_secret().into());
+        }
         let mut request = process_request(
             command.executable,
             command.args,

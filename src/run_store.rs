@@ -2581,12 +2581,24 @@ impl RunStore {
         identity: &RunnerIdentity,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("write runner identity")?;
+        self.record.modern_runner = PersistedModernRunner::from_identity(identity)?;
         self.record.runner_identity = Some(PersistedRunnerIdentity {
             executable: identity.executable.clone(),
             image_id: identity.image_id.clone(),
             version: identity.version.to_string(),
         });
         self.persist()
+    }
+
+    pub(crate) fn requires_modern_runner(&self) -> bool {
+        self.record.modern_runner.is_some()
+    }
+
+    pub(crate) fn verify_resumed_runner(&self, identity: &RunnerIdentity) -> Result<(), RunStoreError> {
+        if self.record.modern_runner != PersistedModernRunner::from_identity(identity)? {
+            return Err(RunStoreError::RunnerChanged);
+        }
+        Ok(())
     }
 
     pub fn write_docker_identity(
@@ -4365,6 +4377,8 @@ struct RunRecord {
     external_log_marker_nonce: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runner_identity: Option<PersistedRunnerIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modern_runner: Option<PersistedModernRunner>,
     states: BTreeMap<String, StepState>,
     artifacts: BTreeMap<String, ArtifactMetadata>,
     database_payloads: Vec<DatabasePayload>,
@@ -4497,8 +4511,37 @@ struct PersistedRunnerIdentity {
     version: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PersistedModernRunner {
+    version: semver::Version,
+    image_id: Option<String>,
+    binary_sha256: Option<String>,
+}
+
+impl PersistedModernRunner {
+    fn from_identity(identity: &RunnerIdentity) -> Result<Option<Self>, RunStoreError> {
+        if crate::executor::runner_contract(&identity.version) != Some(crate::executor::RunnerContract::Modern) {
+            return Ok(None);
+        }
+        let binary_sha256 = identity.executable.as_ref().map(|path| {
+            let mut file = File::open(path).map_err(|error| io_error("open runner binary", path, error))?;
+            let mut hasher = Sha256::new();
+            io::copy(&mut file, &mut hasher).map_err(|error| io_error("hash runner binary", path, error))?;
+            Ok::<_, RunStoreError>(format!("{:x}", hasher.finalize()))
+        }).transpose()?;
+        if binary_sha256.is_none() && identity.image_id.is_none() {
+            return Err(RunStoreError::RunnerChanged);
+        }
+        Ok(Some(Self {
+            version: identity.version.clone(), image_id: identity.image_id.clone(), binary_sha256,
+        }))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RunStoreError {
+    #[error("v8-runner changed since the run was saved; select the original Linux image or runner binary")]
+    RunnerChanged,
     #[error("frozen syntax input is too large or its SHA-256 does not match")]
     InvalidSyntaxInput,
     #[error("Docker prepare workspace still requires export/cleanup")]

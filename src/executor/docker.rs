@@ -332,7 +332,14 @@ pub async fn resolve_docker_identity(
         ],
         cancellation,
     )
-    .await?;
+    .await
+    .map_err(|error| match error {
+        ExecutorError::DockerContextUnavailable => ExecutorError::DockerImageUnavailable {
+            image: image.to_owned(),
+            context: context.clone(),
+        },
+        other => other,
+    })?;
     if expected_id.is_some_and(|expected| expected != image_id) {
         return Err(ExecutorError::DockerImageMismatch);
     }
@@ -789,7 +796,7 @@ impl<'a> DockerExecutor<'a> {
             mounts,
             prepare_workspace: None,
         };
-        let output = match port.run(probe, cancellation).await {
+        let output = match port.run(probe, cancellation.clone()).await {
             Ok(output) => output,
             Err(error) if process_may_have_started(&error) => {
                 return Err(context
@@ -805,6 +812,23 @@ impl<'a> DockerExecutor<'a> {
         };
         let envelope = parse_version(&output)?;
         context.identity.version = envelope.version;
+        if runner_contract(&context.identity.version) == Some(RunnerContract::Modern) {
+            let command = ExecutorCommand {
+                executable: "/bin/sh".into(),
+                args: ["-ec", "binary=$(command -v v8-runner); for marker; do grep -aqF -- \"$marker\" \"$binary\"; done", "v8-runner-contract"]
+                    .into_iter().chain(MODERN_RUNNER_MARKERS.iter().copied())
+                    .map(OsString::from).collect(),
+                cwd: context.layout.project_root.clone(),
+                env: Default::default(),
+                timeout: RUNNER_PROBE_TIMEOUT,
+                sensitivity: ProcessSensitivity::normal(RedactionSet::default()),
+                id: ExecutionId::recorded("runner-contract", 0),
+                log: None,
+            };
+            if context.run(command, cancellation).await?.status != ProcessStatus::Exited(0) {
+                return Err(modern_runner_receipt());
+            }
+        }
         Ok(context)
     }
 
@@ -860,6 +884,15 @@ impl<'a> DockerExecutor<'a> {
         command: ExecutorCommand,
         cancellation: CancellationToken,
     ) -> Result<ProcessOutput, ExecutorError> {
+        self.run_with_code(command, None, cancellation).await
+    }
+
+    pub(super) async fn run_with_code(
+        &self,
+        command: ExecutorCommand,
+        code: Option<crate::config::SecretString>,
+        cancellation: CancellationToken,
+    ) -> Result<ProcessOutput, ExecutorError> {
         if let Some(identity) = &self.docker_identity {
             check_docker_endpoint(
                 identity,
@@ -906,11 +939,15 @@ impl<'a> DockerExecutor<'a> {
             &command.env,
             &self.policy,
         );
-        let environment = docker_run_environment(
+        let mut environment = docker_run_environment(
             &filtered_env(&self.config.env, &self.policy),
             &command.env,
             &self.policy,
         );
+        environment.remove(std::ffi::OsStr::new(MAINTENANCE_CODE_ENV));
+        if let Some(code) = code {
+            environment.insert(MAINTENANCE_CODE_ENV.into(), code.expose_secret().into());
+        }
         reject_docker_control_environment(&environment)?;
         insert_environment_names(&mut args, &environment, image_id);
         prefix_context(&mut args, self.docker_identity.as_ref());

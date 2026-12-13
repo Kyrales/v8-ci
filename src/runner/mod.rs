@@ -1,4 +1,5 @@
 mod compat;
+pub(crate) mod managed;
 pub(crate) mod effective;
 pub(crate) mod envelope;
 mod syntax;
@@ -119,6 +120,15 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
 
     pub(crate) fn resources_quiescent(&self) -> bool {
         self.resources_quiescent
+    }
+
+    pub(crate) fn register_temporary_file_database(
+        &mut self,
+        database: &Path,
+    ) -> Result<(), RunStoreError> {
+        self.store
+            .with(|store| store.allocate_file_infobase(crate::run_store::DatabasePayloadKind::StepInfobase, database))
+            .map(|_| ())
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -411,6 +421,16 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         match result {
             Ok(output) => {
                 self.test_summary = None;
+                if self.executor.uses_modern_runner()
+                    && matches!(command, RunnerCommand::TestYaxunit | RunnerCommand::TestVa)
+                    && serde_json::from_str::<serde_json::Value>(&output.stdout.text).ok()
+                        .is_some_and(|reply| reply["data"]["error_kind"].as_str() == Some("enterprise_end_unconfirmed"))
+                {
+                    self.resources_quiescent = false;
+                    self.store.with(|store| store.mark_consumer_unsafe(
+                        diagnostic_step.split("/attempt-").next().unwrap_or(&diagnostic_step),
+                    ))?;
+                }
                 let preserved = match (preserve_output, &config.report_work) {
                     (Some(_), Some(root)) => self.read_retained_junit(root, &output.stdout.text).ok(),
                     (Some(path), None) => read_after_bind_mount(path).await,
@@ -440,6 +460,15 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                                 .and_then(|pair| pair[1].to_str());
                             let expected_output = arg("--output").map(|path| (path, arg("--extension")));
                             compat::modern_result(command, output.status, bytes, config.temporary_release, expected_output)
+                        }
+                        (Some(crate::executor::RunnerContract::Modern), RunnerCommand::Syntax) => {
+                            syntax::classify_syntax(output.status, bytes)
+                        }
+                        (Some(crate::executor::RunnerContract::Modern), RunnerCommand::Launch) => {
+                            compat::classify_launch(output.status, bytes)
+                        }
+                        (Some(crate::executor::RunnerContract::Modern), RunnerCommand::Version) => {
+                            compat::classify_version(output.status, bytes, identity)
                         }
                         _ => classify(command, output.status, bytes, identity),
                     };
@@ -1027,7 +1056,7 @@ fn validate_external_log_chain(root: &Path, relative: &Path) -> std::io::Result<
     Ok(())
 }
 
-fn normalize_runner_path(value: &str) -> String {
+pub(crate) fn normalize_runner_path(value: &str) -> String {
     let value = value.replace('\\', "/");
     if let Some(unc) = value.strip_prefix("//?/UNC/") {
         format!("//{unc}")

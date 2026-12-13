@@ -407,6 +407,7 @@ pub struct EffectiveConfigBuilder {
     writable_sources: Option<PathBuf>,
     retained_junit: bool,
     temporary_release: bool,
+    modern: bool,
 }
 
 impl EffectiveConfigBuilder {
@@ -429,6 +430,7 @@ impl EffectiveConfigBuilder {
             writable_sources: None,
             retained_junit: false,
             temporary_release: false,
+            modern: false,
         }
     }
 
@@ -547,10 +549,22 @@ impl EffectiveConfigBuilder {
             for operation in ["infobase.create", "push", "download"] {
                 set(&mut config, &["providers", operation], Value::String("ibcmd".into()))?;
             }
+        }
+        if self.modern || self.temporary_release {
+            if let Some(push) = config.get_mut("push").and_then(Value::as_mapping_mut) {
+                push.remove("partialLoadThreshold");
+            }
             let state = private.join("runner-state");
             let mapped = mapper(&state)
                 .ok_or(EffectiveConfigError::Unmappable { path: state })?;
             set(&mut config, &["localPath"], Value::String(mapped.into_string()))?;
+        }
+        if (self.modern || self.temporary_release)
+            && config.get("format").and_then(Value::as_str) == Some("EDT")
+            && config.get("tools").and_then(|tools| tools.get("edt_cli"))
+                .and_then(|edt| edt.get("interactive-mode")).is_none()
+        {
+            set(&mut config, &["tools", "edt_cli", "interactive-mode"], Value::Bool(true))?;
         }
         let mut source_copies = Vec::new();
         let source_root = self
@@ -627,7 +641,7 @@ impl EffectiveConfigBuilder {
         let report_work = self.retained_junit.then(|| {
             private.join(format!("runner-test-{}", uuid::Uuid::new_v4()))
         });
-        let release_work = self.temporary_release.then(|| private.join("runner-work"));
+        let release_work = (self.modern || self.temporary_release).then(|| private.join("runner-work"));
         let work = report_work.as_ref().or(release_work.as_ref()).unwrap_or(&self.step_root);
         fs::create_dir_all(work).map_err(|error| io(work, error))?;
         let mapped_work =
@@ -879,7 +893,7 @@ chmod -R u+rwX -- "$dest"
         self,
         executor: &ExecutorContext<'_>,
     ) -> Result<EffectiveConfigGuard, EffectiveConfigError> {
-        let builder = match executor {
+        let mut builder = match executor {
             ExecutorContext::Docker(docker) => match docker
                 .prepare_workspace
                 .as_ref()
@@ -890,6 +904,7 @@ chmod -R u+rwX -- "$dest"
             },
             ExecutorContext::Local(_) => self,
         };
+        builder.modern = executor.uses_modern_runner();
         builder.build_with_mapper(|path| executor.map_path(path).ok())
     }
 }
@@ -919,7 +934,7 @@ mod writable_source_tests {
         let root = project.path();
         let primary = root.join("v8project.yaml");
         let local = root.join("v8project.local.yaml");
-        let primary_yaml = "format: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\nbuilder: designer\n";
+        let primary_yaml = "format: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\nbuilder: designer\nbuild: {partialLoadThreshold: 20}\n";
         let local_yaml = "providers: {infobase.create: designer, download: designer}\ninfobases: {origin: {connection: 'Srvr=old;Ref=demo', user: admin, password: old-value}}\n";
         fs::write(&primary, primary_yaml).unwrap();
         fs::write(&local, local_yaml).unwrap();
@@ -942,6 +957,7 @@ mod writable_source_tests {
         for operation in ["infobase.create", "push", "download"] {
             assert_eq!(effective["providers"][operation].as_str(), Some("ibcmd"));
         }
+        assert!(effective["push"].get("partialLoadThreshold").is_none());
         let origin = &effective["infobases"]["origin"];
         assert_eq!(
             origin["connection"].as_str().unwrap(),
@@ -1603,7 +1619,7 @@ fn map_optional_path(
     Ok(mapping.is_empty())
 }
 
-fn write_private(path: &Path, contents: &str) -> Result<(), EffectiveConfigError> {
+pub(super) fn write_private(path: &Path, contents: &str) -> Result<(), EffectiveConfigError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

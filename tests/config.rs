@@ -1815,13 +1815,13 @@ async fn runtime_validation_rejects_runner_below_minimum_version() {
     .expect_err("unsupported runner version");
     assert_eq!(
         error.to_string(),
-        "unsupported v8-runner version 0.5.5; supported versions: 0.11.2 or 0.11.3"
+        format!("unsupported v8-runner version 0.5.5; supported versions: {}", v8_ci::executor::SUPPORTED_RUNNER_VERSIONS)
     );
 }
 
 #[tokio::test]
 async fn runtime_validation_rejects_an_unrecognized_runner_contract() {
-    let version = Version::new(0, 19, 14);
+    let version = Version::parse("0.19.14-rc.1").unwrap();
     let probe = FakeProbe {
         version: Some(version.clone()),
         ..Default::default()

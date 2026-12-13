@@ -3,7 +3,7 @@ use super::envelope::{
     Envelope, ExecutionStatus, LaunchData, MakeData, PushData, RefusalData, TestData,
     TestErrorKind, VersionData,
 };
-use crate::executor::{RunnerIdentity, SUPPORTED_RUNNER_VERSIONS, supports_runner_version};
+use crate::executor::{RunnerContract, RunnerIdentity, SUPPORTED_RUNNER_VERSIONS, runner_contract};
 use crate::process::ProcessStatus;
 use semver::Version;
 use serde::de::DeserializeOwned;
@@ -141,7 +141,7 @@ pub fn classify(
     bytes: &[u8],
     identity: &RunnerIdentity,
 ) -> Result<CommandOutcome, UnsupportedContract> {
-    if !supports_runner_version(&identity.version) {
+    if runner_contract(&identity.version) != Some(RunnerContract::Legacy) {
         return Err(UnsupportedContract::Version {
             expected: SUPPORTED_RUNNER_VERSIONS,
             actual: identity.version.clone(),
@@ -272,15 +272,25 @@ pub(crate) fn modern_test(
         ExecutionStatus::Failed | ExecutionStatus::InvalidOutput | ExecutionStatus::TimedOut if !test.ok => CommandOutcome::InfraFailed,
         _ => return Err(envelope_error(command, "modern test execution status disagrees")),
     };
-    let (summary, empty) = if matches!(outcome, CommandOutcome::Succeeded | CommandOutcome::TestFailed) {
+    let (summary, mut empty) = if matches!(outcome, CommandOutcome::Succeeded | CommandOutcome::TestFailed) {
         summarize_test(command, response.ok, &test)?
     } else {
         (None, false)
     };
+    if command == RunnerCommand::TestVa && outcome == CommandOutcome::Succeeded && !empty {
+        let all_zero = |summary: &serde_json::Value| {
+            ["total", "passed", "failed", "skipped", "errors"]
+                .iter()
+                .all(|key| summary[key].as_u64() == Some(0))
+        };
+        empty = test.report.as_ref().and_then(|report| report.get("summary")).is_some_and(all_zero)
+            && test.execution.metrics.as_ref().is_some_and(all_zero)
+            && test.execution.errors.is_empty() && test.execution.interruptions.is_empty();
+    }
     Ok((outcome, summary, empty))
 }
 
-fn classify_version(
+pub(super) fn classify_version(
     status: ProcessStatus,
     bytes: &[u8],
     identity: &RunnerIdentity,
@@ -296,7 +306,7 @@ fn classify_version(
     Ok(CommandOutcome::Succeeded)
 }
 
-fn classify_launch(
+pub(super) fn classify_launch(
     status: ProcessStatus,
     bytes: &[u8],
 ) -> Result<CommandOutcome, UnsupportedContract> {
@@ -632,6 +642,26 @@ fn envelope_error(command: RunnerCommand, message: impl Into<String>) -> Unsuppo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn modern_vanessa_confirms_empty_selection_from_native_summary() {
+        use super::{CommandOutcome, RunnerCommand, modern_test};
+        use crate::process::ProcessStatus;
+        use serde_json::json;
+        let summary = json!({"total":0,"passed":0,"failed":0,"skipped":0,"errors":0});
+        let mut reply = json!({"ok":true,"command":"test","data":{
+            "ok":true,"target":"all","mode":"compact","error_kind":null,"diagnostics":[],
+            "report":{"summary":summary},"execution":{"status":"succeeded","metrics":summary}
+        }});
+        let classify = |data: &serde_json::Value| modern_test(
+            RunnerCommand::TestVa, ProcessStatus::Exited(0), &serde_json::to_vec(data).unwrap(),
+        ).unwrap();
+        let (outcome, _, empty) = classify(&reply);
+        assert_eq!(outcome, CommandOutcome::Succeeded);
+        assert!(empty);
+        reply["data"]["execution"]["metrics"]["total"] = json!(1);
+        assert!(!classify(&reply).2);
+    }
+
     #[test]
     fn modern_release_requires_matching_success_and_the_selected_provider() {
         use super::{CommandOutcome, RunnerCommand, modern_result};

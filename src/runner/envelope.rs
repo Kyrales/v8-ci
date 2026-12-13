@@ -305,6 +305,7 @@ pub(crate) enum TestErrorKind {
     EnterpriseSpawnFailed,
     EnterpriseStartupCheckFailed,
     EnterpriseExitedEarly,
+    EnterpriseEndUnconfirmed,
     EnterpriseStdoutLogIo,
     EnterpriseStderrLogIo,
     EnterpriseTimedOut,
