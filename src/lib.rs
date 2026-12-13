@@ -1225,6 +1225,17 @@ async fn execute_managed_prefix(
     }
     if !continuation {
         freeze_release_extensions(store, config, plan, &executor_context)?;
+        if executor_context.uses_modern_runner()
+            && matches!(config.infobase, config::InfobaseConfig::File(_))
+            && plan.nodes().iter().any(|node| {
+                matches!(node.payload(), domain::StepPayload::BuiltIn { kind, .. } if kind.is_release_builder())
+            })
+        {
+            let project = runner::effective::prepared_release_project(&config.project)
+                .map_err(|error| AppError::Config(error.to_string()))?;
+            store.freeze_prepared_release_project(project)
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        }
         composition::validate_runtime(config, &executor_context, cancellation.clone())
             .await
             .map_err(config_error)?;

@@ -169,6 +169,19 @@ impl RunStore {
     pub(crate) fn release_extensions(&self) -> Option<&[String]> {
         self.record.release_extensions.as_deref()
     }
+
+    pub(crate) fn freeze_prepared_release_project(
+        &mut self,
+        project: serde_yaml::Value,
+    ) -> Result<(), RunStoreError> {
+        self.ensure_running("configure prepared release export")?;
+        self.record.prepared_release_project = Some(project);
+        self.persist()
+    }
+
+    pub(crate) fn prepared_release_project(&self) -> Option<&serde_yaml::Value> {
+        self.record.prepared_release_project.as_ref()
+    }
     /// Opens a retained ordinary run or abandoned local Docker prepare workspace,
     /// retaining its lease. Managed identities use the separate trusted path.
     pub fn open_local_workspace(build_root: &Path, id: &str) -> Result<Self, RunStoreError> {
@@ -4344,6 +4357,8 @@ enum CleanupIntent {
 struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release_extensions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_release_project: Option<serde_yaml::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cleanup_server_target: Option<ownership::CleanupServerTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1142,13 +1142,42 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
             Some(PreparedInfobase::Server(_)) => return Err("file infobase required".into()),
         };
-        let layout = ProjectSourceLayout::for_executor(&self.config.project, self.executor)
-            .map_err(|error| error.to_string())?;
-        let builder = EffectiveConfigBuilder::for_step(
+        let mut builder = EffectiveConfigBuilder::for_step(
             self.config.project.clone(),
             step_root,
             AssignedInfobase::File { database: database.clone() },
         );
+        let retained_project = store.root().join("v8project.yaml");
+        let layout = if !temporary
+            && self.config.project == retained_project
+            && let Some(project) = store.prepared_release_project()
+        {
+            let platform = &project["tools"]["platform"];
+            if let Some(path) = platform["path"].as_str()
+                && self.executor.map_path(std::path::Path::new(path)).is_err()
+            {
+                return Err(format!(
+                    "configured 1C platform path is unavailable to the continuation: {path}"
+                ));
+            }
+            if platform["version"].as_str() == Some("sources") {
+                return Err("continued CF/CFE export requires an explicit 1C platform version when the project selects its version from sources".into());
+            }
+            let primary_yaml = serde_yaml::to_string(project)
+                .map_err(|error| error.to_string())?
+                .into_bytes();
+            let layout = ProjectSourceLayout::from_layers(&retained_project, &primary_yaml, None)
+                .map_err(|error| error.to_string())?;
+            builder = builder.with_frozen_layers(Arc::new(crate::runner::FrozenProjectLayers {
+                primary: retained_project,
+                primary_yaml,
+                local_yaml: None,
+            }));
+            layout
+        } else {
+            ProjectSourceLayout::for_executor(&self.config.project, self.executor)
+                .map_err(|error| error.to_string())?
+        };
         let config = if temporary {
             builder.for_temporary_release().build_for_loading(self.executor, cancellation.clone()).await
         } else {

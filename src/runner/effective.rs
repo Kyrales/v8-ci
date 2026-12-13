@@ -338,6 +338,98 @@ impl ProjectSourceLayout {
     }
 }
 
+pub(crate) fn prepared_release_project(primary: &Path) -> Result<Value, EffectiveConfigError> {
+    let bytes = fs::read(primary).map_err(|error| io(primary, error))?;
+    let mut project: Value = serde_yaml::from_slice(&bytes)?;
+    normalize_layer(&mut project)?;
+    let overlay = primary.with_file_name("v8project.local.yaml");
+    match fs::read(&overlay) {
+        Ok(bytes) => {
+            let mut local = serde_yaml::from_slice(&bytes)?;
+            normalize_layer(&mut local)?;
+            merge(&mut project, local);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io(&overlay, error)),
+    }
+
+    // Export from a prepared database needs no source files or project credentials.
+    let mut release = serde_yaml::from_str("format: DESIGNER")?;
+    let configuration = project["source-set"]
+        .as_sequence()
+        .and_then(|sources| {
+            sources
+                .iter()
+                .find(|source| source["type"].as_str() == Some("CONFIGURATION"))
+        });
+    if let Some(name) = configuration.and_then(|source| source["name"].as_str()) {
+        set(
+            &mut release,
+            &["source-set"],
+            serde_yaml::to_value([serde_json::json!({
+                "name": name, "type": "CONFIGURATION", "path": "release-source"
+            })])?,
+        )?;
+    }
+    if let Some(format) = project["format"].as_str() {
+        set(&mut release, &["format"], Value::String(format.into()))?;
+    }
+    if let Some(provider) = project["providers"]["download"].as_str() {
+        set(
+            &mut release,
+            &["providers", "download"],
+            Value::String(provider.into()),
+        )?;
+    }
+    let platform = &project["tools"]["platform"];
+    if let Some(version) = platform["version"].as_str() {
+        set(
+            &mut release,
+            &["tools", "platform", "version"],
+            Value::String(version.into()),
+        )?;
+    }
+    if let Some(strict) = platform["strict"].as_bool() {
+        set(&mut release, &["tools", "platform", "strict"], Value::Bool(strict))?;
+    }
+    if let Some(path) = platform["path"].as_str() {
+        let parent = primary.parent().ok_or(EffectiveConfigError::MissingParent)?;
+        set(
+            &mut release,
+            &["tools", "platform", "path"],
+            serde_yaml::to_value(parent.join(path))?,
+        )?;
+    }
+    Ok(release)
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_release_config_keeps_export_settings_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("v8project.yaml");
+    fs::write(
+        &project,
+        "format: DESIGNER\nsource-set: [{name: Config, type: CONFIGURATION, path: sources}]\nproviders: {push: ibcmd, download: designer}\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("v8project.local.yaml"),
+        "providers: {download: ibcmd}\ntools: {platform: {path: tools/bin, version: '8.5', strict: true}}\ninfobases: {origin: {password: test-secret}}\n",
+    )
+    .unwrap();
+    let release = prepared_release_project(&project).unwrap();
+    assert_eq!(release["source-set"][0]["name"].as_str(), Some("Config"));
+    assert_eq!(release["providers"]["download"].as_str(), Some("ibcmd"));
+    assert_eq!(release["tools"]["platform"]["strict"].as_bool(), Some(true));
+    assert_eq!(
+        release["tools"]["platform"]["path"],
+        serde_yaml::to_value(temp.path().join("tools/bin")).unwrap()
+    );
+    assert!(release.get("infobases").is_none());
+    assert!(release["providers"].get("push").is_none());
+}
+
 #[cfg(test)]
 #[test]
 fn selects_effective_cfe_extension_names() {
