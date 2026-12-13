@@ -67,7 +67,7 @@ public sealed class LocalImageBuild
                 "1. Рабочий каталог сборки Docker удаляется после подтверждённого завершения; при неизвестном результате сохраняется для проверки");
             Stage("validate", "Проверка файлов на ПК");
             var hashes = target.Owner.FileHashes.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
-            var sourcePaths = new[] { inputs.Base.LocalPath, inputs.Platform.LocalPath, inputs.Edt?.LocalPath }.OfType<string>()
+            var sourcePaths = new[] { inputs.Base.LocalPath, inputs.Platform.LocalPath, inputs.Edt?.LocalPath, inputs.RunnerFilePath }.OfType<string>()
                 .Select(path => Path.GetFullPath(path, target.Owner.Project.RepositoryPath)).ToArray();
             foreach (var source in sourcePaths)
             {

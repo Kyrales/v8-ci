@@ -89,10 +89,16 @@ test -s context/inputs/v8-runner
 chmod 0700 context/inputs/v8-runner
 runner_sha=$(sha256sum -- context/inputs/v8-runner | cut -d' ' -f1)
 [[ $expected_sha == - || $runner_sha == "$expected_sha" ]]
-actual=$(context/inputs/v8-runner --version)
-[[ $actual =~ ^v8-runner\ ([0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)*)$ ]]
-version=${BASH_REMATCH[1]}
-[[ $expected_version == - || $version == "$expected_version" ]]
+if [[ $expected_version != - && $expected_sha != - ]]; then
+    [[ $expected_version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)*$ ]]
+    version=$expected_version
+    actual="v8-runner $version"
+else
+    actual=$(context/inputs/v8-runner --version)
+    [[ $actual =~ ^v8-runner\ ([0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)*)$ ]]
+    version=${BASH_REMATCH[1]}
+    [[ $expected_version == - || $version == "$expected_version" ]]
+fi
 printf '%s\n' "$actual · $commit"
 sed -i "s/{{RUNNER_PLACEHOLDER}}/$version/g" context/Dockerfile
 

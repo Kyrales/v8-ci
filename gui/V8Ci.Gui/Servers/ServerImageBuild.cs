@@ -40,6 +40,7 @@ public sealed record RemoteImageInputs
     public string? TargetRepository { get; init; }
     public string? RunnerServerPath { get; init; }
     public string? RunnerLocalPath { get; init; }
+    public string? RunnerFilePath { get; init; }
     public string? RunnerStorageScope { get; init; }
     public string? RunnerCommit { get; init; }
     public string? RunnerVersion { get; init; }
@@ -494,12 +495,22 @@ public sealed partial class ServerImageBuild
     internal static IReadOnlyDictionary<string, string> GenerateRecipe(RemoteImageInputs inputs, string runnerVersion)
     {
         if (!Enum.IsDefined(inputs.BaseFormat)) throw new ArgumentException("Выберите формат исходной базы.");
-        ScriptAdapter.ValidateControlledBuildArguments(new Dictionary<string, string>
+        if (inputs.RunnerFilePath is {} runnerFile)
         {
-            ["V8_RUNNER_REPOSITORY"] = inputs.RunnerRepository, ["V8_RUNNER_REV"] = inputs.RunnerRevision
-        });
-        if (inputs.RunnerRepository.Length == 0 || inputs.RunnerRevision.Length == 0)
-            throw new ArgumentException("Укажите HTTPS-репозиторий и ревизию v8-runner.");
+            if (string.IsNullOrWhiteSpace(runnerFile))
+                throw new ArgumentException("Выберите файл v8-runner на ПК.");
+            if (inputs.RunnerVersion is null || inputs.RunnerSha256 is null)
+                throw new ArgumentException("Дождитесь успешной проверки файла v8-runner.");
+        }
+        else
+        {
+            ScriptAdapter.ValidateControlledBuildArguments(new Dictionary<string, string>
+            {
+                ["V8_RUNNER_REPOSITORY"] = inputs.RunnerRepository, ["V8_RUNNER_REV"] = inputs.RunnerRevision
+            });
+            if (inputs.RunnerRepository.Length == 0 || inputs.RunnerRevision.Length == 0)
+                throw new ArgumentException("Укажите HTTPS-репозиторий и ревизию v8-runner.");
+        }
         var settings = new DockerBuildSettings
         {
             Repository = "v8-ci-remote", RequiresEdt = inputs.Edt is not null, OnecVersion = inputs.PlatformVersion,

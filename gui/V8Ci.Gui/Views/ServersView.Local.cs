@@ -234,7 +234,7 @@ public partial class ServersView
             ContentPanel.Children.Add(Row("Исходная база", inputs.Base.LocalPath));
             ContentPanel.Children.Add(Row("Платформа 1С · " + inputs.PlatformVersion, inputs.Platform.LocalPath));
             ContentPanel.Children.Add(Row("EDT", inputs.Edt is null ? "Без EDT" : inputs.EdtVersion + " · " + inputs.Edt.LocalPath));
-            ContentPanel.Children.Add(Row("v8-runner", inputs.RunnerRepository + " · " + inputs.RunnerRevision));
+            ContentPanel.Children.Add(Row("v8-runner", RunnerInputSummary(inputs)));
             ContentPanel.Children.Add(Row("Новый образ", reference));
             var build = new Button { Content = "Собрать на текущем ПК", Margin = new Thickness(0, 0, 8, 4) };
             build.SetResourceReference(StyleProperty, "PrimaryButton");

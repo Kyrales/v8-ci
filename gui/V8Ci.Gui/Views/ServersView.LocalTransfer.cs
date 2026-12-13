@@ -30,6 +30,7 @@ public partial class ServersView
         ContentPanel.Children.Add(Row("Исходная база", inputs.Base.LocalPath));
         ContentPanel.Children.Add(Row("Платформа 1С", inputs.PlatformVersion));
         ContentPanel.Children.Add(Row("EDT", inputs.Edt is null ? "Без EDT" : inputs.EdtVersion));
+        ContentPanel.Children.Add(Row("v8-runner", RunnerInputSummary(inputs)));
         ContentPanel.Children.Add(Row("Итоговый образ", reference));
         ContentPanel.Children.Add(Text("Готовый образ останется в Docker на ПК и будет передан на сервер по SSH. Дистрибутивы для сборки на сервер не передаются."));
         var start = Button("Собрать на ПК и передать", async () =>
