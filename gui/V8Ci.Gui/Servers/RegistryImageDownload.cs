@@ -43,6 +43,7 @@ internal sealed class RegistryImageBundle(RegistryImageMetadata metadata,FileStr
 // No Docker executable or daemon is used on the downloading PC.
 internal sealed class RegistryImageDownload(HttpClient http)
 {
+    internal const string ArchiveName = "sonar-scanner.tar";
     private const long MaximumBlob=8L<<30;
     private string? bearer;
     private static string Hash(byte[] bytes)=>Convert.ToHexStringLower(SHA256.HashData(bytes));
@@ -91,18 +92,33 @@ internal sealed class RegistryImageDownload(HttpClient http)
             var runtime=config.RootElement.TryGetProperty("config",out var runtimeConfig)?runtimeConfig.Clone():JsonSerializer.SerializeToElement(new{});
             var description=new RegistryImageMetadata(manifestDigest,configDescriptor.GetProperty("digest").GetString()!,diffIds,
                 "local/v8-ci-scanner-import:"+Hex(manifestDigest),"","",0,runtime);
-            if(isInstalled is not null&&await isInstalled(description,ct))
-            {progress?.Report(new(source.CacheComponent,source.Reference,"Уже подготовлен на сервере"));return new(description,lease);}
             var prefix=Hash(System.Text.Encoding.UTF8.GetBytes(source.Reference));
-            var archivePath=Path.Combine(root,prefix+"-"+Hex(manifestDigest)+".tar");
-            var metadataPath=archivePath+".json";
-            if(File.Exists(metadataPath))
+            var archivePath=Path.Combine(root,ArchiveName);
+            var legacyPath=Path.Combine(root,prefix+"-"+Hex(manifestDigest)+".tar");
+            foreach (var cachedPath in new[] { archivePath, legacyPath })
             {
-                SeedPreparation.RequireRegular(metadataPath);
+                var cachedMetadata = cachedPath + ".json";
+                if (!File.Exists(cachedMetadata)) continue;
+                SeedPreparation.RequireRegular(cachedMetadata);
                 RegistryImageMetadata? saved=null;
-                try {saved=JsonSerializer.Deserialize<RegistryImageMetadata>(await File.ReadAllTextAsync(metadataPath,ct));} catch(JsonException){}
-                if(saved is not null&&saved.ManifestDigest==manifestDigest&&saved.ConfigDigest==configDescriptor.GetProperty("digest").GetString()&&saved.RootFsDiffIds.SequenceEqual(diffIds)&&saved.ImportReference=="local/v8-ci-scanner-import:"+Hex(manifestDigest)&&saved.ArchivePath==archivePath&&await ValidAsync(archivePath,saved.ArchiveSha256,saved.ArchiveBytes,ct))
-                {progress?.Report(new(source.CacheComponent,source.Reference,"Уже подготовлен"));return new(saved,lease);}
+                try {saved=JsonSerializer.Deserialize<RegistryImageMetadata>(await File.ReadAllTextAsync(cachedMetadata,ct));} catch(JsonException){}
+                if(saved is not null&&saved.ManifestDigest==manifestDigest&&saved.ConfigDigest==configDescriptor.GetProperty("digest").GetString()&&saved.RootFsDiffIds.SequenceEqual(diffIds)&&saved.ImportReference==description.ImportReference&&saved.ArchivePath==cachedPath&&await ValidAsync(cachedPath,saved.ArchiveSha256,saved.ArchiveBytes,ct))
+                {
+                    if (cachedPath != archivePath)
+                    {
+                        saved = saved with { ArchivePath = archivePath };
+                        await PublishArchiveAsync(cachedPath, archivePath, saved, ct);
+                    }
+                    PruneCache(root, prefix, archivePath);
+                    progress?.Report(new(source.CacheComponent,source.Reference,"Уже подготовлен"));
+                    return new(saved,lease);
+                }
+            }
+            if(isInstalled is not null&&await isInstalled(description,ct))
+            {
+                PruneCache(root, prefix, null);
+                progress?.Report(new(source.CacheComponent,source.Reference,"Уже подготовлен на сервере"));
+                return new(description,lease);
             }
             var layerPaths=new List<string>();
             for(var i=0;i<layers.Length;i++)
@@ -138,7 +154,7 @@ internal sealed class RegistryImageDownload(HttpClient http)
                 "2. Временный архив SonarScanner удаляется при завершении подготовки, включая обработанный сбой");
             try
             {
-                progress?.Report(new(source.CacheComponent,"scanner-image.tar","Подготовка архива"));
+                progress?.Report(new(source.CacheComponent,ArchiveName,"Подготовка архива"));
                 await using(var output=File.Create(temporaryArchive))
                 await using(var writer=new TarWriter(output,TarEntryFormat.Pax))
                 {
@@ -148,16 +164,46 @@ internal sealed class RegistryImageDownload(HttpClient http)
                     for(var i=0;i<layerPaths.Count;i++)await WriteFileAsync(writer,$"layer-{i}.tar",layerPaths[i],ct);
                 }
                 ct.ThrowIfCancellationRequested();
-                File.Move(temporaryArchive,archivePath,true);
-                await using var archive=File.OpenRead(archivePath);
-                var result=description with {ArchivePath=archivePath,ArchiveSha256=Convert.ToHexStringLower(await SHA256.HashDataAsync(archive,ct)),ArchiveBytes=archive.Length};
-                var tempMetadata=metadataPath+".partial";
-                try {await File.WriteAllTextAsync(tempMetadata,JsonSerializer.Serialize(result),ct);File.Move(tempMetadata,metadataPath,true);}finally{File.Delete(tempMetadata);}
+                RegistryImageMetadata result;
+                await using (var archive = File.OpenRead(temporaryArchive))
+                    result=description with {ArchivePath=archivePath,ArchiveSha256=Convert.ToHexStringLower(await SHA256.HashDataAsync(archive,ct)),ArchiveBytes=archive.Length};
+                await PublishArchiveAsync(temporaryArchive, archivePath, result, ct);
+                PruneCache(root, prefix, archivePath);
                 return new(result,lease);
             }
             finally {File.Delete(temporaryArchive);}
         }
         catch {lease.Dispose();throw;}
+    }
+
+    private static async Task PublishArchiveAsync(string source, string destination, RegistryImageMetadata metadata, CancellationToken ct)
+    {
+        var metadataPath = destination + ".json";
+        var temporary = metadataPath + "." + Guid.NewGuid().ToString("N") + ".partial";
+        try
+        {
+            await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(metadata), ct);
+            ct.ThrowIfCancellationRequested();
+            File.Move(source, destination, true);
+            File.Move(temporary, metadataPath, true);
+        }
+        finally { File.Delete(temporary); }
+    }
+
+    // Called with the cache lock held, after the current image has been verified.
+    private static void PruneCache(string root, string prefix, string? keepArchive)
+    {
+        foreach (var path in Directory.EnumerateFiles(root))
+        {
+            if (path == keepArchive || keepArchive is not null && path == keepArchive + ".json") continue;
+            var name = Path.GetFileName(path);
+            if (!Regex.IsMatch(name, $@"\A(?:(?:{Regex.Escape(ArchiveName)}|{prefix}-[0-9a-f]{{64}}\.tar)(?:\.json)?|blob-[0-9a-f]{{64}}|layer-[0-9a-f]{{64}}\.tar)(?:\.(?:[0-9a-f]{{32}}\.)?partial)?\z")) continue;
+            try
+            {
+                if (!File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)) File.Delete(path);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
     }
     private static async Task WriteFileAsync(TarWriter writer,string name,string path,CancellationToken ct)
     {await using var input=File.OpenRead(path);await writer.WriteEntryAsync(new PaxTarEntry(TarEntryType.RegularFile,name){DataStream=input},ct);}
@@ -234,6 +280,8 @@ internal static class SonarScannerDownload
 {
     internal const string Reference="sonarsource/sonar-scanner-cli:latest";
     internal static readonly RegistryImageSource Source=new("sonarsource/sonar-scanner-cli","latest","linux","amd64","06_SonarScanner");
+    internal static bool IsArchiveName(string name) => name == RegistryImageDownload.ArchiveName
+        || Regex.IsMatch(name, $@"\A{Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Reference)))}-[0-9a-f]{{64}}\.tar\z");
     internal static async Task<RegistryImageBundle> PrepareAsync(string directory,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null,
         Func<RegistryImageMetadata,CancellationToken,Task<bool>>? isInstalled=null)
     {

@@ -67,13 +67,50 @@ public partial class ServersView
         if (Shell.Documents is not { } documents) return;
         var saved = CurrentProfile(profile);
         var source = new ServerProjectFiles(saved, LocalProjectKey.From(documents), transport, projectName: documents.Project.Name);
+        var directory = saved.ServerWithoutInternet && System.IO.Path.IsPathFullyQualified(saved.ImageFilesDirectory)
+            ? System.IO.Path.GetFullPath(saved.ImageFilesDirectory) : null;
+        var localDistributions = directory is null ? null : new LocalProjectFiles(
+            new(documents.Project, documents.ConfigurationPath), [], UserStorage.Root, [directory]);
         var snapshot = source.KnownPaths() with { Notice = unsaved ? "Показаны сохранённые пути сервера" : "" };
+        async Task<ProjectFileNode> ReadDistributions(CancellationToken ct)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(45));
+            var token = timeout.Token;
+            try
+            {
+                return await Task.Run(() => localDistributions!.ReadDistributionRoot(directory!, token), token)
+                    .WaitAsync(token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return new(directory!, directory, ProjectFileKind.Directory)
+                { Description = "Дистрибутивы для выбранного сервера на текущем ПК", Measurement = ProjectFileMeasurement.Unavailable };
+            }
+        }
         async IAsyncEnumerable<ProjectFilesSnapshot> Read([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
-            await foreach (var update in source.ReadAsync(ct)) yield return update with { Notice = snapshot.Notice };
+            var local = directory is null ? null : ReadDistributions(ct);
+            var latest = snapshot;
+            await foreach (var update in source.ReadAsync(ct)) yield return latest = update with { Notice = snapshot.Notice };
+            if (local is not null)
+            {
+                var root = await local;
+                yield return latest with { Roots = latest.Roots.Where(node => node.Kind != ProjectFileKind.Images).Append(root)
+                    .Concat(latest.Roots.Where(node => node.Kind == ProjectFileKind.Images)).ToArray() };
+            }
+        }
+        async Task<ProjectFilesSnapshot> Refresh(ProjectFilesSnapshot current, ProjectFileNode node, CancellationToken ct)
+        {
+            if (directory is null || node.Path is null || !System.IO.Path.IsPathFullyQualified(node.Path))
+                return await source.RefreshDirectoryAsync(current, node, ct);
+            if (node.Path.Equals(directory, StringComparison.OrdinalIgnoreCase))
+                return current with { Roots = ProjectFilesTree.ReplaceBranch(current.Roots, await ReadDistributions(ct)) };
+            var updated = await localDistributions!.RefreshDirectoryAsync(current, node, ct);
+            return updated with { CleanupPaths = current.CleanupPaths };
         }
         var session = FileSession("server:" + saved.Id + ":" + documents.Project.Id + ":" + documents.ConfigurationPath,
-            documents, saved, token, () => new(snapshot, Read, source.RefreshDirectoryAsync, token));
+            documents, saved, token, () => new(snapshot, Read, Refresh, token));
         OpenProjectFilesDialog("Менеджер файлов на сервере по проекту", $"Сервер · {saved.Name} · {saved.Host}     Проект · {documents.Project.Name}",
             documents, session, token);
     }
@@ -95,7 +132,6 @@ public partial class ServersView
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
         }
         var all = new[] { current }.Concat(others).ToArray();
-        var directories = profiles.Select(profile => profile.ImageFilesDirectory).Where(path => path.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var desktop = localDesktop;
         var store = Shell.LocalImages;
         var configuredImage = Shell.Run?.RunImageReference;
@@ -105,9 +141,11 @@ public partial class ServersView
             await LocalProjectFiles.ReadImagesAsync(DockerExecutable(), LocalOwner(documents), desktop, all, documents.Project.Id, store, ct, progress,
                 configuredImage: configuredImage);
         }
-        var source = new LocalProjectFiles(current, others, UserStorage.Root, directories, readImageProgress: Images);
+        var excludedDirectories = profiles.Select(profile => profile.ImageFilesDirectory).Where(System.IO.Path.IsPathFullyQualified).ToArray();
+        var source = new LocalProjectFiles(current, others, UserStorage.Root, [], readImageProgress: Images,
+            excludedDistributionRoots: excludedDirectories);
         var session = FileSession("local:" + documents.Project.Id + ":" + documents.ConfigurationPath, documents,
-            new { UserStorage.Root, Directories = directories, Desktop = desktop, Projects = all,
+            new { UserStorage.Root, Desktop = desktop, Projects = all, ExcludedDirectories = excludedDirectories,
                 Images = all.Select(project => store.Read(new(project.Project.Id, project.ConfigurationPath))).ToArray(), ConfiguredImage = configuredImage }, ConnectionToken,
             () => new(source.KnownPaths(), source.ReadAsync, source.RefreshDirectoryAsync, ConnectionToken));
         OpenProjectFilesDialog("Менеджер файлов на текущем ПК по проекту", "Текущий ПК     Проект · " + documents.Project.Name,

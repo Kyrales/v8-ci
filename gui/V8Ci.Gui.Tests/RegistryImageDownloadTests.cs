@@ -50,24 +50,36 @@ public sealed class RegistryImageDownloadTests
         finally {root.Delete(true);}
     }
     [Fact]
-    public async Task ChangedLatestWithUnchangedLayersStillInstallsNewConfigAndKeepsOldArchive()
+    public async Task ChangedLatestKeepsOnlyTheNewArchiveAndLeavesUnmanagedFilesAlone()
     {
         var root=Directory.CreateTempSubdirectory();
         try
         {
             var handler=new RegistryFixture();using var http=new HttpClient(handler);var download=new RegistryImageDownload(http);
-            string firstPath;
-            using(var first=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default))firstPath=first.ArchivePath;
+            RegistryImageMetadata original;
+            using(var first=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default))original=first.Metadata;
+            var firstPath = original.ArchivePath;
+            var cache = Path.GetDirectoryName(firstPath)!;
+            var unrelated = Path.Combine(cache, "manual.tar");
+            File.WriteAllText(unrelated, "keep");
             var reads=handler.BlobReads;handler.RuntimeVersion="new";
             using var second=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default);
-            Assert.NotEqual(firstPath,second.ArchivePath);Assert.True(File.Exists(firstPath));
-            Assert.Equal(reads+1,handler.BlobReads);
+            Assert.Equal("sonar-scanner.tar", Path.GetFileName(second.ArchivePath));
+            Assert.Equal(firstPath, second.ArchivePath);
+            Assert.NotEqual(original.ManifestDigest, second.Metadata.ManifestDigest);
+            Assert.NotEqual(original.ArchiveSha256, second.ArchiveSha256);
+            Assert.Equal(second.Metadata.ManifestDigest,
+                JsonSerializer.Deserialize<RegistryImageMetadata>(File.ReadAllText(firstPath + ".json"))!.ManifestDigest);
+            Assert.True(File.Exists(unrelated));
+            Assert.Empty(Directory.GetFiles(cache, "blob-*"));
+            Assert.Empty(Directory.GetFiles(cache, "layer-*"));
+            Assert.Equal(reads+2,handler.BlobReads);
             Assert.Equal("new",second.Metadata.RuntimeConfig.GetProperty("Labels").GetProperty("version").GetString());
         }
         finally {root.Delete(true);}
     }
     [Fact]
-    public async Task LatestIsResolvedEachTimeButVerifiedBlobsAndArchiveAreReusedWithoutDocker()
+    public async Task LatestIsResolvedEachTimeButVerifiedArchiveIsReusedWithoutDocker()
     {
         var root=Directory.CreateTempSubdirectory();
         try
@@ -75,9 +87,11 @@ public sealed class RegistryImageDownloadTests
             var handler=new RegistryFixture();using var http=new HttpClient(handler);
             var download=new RegistryImageDownload(http);
             string archive;
+            RegistryImageMetadata original;
             using(var first=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default))
             {
                 archive=first.ArchivePath;
+                original=first.Metadata;
                 Assert.Equal(handler.DiffId,Assert.Single(first.RootFsDiffIds));
                 using var tar=new TarReader(File.OpenRead(archive));
                 var manifest=tar.GetNextEntry()!;
@@ -85,15 +99,22 @@ public sealed class RegistryImageDownloadTests
                 using var json=JsonDocument.Parse(manifest.DataStream!);
                 Assert.StartsWith("local/v8-ci-scanner-import:",json.RootElement[0].GetProperty("RepoTags")[0].GetString());
             }
+            var legacyName = Digest(Encoding.UTF8.GetBytes(SonarScannerDownload.Reference))[7..] + "-" + original.ManifestDigest[7..] + ".tar";
+            var legacy = Path.Combine(Path.GetDirectoryName(archive)!, legacyName);
+            File.Move(archive, legacy);
+            File.Delete(archive + ".json");
+            File.WriteAllText(legacy + ".json", JsonSerializer.Serialize(original with { ArchivePath = legacy }));
             var blobs=handler.BlobReads;
             using(var second=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default))
                 Assert.Equal(archive,second.ArchivePath);
-            Assert.Equal(blobs,handler.BlobReads);
+            Assert.Equal(blobs+1,handler.BlobReads);
+            Assert.False(File.Exists(legacy));
+            Assert.False(File.Exists(legacy + ".json"));
             Assert.Equal(2,handler.LatestReads);
             File.WriteAllText(archive,"broken");
             using(var repaired=await download.PrepareAsync(SonarScannerDownload.Source,root.FullName,default))
                 Assert.True(new FileInfo(repaired.ArchivePath).Length>100);
-            Assert.Equal(blobs,handler.BlobReads);
+            Assert.Equal(blobs+3,handler.BlobReads);
         }
         finally {root.Delete(true);}
     }
