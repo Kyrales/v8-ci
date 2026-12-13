@@ -127,15 +127,14 @@ impl RawSonarConfig {
             env,
             policy,
         )?;
-        let digest = image.rsplit_once("@sha256:").map(|(_, digest)| digest);
-        if !(self.managed_image.is_some() && image == "sonarsource/sonar-scanner-cli:latest")
-            && !digest.is_some_and(|digest| {
-                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
-            })
+        let (name, digest) = image.split_once('@').map_or((image.as_str(), None), |(name, digest)| (name, Some(digest)));
+        if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b))
+            || digest.is_some_and(|digest| !digest.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            }))
         {
-            return Err(invalid(
-                "scanner.image must be pinned by a full sha256 digest",
-            ));
+            return Err(invalid("scanner.image must be a Docker image name, tag, or full sha256 reference"));
         }
         let properties = Path::new(&self.properties_file);
         if properties.is_absolute()
@@ -244,9 +243,10 @@ mod managed_scanner_tests {
         let mut raw: RawSonarConfig = serde_json::from_value(serde_json::json!({"server_url":"http://sonar:9000","scanner":{"image":"sonarsource/sonar-scanner-cli:latest"}})).unwrap();
         let mut policy = HostPolicy::deny_all();
         policy.allowed_env.insert("SONAR_TOKEN".into());
-        assert!(
+        assert_eq!(
             raw.resolve(root.path(), &Env, &policy, &mut RedactionSet::default())
-                .is_err()
+                .unwrap().scanner.image,
+            "sonarsource/sonar-scanner-cli:latest",
         );
         let id = format!("sha256:{}", "a".repeat(64));
         raw.managed_image = Some(id.clone());

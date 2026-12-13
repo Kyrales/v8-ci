@@ -73,7 +73,14 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             if (snapshot.SonarScannerImageReference is { } scannerImage)
             {
                 docker ??= dockerRuntime ?? new DockerRuntime(DockerRuntime.LocateExecutable(snapshot.Environment));
-                scannerIdentity = await docker.InspectAsync(snapshot, Argument(snapshot.Arguments, "--sonar-docker-context"), scannerImage, ct).ConfigureAwait(false);
+                try
+                {
+                    scannerIdentity = await docker.InspectAsync(snapshot, Argument(snapshot.Arguments, "--sonar-docker-context"), scannerImage, ct).ConfigureAwait(false);
+                }
+                catch (IOException error)
+                {
+                    return Failed($"Ошибка проверки образа SonarScanner {scannerImage}. {error.Message}");
+                }
                 if (Argument(snapshot.Arguments, "--expected-sonar-docker-endpoint") is { } scannerEndpoint && scannerIdentity.Endpoint != scannerEndpoint ||
                     Argument(snapshot.Arguments, "--expected-sonar-docker-image-id") is { } scannerId && scannerIdentity.ImageId != scannerId)
                     return Failed("Docker context или образ SonarScanner изменился. Повторите проверку.");

@@ -161,7 +161,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
             if (cleanup is { Enabled: true, Active: true } && int.TryParse(cleanup.RetentionDaysDisplay, out var days))
                 await ServerDirectCleanup.EnsureAsync(ssh, profile, days, ct);
         }
-        var scannerIdentity=effective["sonar"] is JsonObject sonar?await PrepareScannerAsync(sonar,ct):null;
+        var scannerIdentity = effective["sonar"] is JsonObject sonar &&
+            string.IsNullOrWhiteSpace(sonar["scanner"]?["image"]?.GetValue<string>())
+            ? await PrepareScannerAsync(sonar, ct) : null;
         var localLockRoots=await AllocateLocalLockRootsAsync(lockRequests.LocalLocations,ct);
         var preparation=await ssh.RunAsync("python3 -",ct,PythonParameters(new { stateRoot=DirectStateRoot, home=DirectHome, identity=ProjectIdentity,
             name=Path.GetFileName(Path.TrimEndingDirectorySeparator(localProjectId)), legacy=ProjectRoot })+DirectStoragePermissions+Prepare);

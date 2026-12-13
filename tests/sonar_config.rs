@@ -142,9 +142,15 @@ fn sonar_token_must_be_permitted_by_policy() {
 }
 
 #[test]
-fn sonar_rejects_mutable_image_and_credential_url() {
+fn sonar_accepts_tagged_images_and_rejects_malformed_digest_or_credential_url() {
     let temp = tempfile::tempdir().unwrap();
-    assert!(load(temp.path(), &SONAR.replace("sonarsource/sonar-scanner-cli@sha256:47956b669bf486bdad919e1cbd0533223515aa0b6d1d31763e5a3754942df6d7", "sonarsource/sonar-scanner-cli:latest"), true).is_err());
+    let pinned = "sonarsource/sonar-scanner-cli@sha256:47956b669bf486bdad919e1cbd0533223515aa0b6d1d31763e5a3754942df6d7";
+    for image in ["sonarsource/sonar-scanner-cli:latest", "registry.example:5000/tools/custom:ci", "custom-scanner"] {
+        assert!(load(temp.path(), &SONAR.replace(pinned, image), true).is_ok(), "{image}");
+    }
+    for image in ["scanner@sha256:123", "--help", "scanner latest"] {
+        assert!(load(temp.path(), &SONAR.replace(pinned, image), true).is_err(), "{image}");
+    }
     assert!(
         load(
             temp.path(),
