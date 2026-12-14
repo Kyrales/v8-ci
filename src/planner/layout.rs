@@ -32,6 +32,8 @@ pub(super) struct LayoutNode {
     pub step: ShapePayload,
     pub pipeline_ordinal: Option<StepOrdinal>,
     pub va_group: Option<VaGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_reference: Option<String>,
     pub edges: Vec<SelectionEdge>,
     pub source_position: Option<usize>,
 }
@@ -61,6 +63,7 @@ impl LayoutNode {
             edges,
             pipeline_ordinal: None,
             va_group: None,
+            database_reference: None,
             source_position: None,
         }
     }
@@ -226,6 +229,7 @@ impl Layout {
                     .cloned()
                     .collect(),
                 va_group: node.va_group.clone(),
+                database_reference: node.database_reference.clone(),
                 selectable: !technical.contains(&node.id),
                 edges: node.edges.clone(),
             })

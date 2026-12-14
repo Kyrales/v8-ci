@@ -7,6 +7,8 @@ pub struct PipelineStructure {
     pub(crate) version: u8,
     pub(crate) max_parallel: usize,
     pub(crate) definition: PipelineConfig<RawExecSpec>,
+    pub(crate) expanded: Option<super::PipelineDefinition>,
+    pub(crate) database_references: std::collections::BTreeMap<String, String>,
     pub(crate) va_databases: Option<Vec<String>>,
     pub(crate) fingerprint_source: Vec<u8>,
 }
@@ -58,16 +60,13 @@ pub fn validate_structure(
     let mut selected = None;
     for (name, pipeline_definition) in &raw.pipelines {
         let steps = &pipeline_definition.steps;
-        if pipeline_definition.expanded {
-            return Err(ConfigError::Yaml { message: format!("pipeline {name}: expanded pipelines are not executable yet") });
-        }
-        let definition = super::validate::parse_pipeline(steps, |spec| {
+        let definition = super::validate::parse_pipeline_form(steps, pipeline_definition.expanded, |spec| {
             if let Some(timeout) = &spec.timeout {
                 super::validate::parse_duration(timeout)?;
             }
             Ok(spec.clone())
         })?;
-        if let Some(databases) = &va_databases {
+        if !pipeline_definition.expanded && let Some(databases) = &va_databases {
             let groups = definition
                 .steps
                 .iter()
@@ -95,8 +94,14 @@ pub fn validate_structure(
             version: raw.version,
             max_parallel: raw.scheduling.max_parallel,
             definition,
+            expanded: pipeline_definition.expanded.then(|| pipeline_definition.clone()),
+            database_references: match infobase {
+                Some(RawInfobaseConfig::Server { databases, .. }) if name == &pipeline =>
+                    super::database_assignments::assign_server(pipeline_definition, databases)?,
+                _ => Default::default(),
+            },
             va_databases: va_databases.clone(),
-            fingerprint_source: serde_json::to_vec(&(raw.version, &profile, name, steps))
+            fingerprint_source: serde_json::to_vec(&(raw.version, &profile, name, pipeline_definition))
                 .expect("raw steps are JSON serializable"),
         };
         // Shared planner rules reject duplicates, invalid references, cycles and v2 ordering.

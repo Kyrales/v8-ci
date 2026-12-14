@@ -112,3 +112,132 @@ mod tests {
         }
     }
 }
+
+pub(super) fn layout<E>(
+    max_parallel: usize,
+    pipeline: &crate::config::PipelineConfig<E>,
+    definition: &PipelineDefinition,
+) -> Result<super::Layout, PlannerError> {
+    use super::{Layout, LayoutNode, ShapePayload};
+    use crate::config::{PipelineExecutionMode, StepKind, StepSpec};
+    use crate::domain::{Dependency, DependencyOrigin, StepOrdinal, VaGroup};
+
+    let edges = expand_needs(definition)?;
+    super::validate_payloads(pipeline)?;
+    super::validate_v2_pipeline(pipeline)?;
+    super::reject_duplicate_built_ins(pipeline)?;
+    let specs = definition
+        .steps
+        .iter()
+        .map(|step| match step {
+            RawStepSpec::Extended(raw) => raw.as_ref(),
+            RawStepSpec::Short(_) => unreachable!("checked by expand_needs"),
+        })
+        .collect::<Vec<_>>();
+    let ids = specs
+        .iter()
+        .map(|step| StepId::new(step.id.as_deref().unwrap()))
+        .collect::<Vec<_>>();
+    let canonical = specs
+        .iter()
+        .zip(&ids)
+        .map(|(step, id)| (step.step.as_str(), id))
+        .collect::<BTreeMap<_, _>>();
+    let tests = specs
+        .iter()
+        .zip(&ids)
+        .filter(|(step, _)| StepKind::from_identity(&step.step).is_some_and(StepKind::is_test))
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
+    let mut groups: BTreeMap<&str, Vec<StepId>> = BTreeMap::new();
+    for (step, id) in specs.iter().zip(&ids) {
+        if let Some(block) = &step.block {
+            groups.entry(block).or_default().push(id.clone());
+        }
+    }
+
+    let mut nodes = Vec::new();
+    let mut va_index = 0;
+    for (position, ((spec, raw), id)) in pipeline
+        .steps
+        .iter()
+        .zip(&specs)
+        .zip(ids.iter().cloned())
+        .enumerate()
+    {
+        let ordinal = StepOrdinal::new(
+            nodes
+                .len()
+                .try_into()
+                .map_err(|_| PlannerError::TooManySteps)?,
+        );
+        let mut group = None;
+        let (payload, mut dependencies) = match spec {
+            StepSpec::BuiltIn {
+                step, va_selection, ..
+            } => {
+                if *step == StepKind::Va {
+                    group = Some(VaGroup {
+                        index: va_index,
+                        selection: va_selection.clone(),
+                        database: None,
+                    });
+                    va_index += 1;
+                }
+                (
+                    ShapePayload::BuiltIn { kind: *step },
+                    super::dependencies_for(
+                        2,
+                        true,
+                        *step,
+                        &id,
+                        canonical.contains_key("v8.prepare"),
+                        canonical.contains_key("v8.make.cf"),
+                        &tests,
+                        &nodes,
+                    )?,
+                )
+            }
+            StepSpec::Exec(_) => (ShapePayload::Exec, Vec::new()),
+        };
+        for dependency in &mut dependencies {
+            if let Dependency::Artifact { producer, .. } = dependency
+                && let Some(actual) = canonical.get(producer.as_str())
+            {
+                *producer = (*actual).clone();
+            }
+        }
+        let mut node = LayoutNode::new(id.clone(), ordinal, payload, dependencies)
+            .with_group_metadata(None, group, Some(position));
+        let parents = edges[id.as_str()]
+            .iter()
+            .map(|name| StepId::new(name.as_str()))
+            .collect::<Vec<_>>();
+        if !parents.is_empty() {
+            node.add_dependency(
+                Dependency::pipeline_terminal(parents),
+                DependencyOrigin::ExplicitNeeds,
+            );
+        }
+        nodes.push(node);
+        if let Some(block) = raw.block.as_deref()
+            && groups[block].last() == Some(&id)
+        {
+            let ordinal = StepOrdinal::new(
+                nodes
+                    .len()
+                    .try_into()
+                    .map_err(|_| PlannerError::TooManySteps)?,
+            );
+            nodes.push(LayoutNode::new(
+                StepId::new(format!("v8.test.va.barrier.{block}")),
+                ordinal,
+                ShapePayload::VaBarrier,
+                vec![Dependency::all_selected_tests_terminal(
+                    groups[block].clone(),
+                )],
+            ));
+        }
+    }
+    Layout::try_new(nodes, PipelineExecutionMode::Graph, max_parallel)
+}

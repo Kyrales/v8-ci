@@ -34,6 +34,8 @@ pub struct SelectableStage {
     pub step: StageDescriptor,
     pub required_ids: Vec<StepId>,
     pub va_group: Option<VaGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_reference: Option<String>,
     pub selectable: bool,
     pub edges: Vec<SelectionEdge>,
 }

@@ -177,6 +177,7 @@ impl Planner {
                     .with_dependency_origins(shape.edges.iter().map(|edge| edge.origin).collect())
                     .with_publish_mode(mode)
                     .with_extensions(extensions)
+                    .with_database_reference(shape.database_reference.clone())
                     .with_group_metadata(shape.pipeline_ordinal, shape.va_group.clone()),
             );
         }
@@ -206,6 +207,7 @@ impl Planner {
                     Vec::new(),
                 );
                 shape.va_group = node.va_group().cloned();
+                shape.database_reference = node.database_reference().map(str::to_owned);
                 shape.pipeline_ordinal = node.pipeline_ordinal();
                 shape.edges = node
                     .dependencies()

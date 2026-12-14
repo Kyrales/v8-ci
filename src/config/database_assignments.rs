@@ -9,11 +9,18 @@ pub fn assignments(
     let InfobaseConfig::Server(server) = base else {
         return Ok(BTreeMap::new());
     };
+    assign_server(pipeline, &server.databases)
+}
+
+pub(super) fn assign_server(
+    pipeline: &PipelineDefinition,
+    databases: &super::DatabaseAssignments,
+) -> Result<BTreeMap<String, String>, ConfigError> {
     if !pipeline.expanded {
         return Ok(BTreeMap::new());
     }
 
-    let legacy_va = server.databases.va_names();
+    let legacy_va = databases.va_names();
     let mut resolved = BTreeMap::new();
     let mut used = BTreeSet::new();
     for step in &pipeline.steps {
@@ -22,9 +29,9 @@ pub fn assignments(
         };
         let kind = StepKind::from_identity(&step.step);
         let fallback = match kind {
-            Some(StepKind::Prepare) => Some(server.databases.prepare.as_str()),
-            Some(StepKind::Syntax) => server.databases.syntax.as_deref(),
-            Some(StepKind::Yaxunit) => Some(server.databases.yaxunit.as_str()),
+            Some(StepKind::Prepare) => Some(databases.prepare.as_str()),
+            Some(StepKind::Syntax) => databases.syntax.as_deref(),
+            Some(StepKind::Yaxunit) => Some(databases.yaxunit.as_str()),
             Some(StepKind::Va) => step
                 .legacy_va_index
                 .and_then(|index| index.checked_sub(1))

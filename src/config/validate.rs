@@ -895,6 +895,14 @@ fn resolve_pipeline(
 
 pub(super) fn parse_pipeline<E>(
     raw: &[RawStepSpec],
+    exec: impl FnMut(&RawExecSpec) -> Result<E, ConfigError>,
+) -> Result<PipelineConfig<E>, ConfigError> {
+    parse_pipeline_form(raw, false, exec)
+}
+
+pub(super) fn parse_pipeline_form<E>(
+    raw: &[RawStepSpec],
+    expanded: bool,
     mut exec: impl FnMut(&RawExecSpec) -> Result<E, ConfigError>,
 ) -> Result<PipelineConfig<E>, ConfigError> {
     let steps = raw
@@ -909,7 +917,7 @@ pub(super) fn parse_pipeline<E>(
                 extensions: None,
             }),
             RawStepSpec::Extended(spec) if spec.step == "exec" => {
-                if spec.needs.is_present()
+                if (!expanded && spec.needs.is_present())
                     || spec.retry.is_present()
                     || spec.tag.is_present()
                     || spec.untag.is_present()
@@ -1007,7 +1015,11 @@ pub(super) fn parse_pipeline<E>(
                             values
                                 .iter()
                                 .map(|value| {
-                                    parse_step(value).map(|_| crate::domain::StepId::new(value))
+                                    if expanded {
+                                        Ok(crate::domain::StepId::new(value))
+                                    } else {
+                                        parse_step(value).map(|_| crate::domain::StepId::new(value))
+                                    }
                                 })
                                 .collect::<Result<_, _>>()?,
                         ),
@@ -1031,7 +1043,7 @@ pub(super) fn parse_pipeline<E>(
             }
         })
         .collect::<Result<_, _>>()?;
-    let execution_mode = if raw
+    let execution_mode = if expanded || raw
         .iter()
         .any(|step| matches!(step, RawStepSpec::Extended(spec) if spec.needs.is_present()))
     {
@@ -1043,7 +1055,7 @@ pub(super) fn parse_pipeline<E>(
         steps,
         execution_mode,
     };
-    validate_va_block(&pipeline)?;
+    if !expanded { validate_va_block(&pipeline)?; }
     Ok(pipeline)
 }
 

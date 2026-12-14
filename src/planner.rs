@@ -7,7 +7,6 @@ use crate::domain::{
     ArtifactKind, Dependency, Plan, PlanNode, StepId, StepOrdinal, StepPayload, VaGroup,
 };
 use std::collections::BTreeSet;
-#[cfg(test)]
 mod blocks;
 mod layout;
 mod selection;
@@ -21,12 +20,19 @@ impl Planner {
     pub fn catalog(
         structure: &crate::config::PipelineStructure,
     ) -> Result<crate::domain::SelectionCatalog, PlannerError> {
-        let layout = Self::build_layout(
-            structure.version,
-            structure.max_parallel,
-            &structure.definition,
-            structure.va_databases.as_deref(),
-        )?;
+        let mut layout = if let Some(expanded) = &structure.expanded {
+            blocks::layout(structure.max_parallel, &structure.definition, expanded)?
+        } else {
+            Self::build_layout(
+                structure.version,
+                structure.max_parallel,
+                &structure.definition,
+                structure.va_databases.as_deref(),
+            )?
+        };
+        for node in &mut layout.nodes {
+            node.database_reference = structure.database_references.get(node.id.as_str()).cloned();
+        }
         Ok(layout.catalog(&structure.fingerprint_source))
     }
     pub fn build(config: &ResolvedConfig, pipeline: &str) -> Result<Plan, PlannerError> {

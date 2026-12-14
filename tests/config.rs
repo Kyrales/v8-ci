@@ -2596,3 +2596,45 @@ fn server_assignments() {
         assert!(assignments(&cleared, &server).is_err());
     }
 }
+
+#[test]
+fn expanded_catalog_preserves_stage_identity() {
+    use v8_ci::config::{RawConfig, validate_structure};
+    use v8_ci::domain::StepId;
+    use v8_ci::planner::Planner;
+    let yaml = include_str!("fixtures/config/pipeline-blocks.yaml");
+    let raw: RawConfig = serde_yaml::from_str(yaml).unwrap();
+    let selection = Selection { pipeline: Some("ci".into()), ..Selection::default() };
+    let structure = validate_structure(&raw, &selection).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let report = catalog.nodes.iter().find(|node| node.id == StepId::new("report")).unwrap();
+    for member in ["smoke", "sales", "buy"] {
+        assert!(report.required_ids.contains(&StepId::new(member)));
+    }
+    let smoke = catalog.nodes.iter().find(|node| node.id == StepId::new("smoke")).unwrap();
+    assert!(smoke.required_ids.contains(&StepId::new("syntax")));
+    assert!(!smoke.required_ids.contains(&StepId::new("unit")));
+    assert_eq!(catalog.nodes.iter().filter(|node| !node.selectable).count(), 2);
+}
+
+#[test]
+fn expanded_catalog_resolves_server_references() {
+    use serde_yaml::{Value, to_value};
+    use v8_ci::config::{RawConfig, validate_structure};
+    use v8_ci::domain::StepId;
+    use v8_ci::planner::Planner;
+    let yaml = include_str!("fixtures/config/pipeline-blocks.yaml")
+        .replace("id: unit, step: v8.test.yaxunit, needs: [prep]", "id: unit, step: v8.test.yaxunit, needs: [prep], database: demo_unit")
+        .replace("database: null", "legacy_va_index: 2");
+    let mut expanded: Value = serde_yaml::from_str(&yaml).unwrap();
+    let mut raw = to_value(load_config(&fixture("server.yaml"), &env_for_fixtures()).unwrap()).unwrap();
+    raw["profiles"]["server"]["infobase"]["databases"]["va"] = Value::String("first, second".into());
+    expanded["infobase"] = raw["profiles"]["server"]["infobase"].clone();
+    let raw: RawConfig = serde_yaml::from_value(expanded).unwrap();
+    let selection = Selection { pipeline: Some("ci".into()), ..Selection::default() };
+    let structure = validate_structure(&raw, &selection).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let assigned = |id| catalog.nodes.iter().find(|node| node.id == StepId::new(id)).unwrap().database_reference.as_deref();
+    assert_eq!(assigned("prep"), Some("demo_prepare"));
+    assert_eq!(assigned("buy"), Some("second"));
+}
