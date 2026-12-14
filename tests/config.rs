@@ -720,6 +720,35 @@ fn schema_v2_requires_ordered_prepare_make_release_and_terminal_cleanup() {
 }
 
 #[test]
+fn expanded_pipeline_accepts_implicit_finalization_without_cleanup_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(&path, "version: 2\ndefault_pipeline: ci\ninfobase: {type: file}\npipelines:\n  ci:\n    steps:\n      - {id: prep, step: v8.prepare}\n      - {id: syntax, step: v8.syntax, needs: [prep]}\n").unwrap();
+    let raw = load_config(&path, &TestEnv::default()).unwrap();
+    let structure = v8_ci::config::validate_structure(&raw, &Selection::default()).unwrap();
+    v8_ci::planner::Planner::catalog(&structure).expect("structural plan without explicit cleanup");
+    let config = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    validate_static(&config).expect("expanded pipeline without explicit cleanup");
+    let plan = v8_ci::planner::Planner::build(&config, "ci")
+        .expect("execution plan without explicit cleanup");
+    use v8_ci::{
+        config::RedactionSet,
+        domain::AppExitCode,
+        run_store::{DatabasePayloadKind, RunStore},
+    };
+    let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    store.set_execution_intent(&plan).unwrap();
+    let payload = store.root().join("prepared/prepared.dt");
+    fs::create_dir_all(payload.parent().unwrap()).unwrap();
+    fs::write(&payload, b"prepared database").unwrap();
+    store.register_infobase(DatabasePayloadKind::PreparedDump, &payload).unwrap();
+    store.finish_with_retention(AppExitCode::Success, false).unwrap();
+    assert!(payload.exists(), "without cleanup the prepared database is retained");
+    store.cleanup_retained_run().unwrap();
+    assert!(!payload.exists(), "manual cleanup can still remove retained data");
+}
+
+#[test]
 fn ci_context_normalizes_stable_project_identity_and_validates_required_fields() {
     let project = ProjectIdentity::new(
         "HTTPS://GitFlic.RU:443/",

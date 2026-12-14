@@ -1609,7 +1609,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
             validate_va_block(pipeline)?;
         }
         if config.version == 2 && config.execution_scope.is_none() {
-            validate_v2_pipeline(pipeline)?;
+            validate_v2_pipeline(pipeline, !config.expanded_pipelines.contains_key(name))?;
         }
         let kinds: BTreeSet<StepKind> = pipeline
             .steps
@@ -1655,7 +1655,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
+fn validate_v2_pipeline(pipeline: &PipelineConfig, require_cleanup: bool) -> Result<(), ConfigError> {
     let positions = pipeline
         .steps
         .iter()
@@ -1724,12 +1724,14 @@ fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
         })?;
     let cleanup = positions
         .iter()
-        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position))
-        .ok_or_else(|| ConfigError::InvalidGraphInput {
+        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position));
+    if require_cleanup && cleanup.is_none() {
+        return Err(ConfigError::InvalidGraphInput {
             step: "schema-v2".to_owned(),
             required: "terminal v8.cleanup".to_owned(),
-        })?;
-    if cleanup != pipeline.steps.len().saturating_sub(1) || cleanup <= prepare {
+        });
+    }
+    if cleanup.is_some_and(|position| position != pipeline.steps.len().saturating_sub(1) || position <= prepare) {
         return Err(ConfigError::InvalidGraphInput {
             step: "v8.cleanup".to_owned(),
             required: "last step after v8.prepare".to_owned(),

@@ -230,8 +230,6 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             foreach (var id in ready) { remaining.Remove(id); done.Add(id); }
         }
         var kinds = nodes.Select(node => Text(node, "step")).ToArray();
-        if (kinds.Contains("v8.prepare") && !kinds.Contains("v8.cleanup"))
-            StepsArray(draft).Add(new JsonObject { ["id"] = FreeId(draft, "cleanup"), ["step"] = "v8.cleanup" });
         if (kinds.Any(kind => kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va") && !kinds.Contains("v8.prepare"))
             throw new InvalidOperationException("Добавьте подготовку базы перед проверками.");
         if (kinds.Contains("report.publish") && !kinds.Any(kind => kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va"))
@@ -382,7 +380,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         var kind = Text(block[0], "step");
         if (kind == "v8.prepare" && (moving || Nodes(draft).Any(node => Text(node, "step") is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va")))
             throw new InvalidOperationException("Оставьте подготовку перед проверками.");
-        if (kind == "v8.cleanup" && (moving || Nodes(draft).Any(node => Text(node, "step") == "v8.prepare")))
+        if (kind == "v8.cleanup" && moving)
             throw new InvalidOperationException("Очистка должна завершать конвейер после подготовки.");
     }
 

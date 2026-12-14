@@ -124,7 +124,7 @@ pub(super) fn layout<E>(
 
     let edges = expand_needs(definition)?;
     super::validate_payloads(pipeline)?;
-    super::validate_v2_pipeline(pipeline)?;
+    super::validate_v2_pipeline(pipeline, false)?;
     super::reject_duplicate_built_ins(pipeline)?;
     let specs = definition
         .steps

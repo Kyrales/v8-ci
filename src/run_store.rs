@@ -1875,16 +1875,11 @@ impl RunStore {
     pub fn set_execution_intent(&mut self, plan: &Plan) -> Result<(), RunStoreError> {
         self.ensure_running("record execution selection")?;
         self.record.selection = plan.selection().cloned();
-        self.record.cleanup_intent = if plan.selection().is_some()
-            && !plan.nodes().iter().any(|node| {
-                matches!(
-                    node.payload(),
-                    crate::domain::StepPayload::BuiltIn {
-                        kind: crate::config::StepKind::Cleanup,
-                        ..
-                    }
-                )
-            }) {
+        let has_step = |kind| plan.nodes().iter().any(|node| node.payload().built_in_kind() == Some(kind));
+        let optional_cleanup = plan.execution().expanded && has_step(crate::config::StepKind::Prepare);
+        self.record.cleanup_intent = if (plan.selection().is_some() || optional_cleanup)
+            && !has_step(crate::config::StepKind::Cleanup)
+        {
             CleanupIntent::NotSelected
         } else {
             CleanupIntent::Selected

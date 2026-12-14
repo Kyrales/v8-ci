@@ -43,7 +43,7 @@ public partial class PipelineDesigner : UserControl
     private string? moving;
     private bool draggingFromScheme;
     private string? error;
-    private readonly GraphViewport graphViewport = new(minimumHeight: 260, reservedBelow: 155);
+    private readonly GraphViewport graphViewport = new(minimumHeight: 260, fillAvailableHeight: true);
     private Border? graphSurface;
     private PipelineDraft? shownGraph;
 
@@ -176,9 +176,12 @@ public partial class PipelineDesigner : UserControl
         Grid.SetColumn(main, 1);
         content.Children.Add(main);
         main.Children.Add(Scheme(cards));
+        var properties = new StackPanel();
         if (cards.FirstOrDefault(card => card.Id == selected) is { } stage)
-            main.Children.Add(StageSettings(stage, cards));
-        main.Children.Add(Footer());
+            properties.Children.Add(StageSettings(stage, cards));
+        properties.Children.Add(Footer());
+        main.Children.Add(properties);
+        graphViewport.ContentBelow = properties;
         page.Children.Add(content);
         if (error is not null)
         {
@@ -516,7 +519,8 @@ public partial class PipelineDesigner : UserControl
             if (zoneCards.Length > 0)
             {
                 Line(new Point(width / 2, y), new Point(width / 2, rootY));
-                Line(new Point(width / 2, tailY), new Point(width / 2, y + height));
+                if (phase < zones.Length - 1)
+                    Line(new Point(width / 2, tailY), new Point(width / 2, y + height));
             }
             var internalParents = zoneCards.SelectMany(card => card.Parents).Where(zoneIds.Contains).ToHashSet(StringComparer.Ordinal);
             foreach (var card in zoneCards)
@@ -526,7 +530,7 @@ public partial class PipelineDesigner : UserControl
                 if (parents.Length == 0) Line(new Point(width / 2, rootY), new Point(end.X, rootY), end);
                 foreach (var parent in parents)
                     Line(new Point(parent.X, parent.Y + nodeHeight), new Point(parent.X, end.Y - 10), new Point(end.X, end.Y - 10), end);
-                if (!internalParents.Contains(card.Id))
+                if (phase < zones.Length - 1 && !internalParents.Contains(card.Id))
                     Line(new Point(end.X, end.Y + nodeHeight), new Point(end.X, tailY), new Point(width / 2, tailY));
             }
 
@@ -645,7 +649,6 @@ public partial class PipelineDesigner : UserControl
     private static bool CanRemove(Card card, Card[] cards) => card.Kind switch
     {
         "v8.prepare" => !cards.Any(item => item.Kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va"),
-        "v8.cleanup" => !cards.Any(item => item.Kind == "v8.prepare"),
         "v8.make.cf" => !cards.Any(item => item.Kind == "release.publish") || cards.Any(item => item.Kind == "v8.make.cfe"),
         "v8.make.cfe" => !cards.Any(item => item.Kind == "release.publish") || cards.Any(item => item.Kind == "v8.make.cf"),
         _ => true

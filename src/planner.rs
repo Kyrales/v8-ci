@@ -147,7 +147,7 @@ impl Planner {
     ) -> Result<Layout, PlannerError> {
         validate_payloads(pipeline)?;
         if version == 2 {
-            validate_v2_pipeline(pipeline)?;
+            validate_v2_pipeline(pipeline, true)?;
         } else if pipeline.steps.iter().any(|step| {
             matches!(
                 step,
@@ -438,7 +438,7 @@ fn validate_payloads<E>(config: &PipelineConfig<E>) -> Result<(), PlannerError> 
     Ok(())
 }
 
-fn validate_v2_pipeline<E>(config: &PipelineConfig<E>) -> Result<(), PlannerError> {
+fn validate_v2_pipeline<E>(config: &PipelineConfig<E>, require_cleanup: bool) -> Result<(), PlannerError> {
     let built_ins = config
         .steps
         .iter()
@@ -495,9 +495,11 @@ fn validate_v2_pipeline<E>(config: &PipelineConfig<E>) -> Result<(), PlannerErro
         .ok_or(PlannerError::V2MissingPrepare)?;
     let cleanup = built_ins
         .iter()
-        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position))
-        .ok_or(PlannerError::V2MissingCleanup)?;
-    if cleanup != config.steps.len().saturating_sub(1) || cleanup <= prepare {
+        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position));
+    if require_cleanup && cleanup.is_none() {
+        return Err(PlannerError::V2MissingCleanup);
+    }
+    if cleanup.is_some_and(|position| position != config.steps.len().saturating_sub(1) || position <= prepare) {
         return Err(PlannerError::V2CleanupNotTerminal);
     }
     for (position, kind) in &built_ins {

@@ -370,6 +370,8 @@ public sealed class PipelineDesignerViewTests
                 Assert.Equal(new[] { "Подготовка", "Проверки", "Результат", "Завершение" },
                     canvas.Children.OfType<TextBlock>().Where(text => text.Text != "Нет блоков").Select(text => text.Text));
                 Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == "Клонирование репозитория");
+                Assert.DoesNotContain(canvas.Children.OfType<System.Windows.Shapes.Polyline>(),
+                    line => line.Points.Any(point => point.Y > cleanup.Y + 54));
                 Assert.False(documents.IsDirty);
                 Assert.Equal(yaml, File.ReadAllText(path));
 
@@ -388,12 +390,26 @@ public sealed class PipelineDesignerViewTests
                         RunDesignReviewTests.Capture(view, output, $"pipeline-ci-linux-{width}", width, 1);
                     }
                 }
+                var legacyCleanup = new PipelineDraft(form, "ci-linux").Steps.Single(step => step.Kind == "v8.cleanup");
+                view.SelectStage(legacyCleanup.Id);
+                var delete = Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "Удалить этап"));
+                Assert.True(delete.IsEnabled);
+                Click(delete);
+                Assert.DoesNotContain(new PipelineDraft(form, "ci-linux").Steps, step => step.Kind == "v8.cleanup");
+                Assert.Null(form.ReadValue(["cleanup", "enabled"]));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "v8.cleanup")));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "Очистка после сборки")));
+                Assert.Equal("v8.cleanup", new PipelineDraft(form, "ci-linux").Steps.Last().Kind);
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "↶")));
+                Assert.DoesNotContain(new PipelineDraft(form, "ci-linux").Steps, step => step.Kind == "v8.cleanup");
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "↶")));
+                Assert.Contains(new PipelineDraft(form, "ci-linux").Steps, step => step.Kind == "v8.cleanup");
                 view.ChoosePipeline("sonar-first");
                 canvas = Assert.IsType<Canvas>(Descendants(view).OfType<ScrollViewer>().Single(scroll => scroll.Content is Canvas).Content);
                 Assert.True(Position("Подготовка базы").Y < Position("SonarQube").Y);
                 var legacy = new PipelineDraft(form, "sonar-first").Steps;
                 Assert.Contains(legacy[0].Id, legacy[1].Needs);
-                Assert.False(documents.IsDirty);
+                Assert.Equal(yaml, File.ReadAllText(path));
             });
         }
         finally { Directory.Delete(root, true); }
@@ -582,6 +598,14 @@ public sealed class PipelineDesignerViewTests
                     view.SelectStage(secondBlock);
                     Pump();
                     var graph = Descendants(view).OfType<ScrollViewer>().Single(candidate => candidate.Content is Canvas);
+                    var footer = Descendants(view).OfType<CheckBox>().Single();
+                    var shortTop = footer.TranslatePoint(new Point(), page).Y;
+                    window.Height = 1250;
+                    Pump();
+                    Assert.True(footer.TranslatePoint(new Point(), page).Y > shortTop + 220);
+                    Assert.InRange(footer.TranslatePoint(new Point(0, footer.ActualHeight), page).Y, 0, page.ViewportHeight);
+                    if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } tallOutput)
+                        RunDesignReviewTests.Capture(page, tallOutput, "pipeline-tall-window", (int)page.ActualWidth, 1);
                     var canvas = Assert.IsType<Canvas>(graph.Content);
                     var initialScale = ((ScaleTransform)canvas.LayoutTransform).ScaleX;
                     Click(Descendants(view).OfType<Button>().Single(button => Equals(button.ToolTip, "Увеличить масштаб")));

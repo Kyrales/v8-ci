@@ -17,11 +17,15 @@ internal sealed class GraphViewport : DockPanel
     private Canvas? graph;
     private double? manualScale;
     private double heightBudget = 540;
+    private readonly bool fillAvailableHeight;
     private ScrollViewer? page;
     private ScrollContentPresenter? pageViewport;
 
-    public GraphViewport(double minimumHeight, double reservedBelow = 0)
+    public FrameworkElement? ContentBelow { get; set; }
+
+    public GraphViewport(double minimumHeight, bool fillAvailableHeight = false)
     {
+        this.fillAvailableHeight = fillAvailableHeight;
         tools = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -74,7 +78,9 @@ internal sealed class GraphViewport : DockPanel
             {
                 var top = TranslatePoint(new Point(), viewportHost).Y + outer.VerticalOffset;
                 // On a short page, leave room to read the graph after scrolling past the summary.
-                budget = Math.Clamp(viewportHost.ActualHeight - top - tools.ActualHeight - 18 - reservedBelow, minimumHeight, budget);
+                var reservedBelow = ContentBelow?.ActualHeight ?? 0;
+                var available = viewportHost.ActualHeight - top - tools.ActualHeight - 18 - reservedBelow;
+                budget = fillAvailableHeight ? Math.Max(minimumHeight, available) : Math.Clamp(available, minimumHeight, budget);
             }
             if (Math.Abs(budget - heightBudget) < 1) return;
             heightBudget = budget;
@@ -88,7 +94,8 @@ internal sealed class GraphViewport : DockPanel
         {
             tools.Measure(constraint);
             var space = Math.Max(0, constraint.Height - tools.DesiredSize.Height);
-            scroll.Height = Math.Min(Math.Min(space, graph.Height + 2), heightBudget);
+            var idealHeight = fillAvailableHeight && pageViewport is not null ? heightBudget : graph.Height + 2;
+            scroll.Height = Math.Min(Math.Min(space, idealHeight), heightBudget);
             var fitted = Math.Min(1, Math.Min((constraint.Width - 2) / graph.Width, (scroll.Height - 2) / graph.Height));
             var scrollBars = manualScale > fitted ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
             scroll.HorizontalScrollBarVisibility = scroll.VerticalScrollBarVisibility = scrollBars;
