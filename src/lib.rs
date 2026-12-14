@@ -1165,6 +1165,9 @@ async fn execute_managed_prefix(
     sonar_options: Option<executor::DockerExecutionOptions>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<scheduler::RunSummary, AppError> {
+    if plan.execution().expanded {
+        return Err(AppError::Config("expanded pipeline execution is not available yet".into()));
+    }
     if let Some(bytes) = config.syntax.exception_bytes() {
         store
             .freeze_syntax_exceptions(bytes)
