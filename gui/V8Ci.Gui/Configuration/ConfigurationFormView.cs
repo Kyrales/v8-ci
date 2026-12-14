@@ -20,6 +20,7 @@ public sealed partial class ConfigurationFormView : UserControl
     private IReadOnlyList<FieldDiagnostic> diagnostics = [];
     private DocumentSet? renderedDocuments;
     private string? renderedSection;
+    private PipelineDesigner? pipelineDesigner;
 
     private static IEnumerable<(string Key, Expander Control)> Expanders(DependencyObject root, string path = "")
     {
@@ -68,7 +69,21 @@ public sealed partial class ConfigurationFormView : UserControl
         var panel = new StackPanel(); Content = panel;
         error.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush"); panel.Children.Add(error);
         if (Documents is null) return;
-        if (Section is "Интеграции" or "Конвейер" or "Тесты")
+        if (Section == "Конвейер")
+        {
+            var document = Documents.Get(Documents.ConfigurationPath);
+            if (!document.IsSyntaxValid || document.IsReadOnly)
+            {
+                panel.Children.Add(new TextBlock { Text = "Исправьте YAML в редакторе файла." });
+                return;
+            }
+            pipelineDesigner ??= new PipelineDesigner();
+            if (pipelineDesigner.Parent is Panel old) old.Children.Remove(pipelineDesigner);
+            pipelineDesigner.Open(new ConfigurationForm(Documents, document.Path, "orchestrator"));
+            panel.Children.Add(pipelineDesigner);
+            return;
+        }
+        if (Section is "Интеграции" or "Тесты")
         {
             var environment = new Button { Content = "Переменные и пароли…", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 8) };
             environment.Click += (_, _) => EnvironmentRequested?.Invoke(this, EventArgs.Empty);

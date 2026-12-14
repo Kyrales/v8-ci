@@ -1,0 +1,230 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <DrawingImage x:Key="PipelineIcon.prep">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#75c4f8" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <EllipseGeometry Center="11,5.5" RadiusX="8" RadiusY="3"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#75c4f8" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="M3 5.5v13c0 1.7 3.6 3 8 3m8-16v5M3 12c0 1.7 3.6 3 8 3m3 2 2.5 2.5L22 14"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.syntax">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#bd9cff" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="m7 5-5 5 5 5m10-10 5 5-4 4M14 3l-5 17m5-2 2.5 2.5L22 15"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.unit">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#68dfc2" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="M8 3h8m-6 0v6L3.8 18.5A1.7 1.7 0 0 0 5.2 21h13.6a1.7 1.7 0 0 0 1.4-2.5L14 9V3M7 14h10"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+        <GeometryDrawing Brush="#68dfc2">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#68dfc2" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <EllipseGeometry Center="11,17.5" RadiusX=".75" RadiusY=".75"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.va">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#ffb762" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <RectangleGeometry Rect="2.5,3.5,19,17" RadiusX="3" RadiusY="3"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#ffb762" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="M3 8h18M6 5.8h.1m3 0h.1"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+        <GeometryDrawing Brush="#ffb762">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#ffb762" Thickness="1.3" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="M10 11.5v6l5-3z"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.sonar">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#66cdf7" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <EllipseGeometry Center="10.5,10.5" RadiusX="7.5" RadiusY="7.5"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#66cdf7" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="m16 16 5.5 5.5M6 11h2l1.5-4 2.5 7 1.5-4H15"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.cf">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#8dccff" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.cfe">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#a3ccff" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="M4 4h5a3 3 0 1 1 6 0h5v5a3 3 0 1 1 0 6v5h-5a3 3 0 1 0-6 0H4v-5a3 3 0 1 0 0-6z"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.report">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#c3a0f8" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="M14 2.5H5a1 1 0 0 0-1 1v17a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-12zM14 3v6h6M8 17v-3m4 3v-6m4 6v-4"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.pub">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#77dec0" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="M12 16V3m-5 5 5-5 5 5M3 14v5a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.notify">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#79cbd5" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="M5 10a7 7 0 0 1 14 0c0 3 1 5 2 7H3c1-2 2-4 2-7m4.5 10a3 3 0 0 0 5 0M12 2v1"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.exec">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#bc9aff" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <RectangleGeometry Rect="2,4,20,16" RadiusX="3" RadiusY="3"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#bc9aff" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="m6 9 3.5 3L6 15m6 0h5"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <DrawingImage x:Key="PipelineIcon.cleanup">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="Transparent" Geometry="M 0,0 L 24,0 24,24 0,24 Z"/>
+        <GeometryDrawing Brush="Transparent">
+          <GeometryDrawing.Pen>
+            <Pen Brush="#a9d2e8" Thickness="1.8" StartLineCap="Round" EndLineCap="Round" LineJoin="Round"/>
+          </GeometryDrawing.Pen>
+          <GeometryDrawing.Geometry>
+            <PathGeometry Figures="m20 2-8 9m-3-2 7 6m-7-6c-3 2-4 5-7 6 3 4 8 6 14 6-1-2-1-4 0-6M6 18l3-3m1 5 2-3"/>
+          </GeometryDrawing.Geometry>
+        </GeometryDrawing>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+</ResourceDictionary>

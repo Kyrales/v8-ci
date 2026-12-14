@@ -1,3 +1,6 @@
+using System.Windows.Media.Imaging;
+using System.Windows.Media;
+using System.Windows.Controls.Primitives;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -308,5 +311,63 @@ public sealed class PipelineViewTests
         yield return node;
         foreach (var child in LogicalTreeHelper.GetChildren(node).OfType<DependencyObject>())
             foreach (var item in Descendants(child)) yield return item;
+    }
+}
+
+public sealed class PipelineDesignerViewTests
+{
+    [Fact]
+    public async Task DesignerInteractionsTargetOneBranchAndUseAllTwelveIcons()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8ci-designer-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, "version: 2\ndefault_pipeline: ci\ninfobase: {type: server}\npipelines:\n  ci:\n    description: Проверки\n    steps:\n      - {id: prep, step: v8.prepare}\n      - {id: syntax, step: v8.syntax, needs: [prep]}\n      - {id: unit, step: v8.test.yaxunit, needs: [prep]}\n      - {id: report, step: report.publish, needs: [syntax, unit]}\n      - {id: cleanup, step: v8.cleanup}\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var view = new PipelineDesigner(form);
+                Assert.Equal(12, Descendants(view).OfType<Button>().Count(button => button.Tag is string kind && PipelineEditor.Kinds.Contains(kind)));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "v8.test.va")));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "↓ После Синтаксис")));
+                var draft = new PipelineDraft(form, "ci");
+                var stream = Assert.Single(draft.Steps, step => step.Kind == "v8.test.va");
+                Assert.Equal("syntax", draft.Predecessor(stream.Id));
+                Assert.Equal("prep", draft.Predecessor("unit"));
+                Assert.Contains(stream.Block!, draft.Steps.Single(step => step.Id == "report").Needs);
+                Assert.All(Descendants(view).OfType<Image>(), image => Assert.NotNull(image.Source));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "↶")));
+                Assert.DoesNotContain(new PipelineDraft(form, "ci").Steps, step => step.Kind == "v8.test.va");
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "↷")));
+                Assert.Equal("syntax", new PipelineDraft(form, "ci").Predecessor(stream.Id));
+                if (Environment.GetEnvironmentVariable("V8CI_TEST_PIPELINE_RENDER") is { } output)
+                {
+                    view.Measure(new Size(1170, 1000));
+                    view.Arrange(new Rect(0, 0, 1170, 1000));
+                    view.UpdateLayout();
+                    var bitmap = new RenderTargetBitmap(1170, 1000, 96, 96, PixelFormats.Pbgra32);
+                    bitmap.Render(view);
+                    var encoder = new PngBitmapEncoder();
+                    encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                    using var file = File.Create(output);
+                    encoder.Save(file);
+                }
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+    private static IEnumerable<DependencyObject> Descendants(DependencyObject root)
+    {
+        foreach (var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>())
+        {
+            yield return child;
+            foreach (var descendant in Descendants(child)) yield return descendant;
+        }
     }
 }
