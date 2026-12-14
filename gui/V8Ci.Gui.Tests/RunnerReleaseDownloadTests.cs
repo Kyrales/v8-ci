@@ -69,6 +69,17 @@ public sealed class RunnerReleaseDownloadTests:IDisposable
         Assert.Equal(prepared.Sha256, saved.Sha256);
     }
 
+    [Fact]
+    public async Task CorruptLocalArchiveReturnsTheFileDiagnostic()
+    {
+        var path = Path.Combine(root, "bad-runner.tar.gz");
+        await File.WriteAllBytesAsync(path, "this file is not gzip"u8.ToArray());
+        var error = await Assert.ThrowsAsync<IOException>(
+            () => RunnerReleaseDownload.PrepareLocalAsync(path, default));
+        Assert.Equal("Повреждён архив v8-runner.", error.Message);
+        Assert.IsType<InvalidDataException>(error.InnerException);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -80,7 +80,8 @@ internal static class RunnerReleaseDownload
             if (file.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase))
             {
                 if (source.Length > MaximumArchive) throw new IOException("Слишком большой архив v8-runner.");
-                await ExtractLocalAsync(source, destination, ct);
+                try { await ExtractLocalAsync(source, destination, ct); }
+                catch (InvalidDataException error) { throw new IOException("Повреждён архив v8-runner.", error); }
             }
             else
             {
