@@ -138,7 +138,7 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
         var usedSteps = new HashSet<string>(StringComparer.Ordinal);
         if (root["pipelines"] is JsonObject pipelines)
             foreach (var pipeline in pipelines)
-                if (pipeline.Value is JsonArray steps) foreach (var step in steps)
+                if ((pipeline.Value is JsonObject expanded ? expanded["steps"] : pipeline.Value) is JsonArray steps) foreach (var step in steps)
                 {
                     if (Text(step) is { } builtIn) usedSteps.Add(builtIn);
                     if (step is JsonObject cmd)

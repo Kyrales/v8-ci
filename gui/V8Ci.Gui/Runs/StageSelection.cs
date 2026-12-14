@@ -17,6 +17,7 @@ public sealed record StageSelectionCatalog(string Fingerprint, IReadOnlyList<Pla
         var descriptors = catalog.GetProperty("nodes").EnumerateArray().Select(node => new {
             id = node.GetProperty("id"), ordinal = node.GetProperty("ordinal"), step = node.GetProperty("step"),
             va_group = node.TryGetProperty("va_group", out var group) ? group : default,
+            database_reference = node.TryGetProperty("database_reference", out var reference) ? reference : (JsonElement?)null,
             dependencies = node.GetProperty("edges").EnumerateArray().Select(edge => edge.GetProperty("dependency")).ToArray()
         }).ToArray();
         var stages = CliPlan.Parse(JsonSerializer.Serialize(new { nodes = descriptors }), secrets);
@@ -59,7 +60,9 @@ public sealed class StageSelectionState
             foreach (var id in selected.Order(StringComparer.Ordinal))
                 foreach (var required in stages[id].RequiredIds)
                     if (!selected.Contains(required)) return $"Для этапа «{stages[id].Name}» необходим этап «{stages[required].Name}» ({required}).";
-            if (selected.Contains("report.publish") && !selected.Any(id => id == "v8.syntax" || id.StartsWith("v8.test.", StringComparison.Ordinal)))
+            if (selected.Any(id => (stages[id].Kind ?? id) == "report.publish") &&
+                !selected.Any(id => (stages[id].Kind ?? id) is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" ||
+                    stages[id].VaGroupIndex is not null))
                 return "Для отчёта выберите хотя бы одну проверку.";
             return null;
         }
@@ -78,7 +81,14 @@ public sealed class StageSelectionState
         if (value) { selected.Add(id); selected.UnionWith(stage.RequiredIds); } else selected.Remove(id);
         Changed?.Invoke(this, EventArgs.Empty);
     }
-    private PlannedStage[] VaGroups(string blockId) => blockId == "v8.test.va" ? stages.Values.Where(stage => stage.VaGroupIndex is not null).ToArray() : throw new ArgumentException("Неизвестный блок VA.");
+    private PlannedStage[] VaGroups(string blockId)
+    {
+        if (blockId == "v8.test.va")
+            return stages.Values.Where(stage => stage.VaGroupIndex is not null).ToArray();
+        if (stages.TryGetValue(blockId, out var block) && block.IsVaBarrier)
+            return block.PredecessorIds.Where(stages.ContainsKey).Select(id => stages[id]).Where(stage => stage.VaGroupIndex is not null).ToArray();
+        throw new ArgumentException("Неизвестный блок VA.");
+    }
     public bool? GetVaSelection(string blockId)
     { var groups = VaGroups(blockId); var count = groups.Count(group => selected.Contains(group.Id)); return count == 0 ? false : count == groups.Length ? true : null; }
     public void SetVaChecked(string blockId, bool value)
