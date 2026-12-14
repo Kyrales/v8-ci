@@ -120,7 +120,7 @@ public sealed partial class ConfigurationFormView
             value => Apply(() => ChangeProjectType(form, "executor", value), true)));
         fields.Children.Add(type);
         if (!docker)
-            fields.Children.Add(CompactField(form, ProfilePath(form, "infobase", "seed"), "Исходная база"));
+            fields.Children.Add(ProjectSeedInput(form, server));
 
         ProjectFieldBinding? binding = Documents is { } documents && EnvironmentSettings is { } environment
             ? new ProjectFieldBinding(documents, environment) : null;
@@ -155,6 +155,41 @@ public sealed partial class ConfigurationFormView
         }
     }
 
+    private FrameworkElement ProjectSeedInput(ConfigurationForm form, bool server)
+    {
+        var row = ProjectFieldLabel("Исходная база");
+        var dock = new DockPanel();
+        var initial = Effective(form, editingProfile, "infobase")?["seed"]?.ToString() ?? "";
+        var box = new TextBox { Text = initial, MinHeight = 34 };
+        System.Windows.Automation.AutomationProperties.SetName(box, "Исходная база");
+        var browse = new Button { Content = "…", Width = 36, Margin = new Thickness(6, 0, 0, 0) };
+        DockPanel.SetDock(browse, Dock.Right);
+        dock.Children.Add(browse);
+        dock.Children.Add(box);
+        row.Children.Add(dock);
+        void Commit(string value) => Apply(() =>
+        {
+            if (value.Length > 0 && !value.Contains("${", StringComparison.Ordinal) &&
+                !value.EndsWith(".dt", StringComparison.OrdinalIgnoreCase) &&
+                (server || !value.EndsWith(".1cd", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException("Проверьте расширение исходной базы.");
+            var keys = EnsureProfileObject(form, "infobase");
+            if (value.Length == 0) form.Remove([.. keys, "seed"]);
+            else form.SetValue([.. keys, "seed"], JsonValue.Create(value));
+        }, true);
+        box.LostKeyboardFocus += (_, _) => { if (box.Text != initial) Commit(box.Text.Trim()); };
+        browse.Click += (_, _) =>
+        {
+            var picker = new Microsoft.Win32.OpenFileDialog
+            {
+                CheckFileExists = true,
+                Filter = server ? "Резервная копия 1С (*.dt)|*.dt" : "Файловая база 1С (*.1cd;*.dt)|*.1cd;*.dt",
+            };
+            if (picker.ShowDialog(Window.GetWindow(this)) == true) Commit(picker.FileName);
+        };
+        return row;
+    }
+
     private FrameworkElement ProjectBoundInput(ProjectFieldBinding binding, string key, string label)
     {
         var profile = editingProfile ?? "";
@@ -172,7 +207,7 @@ public sealed partial class ConfigurationFormView
         if (bound.IsSecret)
         {
             var password = new PasswordBox { Password = bound.Value ?? "", MinHeight = 34, ToolTip = bound.IsDefined ? null : "Не задан" };
-            var plain = new TextBox { Text = bound.Value ?? "", Visibility = Visibility.Collapsed, MinHeight = 34 };
+            var plain = new TextBox { Visibility = Visibility.Collapsed, MinHeight = 34 };
             var reveal = new ToggleButton { Content = "◉", Width = 32, ToolTip = "Показать пароль" };
             System.Windows.Automation.AutomationProperties.SetName(reveal, "Показать пароль");
             System.Windows.Automation.AutomationProperties.SetName(password, label);
@@ -251,6 +286,16 @@ public sealed partial class ConfigurationFormView
     {
         const string variable = "ONEC_HASP_SERVER";
         var body = ProjectFieldLabel("HASP-сервер (необязательно)");
+        if (Documents is { } documents && new ProjectFieldBinding(documents, environment).IsSecretVariable(variable))
+        {
+            body.Children.Add(new TextBox
+            {
+                IsReadOnly = true,
+                Text = "Скрыто",
+                ToolTip = "Эта переменная также используется для секрета.",
+            });
+            return body;
+        }
         var enabled = (executor?["env"] as JsonArray)?.Any(value => value?.ToString() == variable) == true;
         var initial = enabled ? environment.ReadValue(variable) ?? Environment.GetEnvironmentVariable(variable) ?? "" : "";
         var row = new DockPanel();

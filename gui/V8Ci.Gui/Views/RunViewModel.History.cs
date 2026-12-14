@@ -33,6 +33,7 @@ public sealed partial class RunViewModel
     internal static IReadOnlyList<RunTestRow> BuildResultRows(RunObservation run) => run.Plan
         .Where(plan => !plan.IsVaBarrier && (plan.Kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" ||
             plan.Id is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" || plan.VaGroupIndex is not null))
+        .Where(plan => run.Selection is not { Mode: "subset" } selection || selection.Ids.Contains(plan.Id))
         .OrderBy(plan => plan.Kind == "v8.syntax" || plan.Id == "v8.syntax" ? 0 : 1)
         .ThenBy(plan => plan.Order)
         .Select(plan =>
@@ -46,7 +47,7 @@ public sealed partial class RunViewModel
             var details = stage?.Executions.LastOrDefault()?.EmptySelection == true ? "Отбор пуст · " + plan.GroupDetails : plan.GroupDetails;
             return new RunTestRow(plan.Id, plan.Name, details, status, state,
                 counts?.Total, counts?.Passed, isSyntax ? null : counts?.Failed, syntax?.Excluded ?? counts?.Skipped,
-                isSyntax ? syntax?.Remaining ?? counts?.Errors : counts?.Errors, isSyntax);
+                isSyntax ? syntax?.Remaining ?? (counts is null ? null : counts.Failed + counts.Errors) : counts?.Errors, isSyntax);
         }).ToArray();
 
     internal string? GetStageFailure(string id) =>

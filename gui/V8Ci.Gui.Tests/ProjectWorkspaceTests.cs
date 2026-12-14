@@ -48,6 +48,13 @@ public sealed class ProjectWorkspaceTests
                 var makeDefault = Descendants(view).OfType<Button>().Single(control => Equals(control.Content, "Сделать по умолчанию"));
                 makeDefault.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 Assert.Equal("server", documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]));
+                var model = new ProjectFieldBinding(documents, workspace);
+                model.Bind("server", "password", "ONEC_HASP_SERVER");
+                workspace.Set("ONEC_HASP_SERVER", EnvValueKind.Value, "hasp-secret");
+                view.EnvironmentSettings = null;
+                view.EnvironmentSettings = workspace;
+                Assert.Contains(Descendants(view).OfType<TextBox>(), control => control.IsReadOnly && control.Text == "Скрыто");
+                Assert.DoesNotContain(Descendants(view).OfType<TextBox>(), control => control.Text == "hasp-secret");
             });
         }
         finally { Directory.Delete(root, true); }

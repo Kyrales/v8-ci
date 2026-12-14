@@ -115,7 +115,38 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         var node = FindStep(draft, id);
         if (value is null) node.Remove(key);
         else node[key] = value.DeepClone();
-    });
+    }, keepLegacy: true);
+
+    public (string? Value, string? Tooltip) EffectiveDatabase(PipelineDraftStep step)
+    {
+        var node = FindStep(Preview(), step.Id);
+        if (node.ContainsKey("database")) return (step.Database, null);
+        var profiles = form.ReadValue(["profiles"]) as JsonObject;
+        var root = form.ReadValue(["infobase"]) as JsonObject;
+        var values = (profiles?.Select(pair => (Key: pair.Key, Base: (pair.Value as JsonObject)?["infobase"] as JsonObject ?? root))
+            ?? Enumerable.Empty<(string Key, JsonObject? Base)>()).Prepend((Key: "Проект", Base: root))
+            .Where(item => item.Base?["type"]?.ToString() == "server")
+            .Select(item => (item.Key, Database: FromLegacy(item.Base!))).ToArray();
+        if (values.Length == 0) return (null, null);
+        if (values[0].Database is { } first && values.All(item => string.Equals(item.Database, first, StringComparison.OrdinalIgnoreCase)))
+            return (first, null);
+        return (null, "Зависит от профиля\n" + string.Join("\n", values.Select(item => item.Key + " — " + (item.Database ?? "не задана"))));
+
+        string? FromLegacy(JsonObject baseConfig)
+        {
+            var databases = baseConfig["databases"] as JsonObject;
+            if (step.Kind == "v8.test.va" && node["legacy_va_index"] is JsonValue index && index.TryGetValue<int>(out var slot))
+            {
+                var old = databases?["va"]?.ToString().Split(',').Select(value => value.Trim()).ToArray() ?? [];
+                return slot > 0 && slot <= old.Length ? old[slot - 1] : null;
+            }
+            var key = step.Kind switch
+            {
+                "v8.prepare" => "prepare", "v8.syntax" => "syntax", "v8.test.yaxunit" => "yaxunit", _ => null,
+            };
+            return key is null ? null : databases?[key]?.ToString();
+        }
+    }
 
     public void Undo() => Restore(undo, redo);
     public void Redo() => Restore(redo, undo);
@@ -130,16 +161,60 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         destination.Push(current);
     }
 
-    private void Change(Action<JsonObject> action)
+    private void Change(Action<JsonObject> action, bool keepLegacy = false)
     {
         if (!CanEdit) throw new InvalidOperationException("Для изменения схемы нужна конфигурация версии 2.");
         var before = form.ReadValue(path);
         var draft = Expand(before);
+        var originalDraft = keepLegacy && before is JsonArray ? (JsonObject)draft.DeepClone() : null;
         action(draft);
-        if (JsonNode.DeepEquals(before, draft)) return;
-        Save(draft);
+        JsonNode result = draft;
+        if (originalDraft is not null && before is JsonArray legacy)
+        {
+            var oldNodes = Nodes(originalDraft).ToArray();
+            var newNodes = Nodes(draft).ToArray();
+            var copy = (JsonArray)legacy.DeepClone();
+            for (var index = 0; index < newNodes.Length; index++)
+            {
+                if (JsonNode.DeepEquals(oldNodes[index], newNodes[index])) continue;
+                var changed = copy[index] as JsonObject ?? new JsonObject { ["step"] = Text(newNodes[index], "step") };
+                if (copy[index] is not JsonObject) copy[index] = changed;
+                foreach (var key in new[] { "timeout", "retry", "tag", "untag", "extensions", "command", "args", "cwd" })
+                {
+                    if (JsonNode.DeepEquals(oldNodes[index][key], newNodes[index][key])) continue;
+                    if (newNodes[index][key] is { } value) changed[key] = value.DeepClone();
+                    else changed.Remove(key);
+                }
+            }
+            result = copy;
+        }
+        else ValidateDraft(draft);
+        if (JsonNode.DeepEquals(before, result)) return;
+        Save(result);
         undo.Push(before);
         redo.Clear();
+    }
+
+    private static void ValidateDraft(JsonObject draft)
+    {
+        var nodes = Nodes(draft).ToArray();
+        var remaining = nodes.GroupBy(GroupId).ToDictionary(group => group.Key, group => Needs(group.First()));
+        var done = new HashSet<string>(StringComparer.Ordinal);
+        while (remaining.Count > 0)
+        {
+            var ready = remaining.Where(item => item.Value.All(done.Contains)).Select(item => item.Key).ToArray();
+            if (ready.Length == 0) throw new InvalidOperationException("Проверьте зависимости этапов. Обнаружен цикл или отсутствует предшественник.");
+            foreach (var id in ready) { remaining.Remove(id); done.Add(id); }
+        }
+        var kinds = nodes.Select(node => Text(node, "step")).ToArray();
+        if (kinds.Contains("v8.prepare") && !kinds.Contains("v8.cleanup"))
+            StepsArray(draft).Add(new JsonObject { ["id"] = FreeId(draft, "cleanup"), ["step"] = "v8.cleanup" });
+        if (kinds.Any(kind => kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va") && !kinds.Contains("v8.prepare"))
+            throw new InvalidOperationException("Добавьте подготовку базы перед проверками.");
+        if (kinds.Contains("report.publish") && !kinds.Any(kind => kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va"))
+            throw new InvalidOperationException("Для отчёта нужна хотя бы одна проверка.");
+        if (kinds.Contains("release.publish") && !kinds.Any(kind => kind is "v8.make.cf" or "v8.make.cfe"))
+            throw new InvalidOperationException("Для публикации нужна сборка CF или CFE.");
     }
 
     private void Save(JsonNode? value)

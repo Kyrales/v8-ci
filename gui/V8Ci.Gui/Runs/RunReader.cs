@@ -178,7 +178,7 @@ public sealed class RunReader
                             hash.Length != 0 && (hash.Length != 64 || !hash.All(char.IsAsciiHexDigit)) || artifacts.Any(artifact => artifact.Name == entry.Name)) throw new JsonException();
                         artifacts.Add(new(entry.Name, path!, size, hash));
                     }
-                var syntaxIndex = stages.FindIndex(stage => stage.Id == "v8.syntax");
+                var syntaxIndex = stages.FindIndex(stage => stage.Id == "v8.syntax" || plan.Any(item => item.Id == stage.Id && item.Kind == "v8.syntax"));
                 if (syntaxIndex >= 0 && stages[syntaxIndex].Attempts.LastOrDefault() is { } syntaxAttempt)
                 {
                     var relative = $"results/diagnostics/syntax/attempt-{syntaxAttempt.Number}/summary.json";

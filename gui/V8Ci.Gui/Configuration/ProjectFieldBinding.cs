@@ -48,7 +48,7 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
         Write(profile, KeyPath(key), "${" + variable + "}");
     }
 
-    private bool IsSecretVariable(string variable)
+    public bool IsSecretVariable(string variable)
     {
         if (environment.Current.Entries.Any(entry => entry.Kind == EnvValueKind.SecretReference &&
                 entry.Name.Equals(variable, StringComparison.OrdinalIgnoreCase)))

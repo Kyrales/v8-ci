@@ -316,7 +316,15 @@ public partial class PipelineDesigner : UserControl
             tile.Tag = card.Id;
             tile.HorizontalContentAlignment = HorizontalAlignment.Left;
             if (card.Id == selected) tile.SetResourceReference(BorderBrushProperty, "AccentBrush");
-            if (card.Kind is not ("v8.prepare" or "v8.cleanup")) EnableDrag(tile, StageDrag, card.Id);
+            if (card.Kind is not ("v8.prepare" or "v8.cleanup"))
+            {
+                EnableDrag(tile, StageDrag, card.Id);
+                var menu = new ContextMenu();
+                var move = new MenuItem { Header = "Переместить…" };
+                move.Click += (_, _) => { moving = card.Id; insertion = null; Render(); };
+                menu.Items.Add(move);
+                tile.ContextMenu = menu;
+            }
             SetDrop(tile, card.Id);
             Canvas.SetLeft(tile, points[card.Id].X - nodeWidth / 2);
             Canvas.SetTop(tile, points[card.Id].Y);
@@ -457,7 +465,19 @@ public partial class PipelineDesigner : UserControl
         else draft!.SetSetting(id, "retry", JsonValue.Create((int)count));
     });
 
-    private TextBox Database(PipelineDraftStep step) => TextEditor("Серверная база", step.Database ?? "", value => draft!.SetDatabase(step.Id, value));
+    private TextBox Database(PipelineDraftStep step)
+    {
+        var effective = draft!.EffectiveDatabase(step);
+        var input = TextEditor("Серверная база", effective.Value ?? "", value => draft.SetDatabase(step.Id, value));
+        input.ToolTip = effective.Tooltip;
+        if (effective.Tooltip is not null)
+            System.Windows.Automation.AutomationProperties.SetHelpText(input, effective.Tooltip);
+        var clear = new MenuItem { Header = "Очистить назначение" };
+        clear.Click += (_, _) => Change(() => draft.SetDatabase(step.Id, null));
+        input.ContextMenu = new ContextMenu();
+        input.ContextMenu.Items.Add(clear);
+        return input;
+    }
     private TextBox Setting(string id, string key, string label) =>
         TextEditor(label, draft!.ReadSetting(id, key)?.ToString() ?? "", value => draft!.SetSetting(id, key, value.Length == 0 ? null : JsonValue.Create(value)));
 

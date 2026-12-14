@@ -420,3 +420,23 @@ public sealed class RunSummaryTableTests
         }
     }
 }
+
+public sealed class ExpandedRunSummaryTests
+{
+    [Fact]
+    public void RunSummaryCountsSyntaxFailuresAndOmitsUnselectedChecks()
+    {
+        var run = new RunObservation("id", ".", "terminal", false,
+            [new("syntax", "test-failed", [], new TestCounters(1, 0, 1, 0, 0))],
+            [
+                new("syntax", 1, "Синтаксис", "") { Kind = "v8.syntax" },
+                new("unit", 2, "YAxUnit", "") { Kind = "v8.test.yaxunit" },
+            ])
+        {
+            Selection = new StageSelectionSnapshot("subset", ["syntax"], new string('a', 64)),
+        };
+        var row = Assert.Single(V8Ci.Gui.Views.RunViewModel.BuildResultRows(run));
+        Assert.Equal("syntax", row.Id);
+        Assert.Equal(1, row.Errors);
+    }
+}
