@@ -1744,7 +1744,7 @@ public sealed class RunViewModelTests
                 var view = new RunView { DataContext = model };
                 view.Measure(new Size(1024, 1500)); view.Arrange(new Rect(0, 0, 1024, 1500)); view.UpdateLayout();
                 Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultStartedLabel);
-                Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultDurationLabel);
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultDuration);
                 Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == "Ветка: feature/build-source");
             });
         });

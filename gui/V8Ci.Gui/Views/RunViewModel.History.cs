@@ -64,7 +64,8 @@ public sealed partial class RunViewModel
         ? MaskResult(source)
         : "Ветка: " + (resultBranch is null ? "Не зафиксирована" : MaskResult(resultBranch));
     public string ResultStartedLabel => "Начало: " + ((CurrentRun?.StartedAt ?? HistoryResult?.StartedAt)?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Нет данных");
-    public string ResultDurationLabel
+    public string ResultDurationLabel => "Длительность: " + ResultDuration;
+    public string ResultDuration
     {
         get
         {
@@ -74,9 +75,9 @@ public sealed partial class RunViewModel
                 milliseconds = Math.Max(0, (long)(DateTimeOffset.UtcNow - start).TotalMilliseconds);
             else if (CurrentRun is { ExecutionStopped: true, StartedAt: { } stoppedStart } stopped && milliseconds is null or 0)
                 milliseconds = Math.Max(0, (long)(stopped.ExecutionEnd - stoppedStart).TotalMilliseconds);
-            if (milliseconds is null) return "Длительность: Нет данных";
+            if (milliseconds is null) return "Нет данных";
             var seconds = milliseconds.Value / 1000;
-            return $"Длительность: {seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}";
+            return $"{seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}";
         }
     }
     public IReadOnlyList<ObservedIssue> ResultIssues => CurrentRun?.Issues.Select(issue => issue with
@@ -126,7 +127,7 @@ public sealed partial class RunViewModel
     private string MaskResult(string value)
     { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
     private void ResultChanged()
-    { foreach (var name in new[] { nameof(ResultRows), nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
+    { foreach (var name in new[] { nameof(ResultRows), nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDuration), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
     public string? GetArtifactFolder(ResultArtifact artifact)
     {
         if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&

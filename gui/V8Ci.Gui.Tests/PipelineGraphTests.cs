@@ -200,9 +200,10 @@ public sealed class PipelineGraphTests
             var view = new PipelineGraphView { Plan = plan, Stages = stages, Width = 420, Height = 240 };
             view.Measure(new(420, 240)); view.Arrange(new(0, 0, 420, 240)); view.UpdateLayout();
             var button = Descendants(view).OfType<Button>().Single();
-            var content = Assert.IsType<StackPanel>(button.Content);
-            var title = content.Children[0];
-            var details = Assert.IsType<TextBlock>(content.Children[1]);
+            var content = Assert.IsType<DockPanel>(button.Content);
+            var labels = Assert.IsType<StackPanel>(content.Children[^1]);
+            var title = labels.Children[0];
+            var details = Assert.IsType<TextBlock>(labels.Children[1]);
             var before = details.Text;
 
             // Model polling supplies fresh, equivalent arrays, including after completion.
@@ -210,8 +211,8 @@ public sealed class PipelineGraphTests
             Assert.Same(content, button.Content);
             stages[0] = new("v8.prepare", null, "Prepare", "succeeded", 1, 2000);
             Assert.Same(content, button.Content);
-            Assert.Same(title, content.Children[0]);
-            Assert.Same(details, content.Children[1]);
+            Assert.Same(title, labels.Children[0]);
+            Assert.Same(details, labels.Children[1]);
             Assert.NotEqual(before, details.Text);
             view.Plan = plan.ToArray();
             Assert.Same(content, button.Content);
