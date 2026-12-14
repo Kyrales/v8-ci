@@ -121,6 +121,33 @@ public sealed class RunDesignReviewTests
                 foreach (var scale in new[] { 1d, 1.25, 1.5 })
                     Capture(view, output, $"run-{variant}", width, scale);
             }
+            if (variant == "infra")
+            {
+                var chart = Visuals(view).OfType<PipelineGraphView>().Single();
+                var window = new Window { Content = view, Width = width, Height = 940,
+                    Left = -10000, Top = -10000, ShowInTaskbar = false };
+                try
+                {
+                    window.Show();
+                    foreach (var available in new[] { 820, 1120, 1920, 820 })
+                    {
+                        window.Width = available;
+                        Pump();
+                        var expanded = GroupButton("Свернуть группы");
+                        Assert.True(expanded.Focus());
+                        Toggle(chart, "Свернуть группы");
+                        Pump();
+                        Assert.True(GroupButton("Показать группы").IsKeyboardFocused);
+                        Toggle(chart, "Показать группы");
+                        Pump();
+                        Assert.True(GroupButton("Свернуть группы").IsKeyboardFocused);
+                    }
+                }
+                finally { window.Close(); }
+
+                Button GroupButton(string caption) => Visuals(chart).OfType<Button>().Single(button => Equals(button.Content, caption));
+                void Pump() => view.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            }
         });
     }
 
