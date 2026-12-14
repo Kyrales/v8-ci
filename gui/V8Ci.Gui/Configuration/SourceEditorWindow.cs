@@ -9,7 +9,7 @@ namespace V8Ci.Gui.Configuration;
 
 public sealed class SourceEditorWindow : Window
 {
-    public SourceEditorWindow(DocumentSet documents, Func<Task<bool>> save, Action<ConfigurationDocument>? compare = null)
+    public SourceEditorWindow(DocumentSet documents, Func<Task<bool>> save, Func<Window, ConfigurationDocument, Task>? compare = null)
     {
         Title = "Редактор YAML / JSON"; Width = 1050; Height = 720; MinWidth = 720; MinHeight = 480;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -24,7 +24,13 @@ public sealed class SourceEditorWindow : Window
         if (compare is not null)
         {
             var review = new Button { Content = "Сравнить с файлом", Margin = new Thickness(8, 0, 0, 0) };
-            review.Click += (_, _) => { if (select.SelectedItem is ConfigurationDocument document) compare(document); };
+            review.Click += async (_, _) =>
+            {
+                if (select.SelectedItem is not ConfigurationDocument document) return;
+                review.IsEnabled = false;
+                try { await compare(this, document); }
+                finally { review.IsEnabled = true; }
+            };
             DockPanel.SetDock(review, Dock.Right); toolbar.Children.Add(review);
         }
         var choose = new Button { Content = "Выбрать файл runner…", Margin = new Thickness(8, 0, 0, 0) };

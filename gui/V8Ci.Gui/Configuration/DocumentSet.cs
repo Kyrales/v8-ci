@@ -21,11 +21,16 @@ public sealed class ExternalComparison
     public string Path { get; }
     public string DiskText { get; }
     public string DraftText { get; }
+    internal string DiskDiffText { get; }
+    internal string DraftDiffText { get; }
     internal ExternalComparison(DocumentSet owner, ConfigurationDocument document, byte[]? bytes)
     {
         Owner = owner; Path = document.Path; Bytes = bytes;
-        DiskText = document.ReviewText(new ConfigurationDocument(document.Path, document.Role, bytes, document.ProtectionAlias).OriginalText);
+        var disk = new ConfigurationDocument(document.Path, document.Role, bytes, document.ProtectionAlias).OriginalText;
+        DiskText = document.ReviewText(disk);
         DraftText = document.ReviewText(document.Draft); DraftHash = document.DraftHash;
+        DiskDiffText = document.DiffText(disk);
+        DraftDiffText = document.DiffText(document.Draft);
     }
 }
 
@@ -284,12 +289,33 @@ public sealed class DocumentSet
         var document = Get(documentPath);
         RequireEditableSyntax(document);
         var node = FindYaml(document.YamlRoot, keys);
+        var pipeline = keys[0] == "pipelines";
         if (node is not null && node.Anchor.IsEmpty && node.Tag.IsEmpty)
         {
+            if (pipeline && value is JsonNode next &&
+                TryFindScalarEdit(FieldValidation.ToJson(node), next) is { } edit && edit.Path.Length != 0 &&
+                FindYaml(node, edit.Path) is YamlScalarNode scalar && scalar.Anchor.IsEmpty && scalar.Tag.IsEmpty)
+            {
+                SetYamlValue(documentPath, [..keys, ..edit.Path], edit.Value);
+                return;
+            }
             var start = checked((int)node.Start.Index);
             var end = checked((int)node.End.Index);
             if (node is not YamlScalarNode) end = CollectionEnd(document.Draft, node);
             var replacement = JsonSerializer.Serialize(value, JsonOptions);
+            var column = checked((int)node.Start.Column - 1);
+            if (pipeline && value is JsonArray or JsonObject &&
+                (node is YamlSequenceNode { Style: SequenceStyle.Block } or YamlMappingNode { Style: MappingStyle.Block } ||
+                 node is not YamlScalarNode && document.Draft.AsSpan(start - column, column).Trim().IsEmpty &&
+                 !Enumerable.Range(0, keys.Count).Any(length => FindYaml(document.YamlRoot, keys.Take(length).ToArray())
+                     is YamlMappingNode { Style: MappingStyle.Flow } or YamlSequenceNode { Style: SequenceStyle.Flow })))
+            {
+                var newline = document.Draft.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+                var indent = new string(' ', column);
+                var yaml = WriteYaml(ReadYamlFragment(replacement, true), newline, true).TrimEnd('\r', '\n');
+                if (yaml.EndsWith(newline + "...", StringComparison.Ordinal)) yaml = yaml[..^(newline.Length + 3)];
+                replacement = yaml.Replace(newline, newline + indent, StringComparison.Ordinal);
+            }
             if (node is not YamlScalarNode)
                 replacement += Regex.Match(document.Draft[start..end], @"\s*$", RegexOptions.CultureInvariant).Value;
             var patch = new TextPatch(start, end - start, replacement);
@@ -308,12 +334,66 @@ public sealed class DocumentSet
             { mapping = new YamlMappingNode(); parent.Children[key] = mapping; }
             parent = mapping;
         }
+        var serialized = JsonSerializer.Serialize(value, JsonOptions);
+        parent.Children[new YamlScalarNode(keys[^1])] = ReadYamlFragment(serialized, pipeline);
+        document.ProposeRewrite(WriteYaml(root, document.Draft.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n", pipeline));
+    }
+
+    private static (string[] Path, JsonNode Value)? TryFindScalarEdit(JsonNode? before, JsonNode after)
+    {
+        var path = new List<string>();
+        while (true)
+        {
+            IEnumerable<(string Key, JsonNode? Before, JsonNode? After)> children;
+            if (before is JsonObject oldMap && after is JsonObject newMap &&
+                oldMap.Count == newMap.Count && oldMap.All(pair => newMap.ContainsKey(pair.Key)))
+                children = oldMap.Select(pair => (pair.Key, pair.Value, newMap[pair.Key]));
+            else if (before is JsonArray oldList && after is JsonArray newList && oldList.Count == newList.Count)
+                children = oldList.Select((item, index) => (index.ToString(CultureInfo.InvariantCulture), item, newList[index]));
+            else return before is JsonValue && after is JsonValue ? (path.ToArray(), after) : null;
+            var changes = children.Where(child => !JsonNode.DeepEquals(child.Before, child.After)).Take(2).ToArray();
+            if (changes is not [{ } change] || change.After is null) return null;
+            path.Add(change.Key);
+            before = change.Before;
+            after = change.After;
+        }
+    }
+
+    private static YamlNode ReadYamlFragment(string json, bool block)
+    {
         var fragment = new YamlStream();
-        fragment.Load(new StringReader(JsonSerializer.Serialize(value, JsonOptions)));
-        parent.Children[new YamlScalarNode(keys[^1])] = fragment.Documents[0].RootNode;
-        using var output = new StringWriter(CultureInfo.InvariantCulture);
-        new YamlStream(new YamlDocument(root)).Save(output, false);
-        document.ProposeRewrite(output.ToString());
+        fragment.Load(new StringReader(json));
+        var root = fragment.Documents[0].RootNode;
+        if (block) UseBlockStyle(root);
+        return root;
+
+        static void UseBlockStyle(YamlNode node)
+        {
+            if (node is YamlMappingNode { Children.Count: > 0 } mapping)
+            {
+                mapping.Style = MappingStyle.Block;
+                foreach (var pair in mapping.Children)
+                {
+                    if (pair.Key is YamlScalarNode key && Regex.IsMatch(key.Value ?? "", "^[A-Za-z_][A-Za-z0-9_.-]*$") &&
+                        !string.Equals(key.Value, "null", StringComparison.OrdinalIgnoreCase))
+                        key.Style = ScalarStyle.Plain;
+                    UseBlockStyle(pair.Value);
+                }
+            }
+            else if (node is YamlSequenceNode { Children.Count: > 0 } sequence)
+            {
+                sequence.Style = SequenceStyle.Block;
+                foreach (var child in sequence.Children) UseBlockStyle(child);
+            }
+        }
+    }
+
+    private static string WriteYaml(YamlNode root, string newline, bool indentSequences)
+    {
+        using var output = new StringWriter(CultureInfo.InvariantCulture) { NewLine = newline };
+        var settings = indentSequences ? EmitterSettings.Default.WithIndentedSequences() : EmitterSettings.Default;
+        new YamlStream(new YamlDocument(root)).Save(new Emitter(output, settings), false);
+        return output.ToString().ReplaceLineEndings(newline);
     }
 
     private static int CollectionEnd(string text, YamlNode node)

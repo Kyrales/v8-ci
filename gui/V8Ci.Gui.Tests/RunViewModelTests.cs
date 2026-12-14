@@ -1690,6 +1690,43 @@ public sealed class RunViewModelTests
     }
 
     [Fact]
+    public async Task ArtifactsIdentifyVanessaGroupsAndKeepLegacyFilesSeparate()
+    {
+        await WithRun((model, _, _) =>
+        {
+            var plan = new[]
+            {
+                new PlannedStage("v8.test.va.sales", 0, "Vanessa · Продажи", "") { Kind = "v8.test.va", VaGroupIndex = 1, IncludeTags = ["Продажи"] },
+                new PlannedStage("v8.test.va.procurement", 1, "Vanessa · Закупки", "") { Kind = "v8.test.va", VaGroupIndex = 2 },
+                new PlannedStage("report.publish", 2, "Отчеты Allure", "")
+            };
+            string[] paths = ["results/tests/va/v8.test.va.sales/attempt-1/result.json",
+                "results/diagnostics/va/v8.test.va.sales/attempt-1/log.txt",
+                "results/tests/va/v8.test.va.procurement/attempt-1/result.json",
+                "results/tests/va/attempt-1/legacy.json", "results/publications/report.publish/report.html",
+                "results/sonar/sonar.scan/result.json", "prepared/prepared.dt", "steps/one/log.txt"];
+            var observation = new RunObservation("run", Path.GetTempPath(), "terminal", false, [], plan)
+                { Artifacts = paths.Select(path => new ObservedArtifact(path, path, 0, "")).ToArray() };
+            typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model, observation);
+
+            var sections = model.ResultArtifactSections;
+            var sales = Assert.Single(sections, section => section.Name == "Vanessa · Продажи");
+            Assert.Contains("Теги: Продажи", sales.Details);
+            Assert.Equal(new[] { "Результаты", "Диагностика" }, sales.Folders.Select(folder => folder.Name));
+            Assert.All(sales.Folders, folder => Assert.EndsWith("/v8.test.va.sales", folder.RelativePath));
+            var purchases = Assert.Single(sections, section => section.Name == "Vanessa · Закупки");
+            Assert.EndsWith("/v8.test.va.procurement", Assert.Single(purchases.Folders).RelativePath);
+            var legacy = Assert.Single(sections, section => section.Name == "Vanessa Automation · общие результаты");
+            Assert.Equal(1, Assert.Single(legacy.Folders).FileCount);
+            Assert.Contains(sections, section => section.Name == "Отчеты Allure");
+            Assert.Contains(sections, section => section.Name == "SonarQube");
+            Assert.Equal("Служебные файлы", sections[^1].Name);
+            Assert.Equal(2, sections[^1].Folders.Count);
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
     public async Task ArtifactListShowsMainFoldersInsteadOfThousandsOfFiles()
     {
         await WithRun(async (model, documents, _) =>

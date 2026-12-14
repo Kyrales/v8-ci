@@ -10,6 +10,7 @@ mod validate;
 pub use database_assignments::assignments;
 pub(crate) use database_assignments::databases_for_plan;
 pub use load::load_config;
+pub(crate) use load::load_config_text;
 pub use model::*;
 pub use pipeline_definition::{PipelineDefinition, decode_pipeline};
 pub use snapshot::*;

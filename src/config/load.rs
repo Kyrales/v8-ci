@@ -7,7 +7,11 @@ pub fn load_config(path: &Path, env: &dyn EnvSource) -> Result<RawConfig, Config
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
-    let mut raw: RawConfig = serde_yaml::from_str(&text).map_err(|error| ConfigError::Yaml {
+    load_config_text(path, &text, env)
+}
+
+pub(crate) fn load_config_text(path: &Path, text: &str, env: &dyn EnvSource) -> Result<RawConfig, ConfigError> {
+    let mut raw: RawConfig = serde_yaml::from_str(text).map_err(|error| ConfigError::Yaml {
         message: error.to_string(),
     })?;
     raw.set_runtime(config_source_dir(path)?, env.clone_box());

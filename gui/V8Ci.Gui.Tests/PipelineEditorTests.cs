@@ -86,6 +86,41 @@ public sealed class PipelineEditorTests
 
 public sealed class PipelineDraftTests
 {
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public async Task LegacyTimeoutEditKeepsCommentsAndStructuralEditsStayMultiline(string newline)
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-pipeline-yaml-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            var original = """
+                version: 2
+                pipelines:
+                  ci: # selected
+                    - step: v8.prepare
+                      timeout: 20m # preparation
+                    - v8.cleanup
+
+                  other: # keep
+                    - v8.make.cf
+                """.ReplaceLineEndings(newline) + newline;
+            await File.WriteAllTextAsync(path, original);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), default);
+            var form = new ConfigurationForm(documents, path, "orchestrator");
+            var draft = new PipelineDraft(form, "ci");
+            draft.SetSetting(draft.Steps[0].Id, "timeout", JsonValue.Create("21m"));
+            Assert.Equal(original.Replace("20m", "\"21m\""), form.Document.Draft);
+            draft.Insert("v8.syntax", PipelineDraft.BranchBefore);
+            Assert.True(form.Document.IsSyntaxValid, form.Document.Draft + string.Join(" / ", form.Document.Diagnostics));
+            Assert.Contains(newline + "    steps:" + newline, form.Document.Draft);
+            Assert.Contains("  other: # keep" + newline + "    - v8.make.cf", form.Document.Draft);
+            Assert.Equal(new[] { "v8.prepare", "v8.syntax", "v8.cleanup" }, draft.Steps.Select(step => step.Kind));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task PipelineDraftInsertsOnOneBranchAndRestoresStreams()
     {

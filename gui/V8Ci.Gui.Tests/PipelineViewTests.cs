@@ -317,6 +317,81 @@ public sealed class PipelineViewTests
 public sealed class PipelineDesignerViewTests
 {
     [Fact]
+    [Trait("Category", "Packaging")]
+    public async Task SchemeCheckUsesTheDraftAndResetsAfterAnEdit()
+    {
+        var binary = Path.Combine(Environment.GetEnvironmentVariable("V8CI_GUI_PUBLISH_DIR")
+            ?? throw new InvalidOperationException("Set V8CI_GUI_PUBLISH_DIR."), "v8-ci.exe");
+        var root = Directory.CreateTempSubdirectory("v8ci-designer-check-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            const string yaml = """
+                version: 2
+                infobase: {type: file}
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: syntax, step: v8.syntax, needs: [prep]}
+                      - {id: cleanup, step: v8.cleanup}
+                """;
+            await File.WriteAllTextAsync(path, yaml);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var environment = await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
+            await Sta.RunAsync(async () =>
+            {
+                using var run = new V8Ci.Gui.Views.RunViewModel(documents, environment, binary);
+                var view = new ConfigurationFormView { RunContext = run, Documents = documents, Section = "Конвейер" };
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                var window = new Window { Content = view, Width = 1280, Height = 880, ShowInTaskbar = false };
+                try
+                {
+                    window.Show();
+                    await Check("Схема корректна. План выполнения построен");
+                    if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
+                        RunDesignReviewTests.Capture(view, output, "scheme-check-success", (int)view.ActualWidth, 1);
+                    documents.SetDraft(path, yaml.Replace("needs: [prep]", "needs: [unknown]"));
+                    await WaitFor(() => HasText("Схема изменена. Проверьте ещё раз"));
+                    await Check("Схема требует исправлений");
+                    var go = FindButton("Перейти к этапу Синтаксис");
+                    Assert.NotNull(go);
+                    var canvas = Descendants(view).OfType<Canvas>().Single(item => item.Children.OfType<Button>().Any());
+                    Assert.Equal(new Thickness(2), canvas.Children.OfType<Button>().Single(button => Equals(button.Tag, "syntax")).BorderThickness);
+                    if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } errorsOutput)
+                        RunDesignReviewTests.Capture(view, errorsOutput, "scheme-check-errors", (int)view.ActualWidth, 1);
+                    go.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert.NotNull(FindButton("Копировать v8.syntax"));
+                    window.Width = 940;
+                    window.UpdateLayout();
+                    Assert.True(FindButton("Проверить схему").IsVisible);
+                    FindButton("Закрыть результаты проверки").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert.False(HasText("Схема требует исправлений"));
+                    Assert.Equal(yaml, File.ReadAllText(path));
+                }
+                finally { window.Close(); }
+
+                async Task Check(string expected)
+                {
+                    FindButton("Проверить схему").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await WaitFor(() => HasText(expected));
+                }
+
+                bool HasText(string text) => Descendants(view).OfType<TextBlock>().Any(label => label.Text.Contains(text, StringComparison.Ordinal));
+                Button FindButton(string name) => Descendants(view).OfType<Button>().Single(button =>
+                    System.Windows.Automation.AutomationProperties.GetName(button) == name);
+                async Task WaitFor(Func<bool> condition)
+                {
+                    for (var attempt = 0; attempt < 120 && !condition(); attempt++) await Task.Delay(50);
+                    Assert.True(condition(), string.Join(" · ", Descendants(view).OfType<TextBlock>().Select(block => block.Text)));
+                }
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task LegacyParallelPipelineDrawsChecksAndFollowUpStagesBelowPreparation()
     {
         var root = Directory.CreateTempSubdirectory("v8ci-designer-layout-").FullName;
@@ -361,7 +436,7 @@ public sealed class PipelineDesignerViewTests
                 var unit = Position("YAxUnit");
                 var vanessa = Position("Vanessa 1");
                 var sonar = Position("SonarQube");
-                var report = Position("Отчёт");
+                var report = Position("Отчеты Allure");
                 var notification = Position("Уведомление");
                 var cleanup = Position("Очистка после сборки");
                 Assert.True(start.Y < syntax.Y && syntax.Y == unit.Y && sonar.Y == unit.Y);

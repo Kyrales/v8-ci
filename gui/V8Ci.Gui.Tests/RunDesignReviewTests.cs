@@ -29,7 +29,7 @@ public sealed class RunDesignReviewTests
                 Stage("v8.test.va.1", "Vanessa · группа 1", "v8.prepare") with { VaGroupIndex = 0 },
                 Stage("v8.test.va.2", "Vanessa · группа 2", "v8.prepare") with { VaGroupIndex = 1 },
                 Stage("v8.test.va.barrier", "Завершение Vanessa", "v8.test.va.1", "v8.test.va.2") with { IsVaBarrier = true },
-                Stage("report.publish", "Отчёты", "v8.syntax", "v8.test.yaxunit", "v8.test.va.barrier"),
+                Stage("report.publish", "Отчеты Allure", "v8.syntax", "v8.test.yaxunit", "v8.test.va.barrier"),
                 Stage("v8.cleanup", "Очистка", "report.publish", "sonar.scan"),
                 Stage("sonar.scan", "SonarQube"),
             ];
@@ -66,12 +66,18 @@ public sealed class RunDesignReviewTests
             LayOut(view, width);
             Assert.False(details.IsExpanded);
             Assert.Contains(Visuals(view).OfType<TextBlock>(), text => text.Text.Contains(caption, StringComparison.Ordinal) && !text.Focusable);
-            Assert.Equal(Visibility.Visible, Assert.IsType<PipelineGraphView>(view.FindName("StageGraphView")).Visibility);
+            var runChart = Assert.IsType<PipelineGraphView>(view.FindName("StageGraphView"));
+            Assert.Equal(Visibility.Visible, runChart.Visibility);
+            Assert.False(runChart.ExpandedVa);
+            Assert.DoesNotContain(Visuals(runChart).OfType<Button>(), b => Equals(b.Tag, "v8.test.va.2"));
             Assert.Equal(Visibility.Collapsed, Assert.IsType<ContentPresenter>(details.Template.FindName("ExpandedContent", details)).Visibility);
             details.IsExpanded = true;
             toggle.IsChecked = true;
+            Toggle(runChart, "Показать группы");
             LayOut(view, width);
             Assert.Contains(Visuals(view).OfType<Button>(), button => Equals(button.Content, "Открыть папку") && button.Visibility == Visibility.Visible);
+            Assert.Contains(Visuals(view).OfType<TextBlock>(), text => text.Text == "Отчеты Allure" && text.ActualHeight > 0);
+            Assert.False(Visuals(view).OfType<Expander>().Single(expander => Equals(expander.Header, "Служебные файлы") && expander.Visibility == Visibility.Visible).IsExpanded);
             Assert.Contains(Visuals(view).OfType<Button>(), button => Equals(button.Content, "Свернуть группы"));
             Assert.Contains(Visuals(view).OfType<Image>(), icon => icon.Source is not null);
             if (variant == "infra")
@@ -94,6 +100,8 @@ public sealed class RunDesignReviewTests
                     LayOut(view, available);
                     Assert.Contains(Visuals(chart).OfType<Button>(), b => Equals(b.Tag, "v8.test.va.2"));
                     Assert.Contains(Visuals(chart).OfType<Button>(), b => Equals(b.Tag, "v8.test.va.barrier"));
+                    Fit(chart);
+                    LayOut(view, available);
                     CaptureResize("expanded", available);
                     var scroll = Visuals(chart).OfType<ScrollViewer>().Single();
                     Assert.InRange(scroll.ScrollableWidth, 0, 1);
@@ -132,9 +140,12 @@ public sealed class RunDesignReviewTests
                 {
                     window.Show();
                     Pump();
+                    Assert.False(chart.ExpandedVa);
+                    Toggle(chart, "Показать группы");
                     view.DataContext = model with { };
                     Pump();
                     Assert.True(details.IsExpanded);
+                    Assert.True(chart.ExpandedVa);
                     foreach (var available in new[] { new Size(1024, 780), new Size(1440, 940), new Size(1707, 928), new Size(2560, 1360), new Size(1024, 780) })
                     {
                         window.Width = available.Width;
@@ -153,6 +164,7 @@ public sealed class RunDesignReviewTests
                         Toggle(chart, "Показать группы");
                         Pump();
                         Assert.True(GroupButton("Свернуть группы").IsKeyboardFocused);
+                        Fit(chart);
                         page.ScrollToTop();
                         Pump();
                         Assert.Equal(0, page.VerticalOffset);
@@ -160,7 +172,8 @@ public sealed class RunDesignReviewTests
                         Assert.InRange(finalCard.TranslatePoint(new Point(finalCard.ActualWidth, finalCard.ActualHeight), scroll).Y, 0, scroll.ViewportHeight);
                         Assert.InRange(scroll.ScrollableWidth, 0, 1);
                         Assert.InRange(scroll.ScrollableHeight, 0, 1);
-                        Assert.InRange(((ScaleTransform)canvas.LayoutTransform).ScaleX, .65, 1);
+                        Assert.InRange(((ScaleTransform)canvas.LayoutTransform).ScaleX, .65,
+                            available.Width >= 1600 ? GraphViewport.ZoomStep : 1);
                         if (available.Width == 2560)
                         {
                             var bottom = scroll.TranslatePoint(new Point(0, scroll.ActualHeight), page).Y;
@@ -175,6 +188,8 @@ public sealed class RunDesignReviewTests
                         Assert.Equal(fitted, ((ScaleTransform)canvas.LayoutTransform).ScaleX, 3);
                     }
 
+                    var logs = Assert.IsType<StackPanel>(view.FindName("RunLogs"));
+                    foreach (var expander in logs.Children.OfType<Expander>()) expander.IsExpanded = false;
                     window.Width = 1440;
                     window.Height = 940;
                     page.ScrollToTop();
@@ -197,10 +212,101 @@ public sealed class RunDesignReviewTests
                     if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } collapsedOutput)
                         Capture(page, collapsedOutput, "run-details-collapsed", (int)page.ActualWidth, 1);
                     details.IsExpanded = true;
-                    view.DataContext = model with { ResultRunId = "another-run" };
+                    view.DataContext = model with { ResultRunId = "another-run", IsRemoteMode = false };
                     Pump();
                     Assert.False(details.IsExpanded);
                     Assert.False(toggle.IsChecked);
+                    Assert.False(chart.ExpandedVa);
+
+                    // Expand from the fitted compact view in a short window.
+                    var cliLog = logs.Children.OfType<Expander>().ElementAt(1);
+                    window.Width = 1440;
+                    window.Height = 720;
+                    page.ScrollToTop();
+                    Fit(chart);
+                    Pump();
+                    Toggle(chart, "Показать группы");
+                    Pump();
+                    Assert.Equal(Visibility.Visible, graphScroll.ComputedVerticalScrollBarVisibility);
+                    Assert.True(graphScroll.ScrollableHeight > 10);
+                    var graphViewport = Visuals(chart).OfType<GraphViewport>().Single();
+                    var origin = new Point(50, 5);
+                    var background = VisualTreeHelper.HitTest(graphScroll, origin)?.VisualHit;
+                    Assert.NotNull(background);
+                    Assert.False(graphViewport.BeginPan(GroupButton("Свернуть группы"), origin));
+                    var stageButton = Visuals(chart).OfType<Button>().Single(button => Equals(button.Tag, "v8.prepare"));
+                    Assert.False(graphViewport.BeginPan(stageButton, origin));
+                    string? selectedStage = null;
+                    chart.StageSelected += (_, args) => selectedStage = args.StageId;
+                    stageButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                    Assert.Equal("v8.prepare", selectedStage);
+                    graphScroll.ScrollToTop();
+                    Pump();
+                    Assert.True(graphViewport.BeginPan(background, origin));
+                    graphViewport.MovePan(new Point(50, -45));
+                    Pump();
+                    Assert.True(graphScroll.VerticalOffset > 0);
+                    graphViewport.MovePan(new Point(50, -1000));
+                    Pump();
+                    Assert.Equal(graphScroll.ScrollableHeight, graphScroll.VerticalOffset, 2);
+                    graphViewport.EndPan();
+                    Assert.False(graphScroll.IsMouseCaptured);
+                    page.ScrollToTop();
+                    Fit(chart);
+                    Pump();
+                    Assert.InRange(graphScroll.ScrollableHeight, 0, 1);
+                    window.Width = 940;
+                    Pump();
+                    ZoomIn(chart);
+                    ZoomIn(chart);
+                    ZoomIn(chart);
+                    graphScroll.ScrollToTop();
+                    Pump();
+                    Assert.Equal(Visibility.Visible, graphScroll.ComputedHorizontalScrollBarVisibility);
+                    background = VisualTreeHelper.HitTest(graphScroll, origin)?.VisualHit;
+                    Assert.NotNull(background);
+                    Assert.True(graphViewport.BeginPan(background, origin));
+                    graphViewport.MovePan(new Point(0, 5));
+                    Pump();
+                    Assert.True(graphScroll.HorizontalOffset > 0);
+                    graphViewport.EndPan();
+                    Fit(chart);
+                    Toggle(chart, "Свернуть группы");
+
+                    window.Width = 2560;
+                    window.Height = 1360;
+                    page.ScrollToTop();
+                    Pump();
+                    var pane = Visuals(page).OfType<ScrollContentPresenter>().First();
+                    var logsEnd = logs.TranslatePoint(new Point(0, logs.ActualHeight), pane).Y;
+                    Assert.InRange(pane.ActualHeight - logsEnd, 0, 30);
+                    Assert.True(graphScroll.ViewportHeight > 540);
+                    Assert.Equal(3, logs.Children.OfType<Expander>().Count(expander => expander.IsVisible));
+                    var wideCanvas = Visuals(chart).OfType<Canvas>().Single();
+                    Assert.Equal(GraphViewport.ZoomStep, ((ScaleTransform)wideCanvas.LayoutTransform).ScaleX, 2);
+                    Assert.InRange(graphScroll.ScrollableHeight, 0, 1);
+                    Assert.InRange(graphScroll.ScrollableWidth, 0, 1);
+                    var footerOutput = Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW");
+                    if (footerOutput is not null)
+                        Capture(page, footerOutput, "run-logs-at-bottom-va-collapsed", (int)page.ActualWidth, 1);
+                    Toggle(chart, "Показать группы");
+                    Pump();
+                    Assert.InRange(graphScroll.ScrollableHeight, 0, 1);
+                    if (footerOutput is not null)
+                        Capture(page, footerOutput, "run-logs-at-bottom-va-expanded", (int)page.ActualWidth, 1);
+                    var availableWithClosedLogs = graphScroll.ViewportHeight;
+                    cliLog.IsExpanded = true;
+                    Pump();
+                    Assert.True(graphScroll.ViewportHeight < availableWithClosedLogs);
+                    Assert.Equal(Visibility.Visible, graphScroll.ComputedVerticalScrollBarVisibility);
+                    Fit(chart);
+                    Pump();
+                    Assert.InRange(graphScroll.ScrollableHeight, 0, 1);
+                    view.Visibility = Visibility.Collapsed;
+                    Pump();
+                    view.Visibility = Visibility.Visible;
+                    Pump();
+                    Assert.False(chart.ExpandedVa);
                 }
                 finally { window.Close(); }
 
@@ -212,6 +318,14 @@ public sealed class RunDesignReviewTests
 
     private static void Toggle(PipelineGraphView chart, string caption) =>
         Visuals(chart).OfType<Button>().Single(button => Equals(button.Content, caption))
+            .RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+    private static void Fit(PipelineGraphView chart) =>
+        Visuals(chart).OfType<Button>().Single(button => Equals(button.ToolTip, "Вписать схему"))
+            .RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+    private static void ZoomIn(PipelineGraphView chart) =>
+        Visuals(chart).OfType<Button>().Single(button => Equals(button.ToolTip, "Увеличить масштаб"))
             .RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
 
     private static void LayOut(FrameworkElement view, double width)
@@ -253,7 +367,7 @@ public sealed class RunDesignReviewTests
     public sealed record Preview(string RunStatus, IReadOnlyList<PlannedStage> GraphPlan,
         IReadOnlyList<RunTestRow> ResultRows, IReadOnlyList<StageNode> Stages)
     {
-        public bool IsRemoteMode => true;
+        public bool IsRemoteMode { get; init; } = true;
         public bool HasCurrentRun => true;
         public bool HasAllureReport => RunStatus != "В работе";
         public bool HasSonarReport => true;
@@ -262,8 +376,14 @@ public sealed class RunDesignReviewTests
         public string ResultBranchLabel => "Ветка: develop";
         public string ResultStartedLabel => "Начало: 13.12.2026 22:20:54";
         public IReadOnlyList<ResultArtifact> ResultArtifacts =>
-            [new("Синтаксическая проверка · Результаты", "syntax", 1, true, "Открыть папку"),
-             new(RunStatus == "Ошибка инфраструктуры" ? "YAxUnit · Диагностика" : "YAxUnit · Результаты", "unit", 2, true, "Открыть папку"),
-             new("Vanessa Automation · Результаты", "va", 4, true, "Открыть папку")];
+            ResultArtifactSections.SelectMany(section => section.Folders).ToArray();
+        public IReadOnlyList<ResultArtifactSection> ResultArtifactSections =>
+            [new("Синтаксическая проверка", "v8.syntax", "", [new("Результаты", "syntax", 2, true, "Открыть папку"), new("Диагностика", "syntax-diagnostics", 2, true, "Открыть папку")]),
+             new("YAxUnit", "v8.test.yaxunit", "", [new(RunStatus == "Ошибка инфраструктуры" ? "Диагностика" : "Результаты", "unit", 2, true, "Открыть папку")]),
+             new("Vanessa · группа 1", "v8.test.va", "Теги: Поступление1", [new("Результаты", "va-1", 5, true, "Открыть папку")]),
+             new("Vanessa · группа 2", "v8.test.va", "Теги: Поступление2", [new("Результаты", "va-2", 5, true, "Открыть папку")]),
+             new("SonarQube", "sonar.scan", "", [new("Результаты", "sonar", 3, true, "Открыть папку")]),
+             new("Отчеты Allure", "report.publish", "", [new("Файлы отчёта", "allure", 2, true, "Открыть папку")]),
+             new("Служебные файлы", "", "", [new("Подготовленная база", "prepared", 1, false, "Недоступно")])];
     }
 }

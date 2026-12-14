@@ -23,7 +23,7 @@ public partial class PipelineDesigner : UserControl
         ("sonar.scan", "SonarQube", "sonar", "Проверки"),
         ("v8.make.cf", "Сборка CF", "cf", "Результат"),
         ("v8.make.cfe", "Сборка CFE", "cfe", "Результат"),
-        ("report.publish", "Отчёт", "report", "Результат"),
+        ("report.publish", "Отчеты Allure", "report", "Результат"),
         ("release.publish", "Публикация", "pub", "Результат"),
         ("notify.send", "Уведомление", "notify", "Результат"),
         ("exec", "Внешняя команда", "exec", "Результат"),
@@ -43,13 +43,14 @@ public partial class PipelineDesigner : UserControl
     private string? moving;
     private bool draggingFromScheme;
     private string? error;
-    private readonly GraphViewport graphViewport = new(minimumHeight: 260, fillAvailableHeight: true);
+    private readonly GraphViewport graphViewport = new(minimumHeight: 260);
     private Border? graphSurface;
     private PipelineDraft? shownGraph;
 
     public PipelineDesigner()
     {
         InitializeComponent();
+        InitializeSchemeCheck();
         PreviewKeyDown += (_, args) =>
         {
             if (args.Key == Key.Escape && (insertion is not null || moving is not null))
@@ -72,6 +73,7 @@ public partial class PipelineDesigner : UserControl
             ? System.Windows.Automation.AutomationProperties.GetAutomationId(focused) : "";
         if (form is null || !ReferenceEquals(form.Document, configuration.Document))
         {
+            schemeCheck = null;
             drafts.Clear();
             selected = null;
             draft = null;
@@ -140,6 +142,7 @@ public partial class PipelineDesigner : UserControl
     {
         Workspace.Children.Clear();
         if (form is null) return;
+        UpdateSchemeCheck();
         var page = new StackPanel();
         Workspace.Children.Add(page);
         page.Children.Add(Header());
@@ -550,7 +553,12 @@ public partial class PipelineDesigner : UserControl
                 tile.Height = nodeHeight;
                 tile.Tag = card.Id;
                 tile.HorizontalContentAlignment = HorizontalAlignment.Left;
-                if (card.Id == selected) tile.SetResourceReference(BorderBrushProperty, "AccentBrush");
+                if (CurrentIssues.Any(issue => !issue.Warning && issue.Stage == card.Id))
+                {
+                    tile.SetResourceReference(BorderBrushProperty, "ErrorBrush");
+                    tile.BorderThickness = new Thickness(2);
+                }
+                else if (card.Id == selected) tile.SetResourceReference(BorderBrushProperty, "AccentBrush");
                 if (phase is 1 or 2)
                 {
                     var menu = new ContextMenu();

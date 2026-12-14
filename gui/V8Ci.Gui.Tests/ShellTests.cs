@@ -387,6 +387,56 @@ public sealed class ShellTests
     }
 
     [Theory]
+    [InlineData(OperationKind.Plan, true)]
+    [InlineData(OperationKind.Validate, true)]
+    [InlineData(OperationKind.Plan, false)]
+    public async Task ReopeningProjectShowsThePreviousBuildAfterAnAuxiliaryCommand(OperationKind kind, bool hasBuild)
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-last-build-").FullName;
+        using var registry = new OperationRegistry(Path.Combine(root, "operations"));
+        var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "environment"),
+            policyRoot: Path.Combine(root, "policy"), operations: registry);
+        try
+        {
+            var project = ProjectCatalog.Resolve(root);
+            var config = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "version: 2\ninfobase: {type: file}\npipelines: {ci: [v8.prepare, v8.cleanup]}\n");
+            var runId = Guid.NewGuid();
+            if (hasBuild)
+            {
+                var previous = Reserve(OperationKind.Run, "run");
+                var runRoot = Directory.CreateDirectory(Path.Combine(root, "build", "v8-ci", runId.ToString())).FullName;
+                await File.WriteAllTextAsync(Path.Combine(runRoot, "run.json"),
+                    """{"version":1,"lifecycle":{"phase":"terminal"},"terminal_exit":"success","states":{"v8.prepare":{"state":"succeeded"}},"artifacts":{}}""");
+                await File.WriteAllTextAsync(Path.Combine(runRoot, "plan.json"),
+                    """{"nodes":[{"id":"v8.prepare","ordinal":0,"step":{"type":"built-in","kind":"v8.prepare"},"dependencies":[]}]}""");
+                registry.AttachRun(previous.Id, runId, runRoot);
+                registry.Release(previous.Id, 0);
+            }
+            registry.Release(Reserve(kind, kind == OperationKind.Plan ? "plan" : "validate").Id, 0);
+            await shell.RefreshOperationsAsync(default);
+            Assert.True(await shell.SelectProjectAsync(project, default));
+            var run = shell.Run!;
+            if (hasBuild)
+            {
+                Assert.Equal(runId.ToString(), run.ResultRunId);
+                Assert.Equal("Успешно", run.RunStatus);
+                Assert.Equal("v8.prepare", Assert.Single(run.GraphPlan).Id);
+            }
+            else
+            {
+                Assert.Null(run.RecoveredOperationId);
+                Assert.Empty(run.GraphPlan);
+            }
+
+            OperationRecord Reserve(OperationKind operation, string command) => registry.Reserve(new(
+                Guid.NewGuid(), project, operation, Path.Combine(root, "v8-ci.exe"), ["--config", config, command, "ci"],
+                root, new Dictionary<string, string>(), [], []));
+        }
+        finally { shell.DisposeOperations(); Directory.Delete(root, true); }
+    }
+
+    [Theory]
     [InlineData(OperationKind.DockerBuild)]
     [InlineData(OperationKind.DockerPull)]
     [InlineData(OperationKind.DockerPush)]

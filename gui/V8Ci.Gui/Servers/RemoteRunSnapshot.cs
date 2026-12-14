@@ -88,9 +88,8 @@ internal sealed class RemoteRunSnapshot(IServerSsh ssh, string? cacheRoot = null
         if (!runs.TryGetValue(observation.Root,out var run) || observation.RunId!=run.Id ||
             !RunReader.SafeRelative(selected.RelativePath) || selected.RelativePath!="results" && !selected.RelativePath.StartsWith("results/",StringComparison.Ordinal))
             throw new IOException("Каталог результатов не подтверждён.");
-        var files=observation.Artifacts.Where(file=>selected.RelativePath=="results"
-            ? file.RelativePath.StartsWith("results/",StringComparison.Ordinal) && file.RelativePath.LastIndexOf('/')==7
-            : file.RelativePath.StartsWith(selected.RelativePath+"/",StringComparison.Ordinal)).ToArray();
+        var files=observation.Artifacts.Where(file=>RunViewModel.ArtifactFolder(observation,file.RelativePath)
+            .Equals(selected.RelativePath,StringComparison.Ordinal)).ToArray();
         if(files.Length==0 || files.Sum(file=>file.Size)>256L*1024*1024) throw new IOException("Набор результатов отсутствует или превышает 256 МБ.");
         // Separate exports prevent files from an earlier manifest leaking into this result set.
         var export=Path.Combine(root,"exports",Guid.NewGuid().ToString("N"),run.Id);

@@ -9,6 +9,7 @@ public sealed record RunTestRow(string Id, string Name, string Details, string S
     long? Total, long? Passed, long? Failed, long? Skipped, long? Errors, bool IsSyntax);
 
 public sealed record ResultArtifact(string Name, string RelativePath, int FileCount, bool Available, string Status);
+public sealed record ResultArtifactSection(string Name, string Kind, string Details, IReadOnlyList<ResultArtifact> Folders);
 
 public sealed partial class RunViewModel
 {
@@ -83,54 +84,85 @@ public sealed partial class RunViewModel
     public IReadOnlyList<ObservedIssue> ResultIssues => CurrentRun?.Issues.Select(issue => issue with
         { Step = issue.Step is { } step ? MaskResult(step) : null, Code = MaskResult(issue.Code), Message = MaskResult(issue.Message) }).ToArray() ?? [];
     public IReadOnlyList<ResultArtifact> ResultArtifacts => CurrentRun is not { } run ? [] : run.Artifacts
-        .GroupBy(artifact => ArtifactFolder(artifact.RelativePath), StringComparer.OrdinalIgnoreCase)
-        .OrderBy(group => ArtifactStageOrder(run, group.Key))
+        .GroupBy(artifact => ArtifactFolder(run, artifact.RelativePath), StringComparer.OrdinalIgnoreCase)
+        .OrderBy(group => ArtifactStageOrder(run, group.Key == "prepared" ? "v8.prepare" : ArtifactStage(group.Key)))
         .ThenBy(group => group.Key.StartsWith("results/tests/", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
         .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group =>
         {
             var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null ||
                 IsRemoteMode && RemoteArtifactLoader is not null && artifact.RelativePath.StartsWith("results/",StringComparison.Ordinal) && artifact.Sha256.Length == 64 && artifact.Size <= 64 * 1024 * 1024);
+            var stage = ArtifactStage(group.Key);
             var name = group.Key switch
             {
-                "results/tests/syntax" => "Синтаксическая проверка · результаты", "results/diagnostics/syntax" => "Синтаксическая проверка · диагностика",
-                "results/tests/yaxunit" => "YAxUnit · результаты", "results/tests/va" => "Vanessa Automation · результаты",
-                "results/diagnostics/va" => "Vanessa Automation · диагностика", "results/diagnostics/yaxunit" => "YAxUnit · диагностика",
-                "results/publications/report.publish" => "Отчёты", "results/publications/release.publish" => "Публикация релиза",
+                "results/publications/report.publish" => "Файлы отчёта",
+                "prepared" => "Подготовленная база", "steps" => "Журналы этапов",
+                _ when stage.Length != 0 && group.Key.StartsWith("results/diagnostics/", StringComparison.Ordinal) => "Диагностика",
+                _ when stage == "sonar.scan" || stage.Length != 0 && group.Key.StartsWith("results/tests/", StringComparison.Ordinal) => "Результаты",
+                "results/publications/release.publish" => "Файлы публикации",
                 "." => "Каталог сборки", "results" => "Результаты и файлы сборки", _ => group.Key
             };
-            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? IsRemoteMode ? "Получить и открыть" : "Открыть папку" : "Папка или файлы недоступны");
+            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? IsRemoteMode ? "Получить и открыть" : "Открыть папку" : "Недоступно");
         }).ToArray();
-    private static int ArtifactStageOrder(RunObservation run, string folder)
-    {
-        var step = folder.ToLowerInvariant() switch
+    public IReadOnlyList<ResultArtifactSection> ResultArtifactSections => CurrentRun is not { } run ? [] : ResultArtifacts
+        .GroupBy(folder => ArtifactStage(folder.RelativePath))
+        .Select(group =>
         {
-            "prepared" => "v8.prepare",
+            var stage = run.Plan.FirstOrDefault(stage => stage.Id == group.Key);
+            var name = group.Key switch
+            {
+                "v8.syntax" => "Синтаксическая проверка",
+                "v8.test.yaxunit" => "YAxUnit",
+                "v8.test.va" => "Vanessa Automation · общие результаты",
+                "sonar.scan" => "SonarQube",
+                "report.publish" => "Отчеты Allure",
+                "release.publish" => "Публикация релиза",
+                "" => "Служебные файлы",
+                _ => stage?.Name ?? group.Key
+            };
+            var kind = group.Key.StartsWith("v8.test.va.", StringComparison.Ordinal) || stage?.VaGroupIndex is not null
+                ? "v8.test.va" : group.Key;
+            return new ResultArtifactSection(MaskResult(name), kind, MaskResult(stage?.GroupDetails ?? ""), group.ToArray());
+        }).OrderBy(section => section.Kind.Length == 0).ToArray();
+
+    private static string ArtifactStage(string folder) => folder switch
+    {
+            _ when IsVanessaFolder(folder) && folder.Count(ch => ch == '/') == 3 => folder[(folder.LastIndexOf('/') + 1)..],
             "results/tests/syntax" or "results/diagnostics/syntax" => "v8.syntax",
             "results/tests/yaxunit" or "results/diagnostics/yaxunit" => "v8.test.yaxunit",
             "results/tests/va" or "results/diagnostics/va" => "v8.test.va",
+            "results/sonar" or "results/sonar/sonar.scan" => "sonar.scan",
             "results/publications/report.publish" => "report.publish",
             "results/publications/release.publish" => "release.publish",
-            _ => null
-        };
-        return run.Plan.Where(stage => stage.Id == step || step == "v8.test.va" &&
-                (stage.VaGroupIndex is not null || stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal) && !stage.IsVaBarrier))
+            _ => ""
+    };
+
+    private static int ArtifactStageOrder(RunObservation run, string step) =>
+        run.Plan.Where(stage => stage.Id == step || step == "v8.test.va" && !stage.IsVaBarrier &&
+            (stage.VaGroupIndex is not null || stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal)))
             .Select(stage => stage.Order).DefaultIfEmpty(int.MaxValue).Min();
-    }
-    private static string ArtifactFolder(string path)
+
+    private static bool IsVanessaFolder(string path) => path.StartsWith("results/tests/va/", StringComparison.Ordinal) ||
+        path.StartsWith("results/diagnostics/va/", StringComparison.Ordinal);
+
+    internal static string ArtifactFolder(RunObservation run, string path)
     {
-        var parts = path.Replace('\\', '/').Split('/');
+        path = path.Replace('\\', '/');
+        var parts = path.Split('/');
         if (parts.Length == 1) return ".";
         var depth = parts[0] == "results" && parts.Length >= 3 ? 2 : 1;
         if (parts.Length >= 4 && parts[0] == "results" && parts[1] is "tests" or "diagnostics" or "publications") depth = 3;
+        if (parts.Length >= 5 && IsVanessaFolder(path) && run.Plan.Any(stage => stage.Id == parts[3] && !stage.IsVaBarrier &&
+            (stage.VaGroupIndex is not null || stage.Kind == "v8.test.va" || stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal))))
+            depth = 4;
         return string.Join('/', parts.Take(depth));
     }
     private string MaskResult(string value)
     { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
     private void ResultChanged()
-    { foreach (var name in new[] { nameof(ResultRows), nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDuration), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
+    { foreach (var name in new[] { nameof(ResultRows), nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDuration), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts), nameof(ResultArtifactSections) }) Changed(name); }
     public string? GetArtifactFolder(ResultArtifact artifact)
     {
-        if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&
+        if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(run, item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&
             new ResultLinks().ResolveArtifact(run.Root, item.RelativePath) is not null)) return null;
         return artifact.RelativePath == "." ? run.Root : new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath);
     }

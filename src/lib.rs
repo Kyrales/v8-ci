@@ -144,6 +144,12 @@ async fn run_cli_inner(
     }
     let sonar_options = cli.sonar_options();
     let managed_sonar_image = cli.managed_sonar_image().map_err(AppError::Config)?;
+    let draft_plan = matches!(&cli.command, Command::Plan { draft_stdin: true, .. });
+    if draft_plan && (managed_sonar_image.is_some() || cli.gui_control || cli.gui_events) {
+        return Err(AppError::Config(
+            "--draft-stdin is only supported for offline planning without GUI protocol flags or a managed scanner".into(),
+        ));
+    }
     if matches!(cli.command, Command::Run { .. }) {
         clear_gitlab_sonar_reports_before_run(&cli.config)?;
     }
@@ -299,7 +305,20 @@ async fn run_cli_inner(
             unreachable!("managed command returned before config loading")
         }
     };
-    let mut raw = load_config(&cli.config, &ProcessEnv).map_err(config_error)?;
+    let mut raw = if draft_plan {
+        use std::io::Read;
+        const MAX_DRAFT_BYTES: u64 = 16 * 1024 * 1024;
+        let mut text = String::new();
+        std::io::stdin().lock().take(MAX_DRAFT_BYTES + 1).read_to_string(&mut text)
+            .map_err(|_| AppError::Config("cannot read the UTF-8 YAML draft from stdin".into()))?;
+        if text.len() as u64 > MAX_DRAFT_BYTES {
+            return Err(AppError::Config("YAML draft exceeds 16 MiB".into()));
+        }
+        config::load_config_text(&cli.config, &text, &ProcessEnv)
+    } else {
+        load_config(&cli.config, &ProcessEnv)
+    }
+    .map_err(config_error)?;
     if let Some(image) = managed_sonar_image {
         // Check the managed tag once, then freeze its immutable daemon ID for this invocation.
         let executable =
@@ -414,6 +433,13 @@ async fn run_cli_inner(
             let pipeline = resolve_pipeline(&config, Some(pipeline))?;
             let plan = Planner::build(&config, &pipeline)
                 .map_err(|error| AppError::Config(error.to_string()))?;
+            if draft_plan {
+                emit_plan_json(&serde_json::json!({
+                    "draft_plan_built": true,
+                    "parallel_limit_exceeded": plan.has_wave_over_parallel_limit()
+                }))?;
+                return Ok(AppExitCode::Success);
+            }
             let mut json = serde_json::to_value(&plan)
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
             let fallback_catalog;

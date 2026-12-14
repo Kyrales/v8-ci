@@ -747,6 +747,30 @@ impl Plan {
         &self.nodes
     }
 
+    pub(crate) fn has_wave_over_parallel_limit(&self) -> bool {
+        if self.execution.mode == PipelineExecutionMode::Legacy {
+            return false;
+        }
+        let mut finished = BTreeSet::new();
+        while finished.len() < self.nodes.len() {
+            let ready = self.nodes.iter().filter(|node| {
+                !finished.contains(node.id()) && node.dependencies().iter()
+                    .flat_map(Dependency::referenced_ids)
+                    .all(|id| finished.contains(id))
+            }).collect::<Vec<_>>();
+            if ready.iter().filter(|node| !matches!(node.payload(), StepPayload::VaBarrier)).count()
+                > self.execution.max_parallel
+            {
+                return true;
+            }
+            if ready.is_empty() {
+                break;
+            }
+            finished.extend(ready.into_iter().map(PlanNode::id));
+        }
+        false
+    }
+
     pub fn node(&self, id: &StepId) -> Option<&PlanNode> {
         self.nodes.iter().find(|node| &node.id == id)
     }

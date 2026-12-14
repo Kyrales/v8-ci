@@ -85,11 +85,19 @@ public sealed partial class ShellViewModel
     }
     private async Task BindRecoveredAsync(CancellationToken ct)
     {
-        if (Run is null || Run.ActiveOperationId is not null || Run.HasCurrentRun && Run.RecoveredOperationId is null) return;
-        var record = recovered.Values.Where(record => record.Project.Id == SelectedProject?.Id &&
-            record.Kind is not (OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate))
-            .OrderByDescending(record => record.CreatedAt).FirstOrDefault();
-        if (record is not null) await Run.ObserveRecoveredAsync(record, ct);
+        if (Run is not { } run || Documents is not { } documents || run.ActiveOperationId is not null ||
+            run.HasCurrentRun && run.RecoveredOperationId is null) return;
+        var candidates = recovered.Values.Where(record => record.Project.Id == documents.Project.Id &&
+            (record.ConfigurationPath is null || StringComparer.OrdinalIgnoreCase.Equals(record.ConfigurationPath, documents.ConfigurationPath)))
+            .OrderByDescending(record => record.CreatedAt).ToArray();
+        var active = Operations.Active.Select(record => record.Id).ToHashSet();
+        var record = candidates.FirstOrDefault(item => IsRun(item) && active.Contains(item.Id))
+            ?? candidates.FirstOrDefault(item => IsRun(item) && item.RunId is not null && Directory.Exists(item.RunRoot))
+            ?? candidates.FirstOrDefault(item => active.Contains(item.Id) &&
+                item.Kind is not (OperationKind.DockerBuild or OperationKind.DockerPull or OperationKind.DockerPush or OperationKind.DockerUpdate));
+        if (record is not null) await run.ObserveRecoveredAsync(record, ct);
+
+        static bool IsRun(OperationRecord item) => item.Kind is OperationKind.Run or OperationKind.Continue;
     }
     public void DisposeOperations()
     { historicalDisplay?.Dispose(); foreach (var model in dockerModels.Values) { model.PropertyChanged -= DockerStateChanged; model.Dispose(); } foreach (var model in AllRunModels) model.Dispose(); Operations.Changed -= OperationsChanged; Operations.Dispose(); }

@@ -23,13 +23,6 @@ public sealed class PipelineGraphView : UserControl
     public static readonly DependencyProperty SelectionEditableProperty = DependencyProperty.Register(nameof(SelectionEditable), typeof(bool), typeof(PipelineGraphView), new PropertyMetadata(true, InputsChanged));
     public StageSelectionState? Selection { get => (StageSelectionState?)GetValue(SelectionProperty); set => SetValue(SelectionProperty, value); }
     public bool SelectionEditable { get => (bool)GetValue(SelectionEditableProperty); set => SetValue(SelectionEditableProperty, value); }
-    public static readonly DependencyProperty ShowGroupsInitiallyProperty = DependencyProperty.Register(nameof(ShowGroupsInitially), typeof(bool), typeof(PipelineGraphView), new PropertyMetadata(false, (sender, _) =>
-    {
-        var view = (PipelineGraphView)sender;
-        if (view.ShowGroupsInitially) view.initializedBarriers.Clear();
-        view.Refresh();
-    }));
-    public bool ShowGroupsInitially { get => (bool)GetValue(ShowGroupsInitiallyProperty); set => SetValue(ShowGroupsInitiallyProperty, value); }
     private static void SelectionInputChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args)
     {
         var view = (PipelineGraphView)sender;
@@ -47,12 +40,12 @@ public sealed class PipelineGraphView : UserControl
     public event EventHandler<PipelineStageSelectedEventArgs>? StageSelected;
     public event EventHandler<RunTestDetailEventArgs>? FailureRequested;
     private readonly HashSet<string> expandedBarriers = new(StringComparer.Ordinal);
-    private readonly HashSet<string> initializedBarriers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Button> failureLinks = new(StringComparer.Ordinal);
     public string? SelectedStageId { get; private set; }
     public bool ExpandedVa { get; private set; }
     private const double CardHeight = 74, RowPitch = 99;
     private readonly Canvas canvas = new();
+    private readonly GraphViewport viewport = new(minimumHeight: 350);
     private readonly Dictionary<string, Point> positions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Button> buttons = new(StringComparer.Ordinal);
     private PipelineGraphModel model = new([], []);
@@ -63,7 +56,6 @@ public sealed class PipelineGraphView : UserControl
     public PipelineGraphView()
     {
         Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/PipelineIcons.xaml", UriKind.Relative) });
-        var viewport = new GraphViewport(minimumHeight: 350);
         viewport.Show(canvas);
         Content = new Border { Child = viewport, CornerRadius = new(8), BorderThickness = new(1), Padding = new(4) };
         ((Border)Content).Background = RunAppearance.GridBackground();
@@ -73,6 +65,20 @@ public sealed class PipelineGraphView : UserControl
         Unloaded += (_, _) => { clock.Stop(); Unsubscribe(); };
         Loaded += (_, _) => { Refresh(); clock.Start(); };
     }
+
+    internal void FillAbove(FrameworkElement footer)
+    {
+        viewport.ContentBelow = footer;
+        viewport.EnlargeOnWideViewport = true;
+    }
+
+    internal void CollapseGroups()
+    {
+        if (expandedBarriers.Count == 0) return;
+        expandedBarriers.Clear();
+        Refresh();
+    }
+
     private static void InputsChanged(DependencyObject source, DependencyPropertyChangedEventArgs args) => ((PipelineGraphView)source).Refresh();
     private void Unsubscribe()
     {
@@ -97,11 +103,7 @@ public sealed class PipelineGraphView : UserControl
         { collection.CollectionChanged += CollectionChanged; collections.Add(collection); }
         foreach (var stage in Stages ?? []) { stage.PropertyChanged += StateChanged; watched.Add(stage); }
         var plan = Plan?.ToArray() ?? [];
-        initializedBarriers.IntersectWith(plan.Where(stage => stage.IsVaBarrier).Select(stage => stage.Id));
-        expandedBarriers.IntersectWith(initializedBarriers);
-        foreach (var barrier in plan.Where(stage => stage.IsVaBarrier))
-            if (initializedBarriers.Add(barrier.Id) && ShowGroupsInitially)
-                expandedBarriers.Add(barrier.Id);
+        expandedBarriers.IntersectWith(plan.Where(stage => stage.IsVaBarrier).Select(stage => stage.Id));
         ExpandedVa = expandedBarriers.Count > 0;
         Visibility = plan.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         var next = System.Text.Json.JsonSerializer.Serialize(new { Expanded = expandedBarriers.Order().ToArray(), Selecting = Selection is not null, Plan = plan.Select(s => new { s.Id, s.Name, s.Order, s.PredecessorIds, s.VaGroupIndex, s.IsVaBarrier, s.Kind }) });
@@ -143,6 +145,7 @@ public sealed class PipelineGraphView : UserControl
         canvas.Width = Math.Max(0, left - 20);
         canvas.Height = model.Nodes.Select(node => positions[node.Id].Y + CardHeight + 16 +
             (planned.Any(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id)) ? 20 : 0)).DefaultIfEmpty(0).Max();
+        viewport.UpdateGraphSize(ExpandedVa);
         foreach (var edge in model.Edges)
         {
             var source = positions[edge.SourceId]; var target = positions[edge.TargetId];
@@ -215,6 +218,7 @@ public sealed class PipelineGraphView : UserControl
                 {
                     var restoreFocus = expand.IsKeyboardFocused;
                     if (!expandedBarriers.Add(barrier.Id)) expandedBarriers.Remove(barrier.Id);
+                    else if (!ExpandedVa) viewport.PreserveScaleOnExpansion();
                     ExpandedVa = expandedBarriers.Count > 0;
                     Refresh();
                     if (restoreFocus)

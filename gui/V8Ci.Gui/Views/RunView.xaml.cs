@@ -129,6 +129,8 @@ public partial class RunView : UserControl
     public RunView()
     {
         InitializeComponent();
+        StageGraphView.FillAbove(RunLogs);
+        IsVisibleChanged += (_, _) => { if (IsVisible) StageGraphView.CollapseGroups(); };
         Unloaded+=(_,_)=>CancelImageChoices();
         DataContextChanged+=(_,_)=>CancelImageChoices();
         IsVisibleChanged+=(_,_)=>{if(!IsVisible)CancelImageChoices();};
@@ -237,6 +239,7 @@ public partial class RunView : UserControl
         var id = ((TextBlock)sender).Text;
         if (id == detailsRunId || ResultDetails is null) return;
         detailsRunId = id;
+        StageGraphView?.CollapseGroups();
         ResultDetails.IsExpanded = false;
         ArtifactsToggle.IsChecked = false;
     }

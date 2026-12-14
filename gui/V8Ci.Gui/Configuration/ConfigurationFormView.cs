@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using V8Ci.Gui.Views;
 
 namespace V8Ci.Gui.Configuration;
 
@@ -10,8 +11,10 @@ public sealed partial class ConfigurationFormView : UserControl
 {
     public static readonly DependencyProperty DocumentsProperty = DependencyProperty.Register(nameof(Documents), typeof(DocumentSet), typeof(ConfigurationFormView), new PropertyMetadata(null, Changed));
     public static readonly DependencyProperty SectionProperty = DependencyProperty.Register(nameof(Section), typeof(string), typeof(ConfigurationFormView), new PropertyMetadata("Проект", Changed));
+    public static readonly DependencyProperty RunContextProperty = DependencyProperty.Register(nameof(RunContext), typeof(RunViewModel), typeof(ConfigurationFormView), new PropertyMetadata(null, Changed));
     public DocumentSet? Documents { get => (DocumentSet?)GetValue(DocumentsProperty); set => SetValue(DocumentsProperty, value); }
     public string Section { get => (string)GetValue(SectionProperty); set => SetValue(SectionProperty, value); }
+    public RunViewModel? RunContext { get => (RunViewModel?)GetValue(RunContextProperty); set => SetValue(RunContextProperty, value); }
     public Func<string, string?, bool, string?>? PathPicker { get; set; }
     private DocumentSet? subscribed;
     private bool mutating;
@@ -78,6 +81,7 @@ public sealed partial class ConfigurationFormView : UserControl
                 return;
             }
             pipelineDesigner ??= new PipelineDesigner();
+            pipelineDesigner.RunContext = RunContext;
             if (pipelineDesigner.Parent is Panel old) old.Children.Remove(pipelineDesigner);
             pipelineDesigner.Open(new ConfigurationForm(Documents, document.Path, "orchestrator"));
             panel.Children.Add(pipelineDesigner);
