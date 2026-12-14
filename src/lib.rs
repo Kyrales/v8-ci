@@ -378,7 +378,7 @@ async fn run_cli_inner(
         let catalog = catalog.as_ref().expect("catalog request builds structure");
         let nodes = catalog.nodes.iter().map(|node| serde_json::json!({
             "id": node.id, "ordinal": node.ordinal, "pipeline_ordinal": node.pipeline_ordinal,
-            "step": node.step, "va_group": node.va_group,
+            "step": node.step, "va_group": node.va_group, "database_reference": node.database_reference,
             "dependencies": node.edges.iter().map(|edge| &edge.dependency).collect::<Vec<_>>()
         })).collect::<Vec<_>>();
         let json = serde_json::json!({ "catalog_only": true, "selection_catalog": catalog, "nodes": nodes });
@@ -504,15 +504,25 @@ async fn run_cli_inner(
                     context.identity().version
                 );
             }
-            composition::validate_runtime(&config, &context, cancellation)
-                .await
-                .map_err(|error| {
+            let mut used_base_config = false;
+            for plan in &plans {
+                let effective = config.for_plan(plan);
+                if matches!(effective, std::borrow::Cow::Borrowed(_)) {
+                    if used_base_config {
+                        continue;
+                    }
+                    used_base_config = true;
+                }
+                composition::validate_runtime(&effective, &context, cancellation.clone())
+                    .await
+                    .map_err(|error| {
                     if config_error_needs_retention(&error) {
                         validation_root.preserve();
                         eprintln!("[v8-ci] [WARN] Cleanup could not be confirmed; retained validation root: {}", validation_root.path().display());
                     }
                     config_error(error)
                 })?;
+            }
             eprintln!("[v8-ci] [INFO] Validation: runtime checks passed");
             Ok(AppExitCode::Success)
         }

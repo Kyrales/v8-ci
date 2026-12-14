@@ -35,6 +35,8 @@ public sealed class RunSummaryTable : UserControl
         {
             var line = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
             line.Children.Add(Text(syntax.Name, true));
+            if (syntax.State == "infra-failed")
+                line.Children.Add(Link(syntax, syntax.Status, "infrastructure", focused));
             line.Children.Add(Text("Ошибок"));
             line.Children.Add(Count(syntax, syntax.Errors, "errors", focused));
             line.Children.Add(Text("Пропущено " + Label(syntax.Skipped)));

@@ -74,3 +74,32 @@ public sealed class EnvironmentSaveTests
         finally { Directory.Delete(root, true); }
     }
 }
+
+public sealed class ProjectSecretSaveTests
+{
+    [Fact]
+    public async Task ChangedOrchestratorRejectsLiteralSecretBeforeEitherFileIsWritten()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8ci-secret-save-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            const string original = "version: 2\npipelines: {}\n";
+            await File.WriteAllTextAsync(path, original);
+            var project = ProjectCatalog.Resolve(root);
+            var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            documents.SetDraft(path, original + "infobase: {type: file, password: literal-canary}\n");
+            var result = await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(
+                documents, new HashSet<string>(), CancellationToken.None);
+            Assert.False(result.Success);
+            Assert.Empty(result.WrittenPaths);
+            Assert.DoesNotContain("literal-canary", string.Join(" ", result.Diagnostics));
+            Assert.Equal(original, await File.ReadAllTextAsync(path));
+            documents.SetDraft(path, "version: 2\nprofiles: {passwordless: {infobase: {type: file}}}\npipelines: {token: [sonar.scan]}\n");
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(
+                documents, new HashSet<string>(), CancellationToken.None)).Success);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+}

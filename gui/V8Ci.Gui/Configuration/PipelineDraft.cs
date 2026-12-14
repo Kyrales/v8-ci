@@ -34,11 +34,12 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         string? identity = null;
         Change(draft =>
         {
-            var steps = StepsArray(draft);
             if (kind != "v8.test.va" && Nodes(draft).Any(node => Text(node, "step") == kind) && kind != "exec")
                 throw new InvalidOperationException("Этот этап уже есть в конвейере.");
             identity = FreeId(draft, kind == "v8.test.va" ? "vanessa" : KindId(kind));
             var node = new JsonObject { ["id"] = identity, ["step"] = kind };
+            if (kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit" or "v8.test.va")
+                node["database"] = null;
             if (kind == "v8.test.va")
             {
                 node["block"] = identity;
@@ -84,6 +85,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             list.Insert(list.IndexOf(block[^1]) + 1, new JsonObject
             {
                 ["id"] = identity, ["step"] = "v8.test.va", ["block"] = id, ["needs"] = Names(Needs(block[0])),
+                ["database"] = null,
             });
         });
         return identity!;
@@ -135,7 +137,8 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         string? FromLegacy(JsonObject baseConfig)
         {
             var databases = baseConfig["databases"] as JsonObject;
-            if (step.Kind == "v8.test.va" && node["legacy_va_index"] is JsonValue index && index.TryGetValue<int>(out var slot))
+            if (step.Kind == "v8.test.va" && node["legacy_va_index"] is JsonValue index &&
+                int.TryParse(index.ToString(), System.Globalization.CultureInfo.InvariantCulture, out var slot))
             {
                 var old = databases?["va"]?.ToString().Split(',').Select(value => value.Trim()).ToArray() ?? [];
                 return slot > 0 && slot <= old.Length ? old[slot - 1] : null;

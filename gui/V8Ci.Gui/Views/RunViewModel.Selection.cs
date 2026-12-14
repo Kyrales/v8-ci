@@ -20,6 +20,10 @@ public sealed partial class RunViewModel
     }
     public StageSelectionState? GraphSelection => IsPartialPipeline ? StageSelection : null;
     private IReadOnlyList<string>? OnlyStageIds => IsPartialPipeline ? StageSelection?.SelectedIds ?? [] : null;
+    private IReadOnlyList<string>? SelectedStageKinds => StageSelection is { } stageSelection
+        ? stageSelection.Catalog.Stages.Where(stage => !IsPartialPipeline || stageSelection.SelectedIds.Contains(stage.Id))
+            .Select(stage => stage.Kind ?? stage.Id).ToArray()
+        : OnlyStageIds;
     private StageSelectionSnapshot? SelectionSnapshot => StageSelection is { } selection
         ? new(IsPartialPipeline ? "subset" : "full", IsPartialPipeline ? selection.SelectedIds : selection.Catalog.Stages.Where(stage => !stage.IsVaBarrier).Select(stage => stage.Id), selection.Catalog.Fingerprint) : null;
     private string CatalogInputIdentity => documents.Get(documents.ConfigurationPath).DraftHash + "|" + profile?.Name + "|" + pipeline;

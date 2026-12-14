@@ -279,7 +279,23 @@ public sealed partial class ConfigurationFormView
             input.Children.Add(box);
         }
         body.Children.Add(input);
+        AddProfileImpact(body, input, bound.Variable is { } linked ? binding.AffectedProfiles(linked) : []);
         return body;
+    }
+
+    private static void AddProfileImpact(StackPanel body, FrameworkElement input, IReadOnlyList<string> profiles)
+    {
+        if (profiles.Count == 0) return;
+        var hint = new TextBlock
+        {
+            Text = "Используют значение: " + string.Join(", ", profiles),
+            TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed, FontSize = 12,
+            Margin = new Thickness(0, 3, 0, 0),
+        };
+        hint.SetResourceReference(ForegroundProperty, "MutedBrush");
+        input.IsKeyboardFocusWithinChanged += (_, _) =>
+            hint.Visibility = input.IsKeyboardFocusWithin ? Visibility.Visible : Visibility.Collapsed;
+        body.Children.Add(hint);
     }
 
     private FrameworkElement ProjectHaspInput(ConfigurationForm form, JsonObject? executor, EnvironmentWorkspace environment)
@@ -313,16 +329,22 @@ public sealed partial class ConfigurationFormView
                 var settings = EnsureProfileObject(form, "executor");
                 var names = (form.ReadValue([.. settings, "env"]) as JsonArray)?
                     .Select(entry => entry?.GetValue<string>()).Where(name => name != variable).ToList() ?? [];
-                if (input.Text.Trim() is { Length: > 0 } address)
+                if (!string.IsNullOrWhiteSpace(input.Text))
                 {
-                    environment.Set(variable, EnvValueKind.Value, address);
                     names.Add(variable);
                 }
                 form.SetValue([.. settings, "env"], new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray()));
+                if (input.Text.Trim() is { Length: > 0 } next && Documents is { } documents)
+                {
+                    environment.TrackAffectedProfiles(variable, new ProjectFieldBinding(documents, environment).AffectedProfiles(variable));
+                    environment.Set(variable, EnvValueKind.Value, next);
+                }
             }, true);
         };
         row.Children.Add(input);
         body.Children.Add(row);
+        if (Documents is { } current)
+            AddProfileImpact(body, row, new ProjectFieldBinding(current, environment).AffectedProfiles(variable));
         return body;
     }
 

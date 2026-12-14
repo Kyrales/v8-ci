@@ -637,7 +637,12 @@ impl EffectiveConfigBuilder {
 
         let private = self.step_root.join("private");
         if self.temporary_release {
-            config.as_mapping_mut().unwrap().remove("infobases");
+            let release = config.as_mapping_mut().unwrap();
+            release.remove("infobases");
+            release.remove("tests");
+            if let Some(tools) = release.get_mut("tools").and_then(Value::as_mapping_mut) {
+                tools.remove("va");
+            }
             for operation in ["infobase.create", "push", "download"] {
                 set(&mut config, &["providers", operation], Value::String("ibcmd".into()))?;
             }
@@ -1026,8 +1031,8 @@ mod writable_source_tests {
         let root = project.path();
         let primary = root.join("v8project.yaml");
         let local = root.join("v8project.local.yaml");
-        let primary_yaml = "format: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\nbuilder: designer\nbuild: {partialLoadThreshold: 20}\n";
-        let local_yaml = "providers: {infobase.create: designer, download: designer}\ninfobases: {origin: {connection: 'Srvr=old;Ref=demo', user: admin, password: old-value}}\n";
+        let primary_yaml = "format: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\nbuilder: designer\nbuild: {partialLoadThreshold: 20}\ntests: {va: {params_path: missing.json}}\n";
+        let local_yaml = "providers: {infobase.create: designer, download: designer}\ninfobases: {origin: {connection: 'Srvr=old;Ref=demo', user: admin, password: old-value}}\ntools: {va: {epf_path: missing.epf}}\n";
         fs::write(&primary, primary_yaml).unwrap();
         fs::write(&local, local_yaml).unwrap();
         let stage = root.join("steps/make-cf/attempt-1");
@@ -1050,6 +1055,8 @@ mod writable_source_tests {
             assert_eq!(effective["providers"][operation].as_str(), Some("ibcmd"));
         }
         assert!(effective["push"].get("partialLoadThreshold").is_none());
+        assert!(effective.get("tests").is_none());
+        assert!(effective["tools"].get("va").is_none());
         let origin = &effective["infobases"]["origin"];
         assert_eq!(
             origin["connection"].as_str().unwrap(),

@@ -91,12 +91,16 @@ public sealed class ProjectFieldBindingTests
             var workspace = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "outside"), CancellationToken.None);
             var binding = new ProjectFieldBinding(documents, workspace);
             Assert.Equal("srv-1", binding.Read("server", "server").Value);
+            Assert.Contains("server-single", binding.AffectedProfiles("Server1C"));
             binding.Edit("server", "server", "srv-2");
             binding.Bind("server", "server", null);
             binding.Edit("server", "server", "srv-3");
             Assert.Equal("srv-2", binding.Read("server-single", "server").Value);
             Assert.Equal("srv-3", binding.Read("server", "server").Value);
             Assert.Equal("srv-2", workspace.ReadValue("Server1C"));
+            var impact = Assert.Single(workspace.AffectedProfileChanges);
+            Assert.Contains("server-single", impact);
+            Assert.DoesNotContain("srv-2", impact);
             binding.Bind("server", "server", "CI_ONLY");
             Assert.False(binding.Read("server", "server").IsDefined);
             Assert.Throws<InvalidOperationException>(() => binding.Bind("server", "server", null));

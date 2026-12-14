@@ -99,7 +99,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public bool CanRestore => !IsBusy && !OperationBlocksSave && Documents?.CanRestore == true;
     public bool ShowRecoveryActions => Documents?.HasUnresolvedWrites == true || Documents?.CanRestore == true;
     public SaveCoordinator SaveCoordinator => saver;
-    public string DocumentStatus => Documents is null ? "" : Documents.HasUnresolvedWrites ? "Сохранение не завершено" : Documents.IsDirty ? "Есть несохранённые изменения" : "Изменения сохранены";
+    public string DocumentStatus => Documents is null ? "" : Documents.HasUnresolvedWrites ? "Сохранение не завершено" : Documents.IsDirty ? "Есть несохранённые изменения" +
+        (EnvironmentSettings?.AffectedProfileChanges is { Count: > 0 } impact ? " · " + string.Join("; ", impact) : "") : "Изменения сохранены";
     public IReadOnlyList<string> FieldDiagnostics { get; private set; } = [];
     public IReadOnlyList<string> ImportDiagnostics => Documents?.ImportGuard?.PendingLabels ?? [];
     public bool CanSave => !IsBusy && !OperationBlocksSave && Documents?.CanSave == true;

@@ -169,6 +169,8 @@ public partial class MainWindow : Window
             }
             tabs.Items.Add(new TabItem { Header = Path.GetFileName(document.Path), ToolTip = document.Path, Content = grid });
         }
+        if (Model.EnvironmentSettings?.AffectedProfileChanges is { Count: > 0 } impact)
+            tabs.Items.Add(new TabItem { Header = "Затронутые профили", Content = new ListBox { ItemsSource = impact } });
         new Window { Owner = this, Title = "Несохранённые изменения · Было → Стало", Width = 1050, Height = 650,
             MinWidth = 650, MinHeight = 400, Content = tabs, Background = Background, Foreground = Foreground,
             WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();

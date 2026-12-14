@@ -399,14 +399,15 @@ public sealed class RunSummaryTableTests
                     new("unit", "YAxUnit", "", "Не пройдены", "test-failed", 8, 5, 2, 0, 1, false),
                     new("sales", "Vanessa", "Теги: Продажи", "Ошибка инфраструктуры", "infra-failed", null, null, null, null, null, false),
                     new("smoke", "Vanessa", "Теги: Дымовые", "В работе", "running", null, null, null, null, null, false),
+                    new("syntax-infra", "Синтаксис", "", "Ошибка инфраструктуры", "infra-failed", null, null, null, null, null, true),
                 ],
             };
             var links = Children(table).OfType<System.Windows.Controls.Button>().ToArray();
-            Assert.Equal(new[] { "syntax/errors", "unit/failed", "unit/errors", "sales/infrastructure" },
+            Assert.Equal(new[] { "syntax/errors", "syntax-infra/infrastructure", "unit/failed", "unit/errors", "sales/infrastructure" },
                 links.Select(link => link.Tag?.ToString()));
             var opened = new List<string>();
             table.DetailRequested += (_, args) => opened.Add(args.Id + "/" + args.Category);
-            links[1].RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            links[2].RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
             Assert.Equal(new[] { "unit/failed" }, opened);
         });
     }

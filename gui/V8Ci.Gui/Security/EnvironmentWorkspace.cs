@@ -31,6 +31,21 @@ public sealed class EnvironmentWorkspace
     private readonly ConfigurationDocument protectedDocument;
     private readonly string? defaultPlainPath;
     private string? preparedAllureLockRoot;
+    private readonly Dictionary<string, HashSet<string>> affectedProfiles = new(StringComparer.OrdinalIgnoreCase);
+
+    internal void TrackAffectedProfiles(string variable, IEnumerable<string> profiles)
+    {
+        if (!documents.Documents.Any(file => file.IsEnvironment && file.IsDirty)) affectedProfiles.Clear();
+        if (!affectedProfiles.TryGetValue(variable, out var names))
+            affectedProfiles[variable] = names = new(StringComparer.Ordinal);
+        names.UnionWith(profiles);
+    }
+
+    public IReadOnlyList<string> AffectedProfileChanges => documents.Documents.Any(file => file.IsEnvironment && file.IsDirty)
+        ? affectedProfiles.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => pair.Key + " · " + string.Join(", ", pair.Value.Order(StringComparer.Ordinal))).ToArray()
+        : [];
+
     public EnvironmentSource Source => ReadStored().Source;
     public string? PlainPath => ReadStored().PlainPath;
     public string ProtectedPath => protectedDocument.Path;

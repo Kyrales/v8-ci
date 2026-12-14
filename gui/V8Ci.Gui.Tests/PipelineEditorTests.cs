@@ -117,4 +117,40 @@ public sealed class PipelineDraftTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Fact]
+    public async Task PipelineDraftReadsLegacySlotAndKeepsNewAssignmentsEmpty()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8ci-draft-databases-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, """
+                version: 2
+                infobase: {type: server, databases: {prepare: previous, va: 'smoke, sales'}}
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: sales, step: v8.test.va, block: checks, needs: [prep], legacy_va_index: 2}
+                      - {id: finish, step: v8.cleanup}
+                  new: {steps: []}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var form = new ConfigurationForm(documents, path, "orchestrator");
+            var existing = new PipelineDraft(form, "ci");
+            Assert.Equal("sales", existing.EffectiveDatabase(existing.Steps.Single(step => step.Id == "sales")).Value);
+            var stream = existing.AddStream("checks");
+            Assert.Null(existing.EffectiveDatabase(existing.Steps.Single(step => step.Id == stream)).Value);
+            Assert.Equal(("sales", null), existing.EffectiveDatabase(existing.Steps.Single(step => step.Id == "sales")));
+            var next = new PipelineDraft(form, "new");
+            var prepare = next.Insert("v8.prepare", null);
+            Assert.Equal((null, null), next.EffectiveDatabase(next.Steps.Single(step => step.Id == prepare)));
+            var storedStep = Assert.IsType<System.Text.Json.Nodes.JsonObject>(form.ReadValue(["pipelines", "new", "steps", "0"]));
+            Assert.True(storedStep.ContainsKey("database"));
+            Assert.Null(storedStep["database"]);
+        }
+        finally { Directory.Delete(root, true); }
+    }
 }

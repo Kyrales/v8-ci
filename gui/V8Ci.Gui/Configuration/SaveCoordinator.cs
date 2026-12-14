@@ -78,6 +78,9 @@ public sealed class SaveCoordinator
             foreach (var document in dirty)
             {
                 if (!document.CanSave) return Failure(documents, written, "Исправьте документ или подтвердите различия: " + document.Path);
+                if (document.Role == DocumentRole.Orchestrator &&
+                    ProjectFieldBinding.ContainsLiteralSecret(FieldValidation.ToJson(document.YamlRoot)))
+                    return Failure(documents, written, "Замените пароли и токены в v8ci.yaml ссылками на переменные окружения.");
                 foreach (var locked in lockedPaths)
                     if (string.Equals(DocumentPaths.Canonical(locked), document.Path, StringComparison.OrdinalIgnoreCase))
                         return Failure(documents, written, "Файл используется выполняющейся операцией: " + document.Path);

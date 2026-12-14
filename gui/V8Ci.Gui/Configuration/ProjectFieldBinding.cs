@@ -18,6 +18,36 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
         .OrderBy(variable => variable, StringComparer.OrdinalIgnoreCase)
         .ToArray();
 
+    public IReadOnlyList<string> AffectedProfiles(string variable)
+    {
+        if (form.ReadValue([]) is not JsonObject root) return [];
+        var result = new List<string>();
+        var profiles = root["profiles"] as JsonObject;
+        if (Uses(root["infobase"], root["executor"])) result.Add("Проект без выбора профиля");
+        foreach (var (name, value) in profiles ?? [])
+        {
+            var profile = value as JsonObject;
+            if (Uses(profile?["infobase"] ?? root["infobase"], profile?["executor"] ?? root["executor"]))
+                result.Add(name);
+        }
+        return result;
+
+        bool Uses(JsonNode? infobase, JsonNode? executor) =>
+            UsesReference(infobase, variable) || UsesReference(executor, variable) ||
+            executor is JsonObject execution && execution["env"] is JsonArray forwarded &&
+                forwarded.Any(value => value is JsonValue scalar && scalar.TryGetValue<string>(out var name) &&
+                    variable.Equals(name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool UsesReference(JsonNode? node, string variable) => node switch
+    {
+        JsonObject mapping => mapping.Any(pair => UsesReference(pair.Value, variable)),
+        JsonArray array => array.Any(value => UsesReference(value, variable)),
+        JsonValue scalar when scalar.TryGetValue<string>(out var text) =>
+            text.Contains("${" + variable + "}", StringComparison.OrdinalIgnoreCase),
+        _ => false,
+    };
+
     public BoundField Read(string profile, string key)
     {
         var path = KeyPath(key);
@@ -64,7 +94,9 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
     private static bool HasSecretReference(JsonNode? node, string variable, bool secret = false)
     {
         if (node is JsonObject mapping)
-            return mapping.Any(pair => HasSecretReference(pair.Value, variable, secret || FieldCatalog.IsSecret(pair.Key)));
+            return mapping.Any(pair => IsNamedCollection(pair)
+                ? ((JsonObject)pair.Value!).Any(entry => HasSecretReference(entry.Value, variable, secret))
+                : HasSecretReference(pair.Value, variable, secret || IsSecretProperty(pair.Key)));
         if (node is JsonArray array)
             return array.Any(value => HasSecretReference(value, variable, secret));
         return secret && node is JsonValue scalar && scalar.TryGetValue<string>(out var text) &&
@@ -88,6 +120,7 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
         }
         if (variable is not null)
         {
+            environment.TrackAffectedProfiles(variable, AffectedProfiles(variable));
             environment.Set(variable,
                 value.Length == 0 ? EnvValueKind.Empty
                     : current.IsSecret ? EnvValueKind.SecretReference
@@ -139,15 +172,22 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
         form.SetValue([.. profilePath, ..path.Skip(1)], JsonValue.Create(value));
     }
 
-    private static bool ContainsLiteralSecret(JsonNode? node, bool secret = false)
+    internal static bool ContainsLiteralSecret(JsonNode? node, bool secret = false)
     {
         if (node is JsonObject mapping)
-            return mapping.Any(pair => ContainsLiteralSecret(pair.Value, secret || FieldCatalog.IsSecret(pair.Key)));
+            return mapping.Any(pair => IsNamedCollection(pair)
+                ? ((JsonObject)pair.Value!).Any(entry => ContainsLiteralSecret(entry.Value, secret))
+                : ContainsLiteralSecret(pair.Value, secret || IsSecretProperty(pair.Key)));
         if (node is JsonArray array)
             return array.Any(value => ContainsLiteralSecret(value, secret));
         return secret && node is JsonValue scalar &&
             (!scalar.TryGetValue<string>(out var text) || text.Length > 0 && Reference(text) is null);
     }
+
+    private static bool IsSecretProperty(string name) => name is "password" or "token" or "registry_token";
+
+    private static bool IsNamedCollection(KeyValuePair<string, JsonNode?> pair) =>
+        pair.Key is "profiles" or "pipelines" && pair.Value is JsonObject;
 
     private static string? Reference(string? value)
     {

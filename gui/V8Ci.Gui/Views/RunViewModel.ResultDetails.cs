@@ -31,7 +31,7 @@ public sealed partial class RunViewModel
         var files = run.Artifacts.Where(file => file.RelativePath.StartsWith(directory + "/", StringComparison.Ordinal) &&
             file.Size is >= 0 and <= 2 * 1024 * 1024 &&
             (file.RelativePath.EndsWith("/junit.xml", StringComparison.Ordinal) ||
-                file.RelativePath.EndsWith("-result.json", StringComparison.Ordinal))).Take(192).ToArray();
+                file.RelativePath.EndsWith("-result.json", StringComparison.Ordinal))).ToArray();
         if (files.Length == 0) return [];
         string? remote = null;
         if (IsRemoteMode)
@@ -48,13 +48,16 @@ public sealed partial class RunViewModel
             {
                 if (kind == "v8.test.va")
                 {
-                    if (category != "failed") continue;
-                    using var document = JsonDocument.Parse(await File.ReadAllBytesAsync(path, ct));
+                    var bytes = await File.ReadAllBytesAsync(path, ct);
+                    var offset = bytes.AsSpan().StartsWith("\uFEFF"u8) ? 3 : 0;
+                    using var document = JsonDocument.Parse(bytes.AsMemory(offset));
                     var test = document.RootElement;
-                    if (test.TryGetProperty("status", out var state) && state.ValueKind == JsonValueKind.String &&
-                        state.GetString() is "failed" or "broken" && test.TryGetProperty("name", out var name) &&
+                    if (test.ValueKind == JsonValueKind.Object && test.TryGetProperty("status", out var state) && state.ValueKind == JsonValueKind.String &&
+                        state.GetString() == (category == "failed" ? "failed" : "broken") && test.TryGetProperty("name", out var name) &&
                         name.ValueKind == JsonValueKind.String)
-                        results.Add(MaskResultDetail(name.GetString() ?? ""));
+                        results.Add(FormatDetail(name.GetString(), test.TryGetProperty("statusDetails", out var details) &&
+                            details.ValueKind == JsonValueKind.Object && details.TryGetProperty("message", out var message) &&
+                            message.ValueKind == JsonValueKind.String ? message.GetString() : null));
                 }
                 else
                 {
@@ -73,9 +76,7 @@ public sealed partial class RunViewModel
                             kind == "v8.syntax" && node.Name.LocalName == "failure");
                         if (issue is not null)
                         {
-                            var caption = string.Join(" · ", new[] { test.Attribute("name")?.Value, issue.Attribute("message")?.Value, issue.Value }
-                                .Where(value => !string.IsNullOrWhiteSpace(value)));
-                            results.Add(MaskResultDetail(caption[..Math.Min(caption.Length, 2000)]));
+                            results.Add(FormatDetail(test.Attribute("name")?.Value, issue.Attribute("message")?.Value, issue.Value));
                         }
                     }
                 }
@@ -83,6 +84,14 @@ public sealed partial class RunViewModel
             catch (Exception error) when (error is JsonException or XmlException or IOException or UnauthorizedAccessException) { }
             if (results.Count >= 200) break;
         }
-        return CurrentRun?.RunId == run.RunId ? results.Take(200).ToArray() : [];
+        return CurrentRun is { } current && current.RunId == run.RunId && current.Root == run.Root &&
+            (current.Stages.FirstOrDefault(stage => stage.Id == stageId)?.Attempts.LastOrDefault()?.Number ?? 1) == attempt
+            ? results.Take(200).ToArray() : [];
+
+        string FormatDetail(params string?[] parts)
+        {
+            var masked = MaskResultDetail(string.Join(" · ", parts.Where(value => !string.IsNullOrWhiteSpace(value))));
+            return masked[..Math.Min(masked.Length, 2000)];
+        }
     }
 }
