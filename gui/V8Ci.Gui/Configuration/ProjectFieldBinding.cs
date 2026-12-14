@@ -1,0 +1,150 @@
+using System.Text.Json.Nodes;
+using V8Ci.Gui.Security;
+
+namespace V8Ci.Gui.Configuration;
+
+public sealed record BoundField(string? Value, string? Variable, bool IsSecret, bool IsDefined);
+
+public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorkspace environment)
+{
+    private readonly ConfigurationForm form = new(documents, documents.ConfigurationPath, "orchestrator");
+
+    public BoundField Read(string profile, string key)
+    {
+        var path = KeyPath(key);
+        var raw = ReadRaw(profile, path);
+        var variable = Reference(raw);
+        var secret = FieldCatalog.IsSecret(key) || variable is not null && IsSecretVariable(variable);
+        if (variable is null)
+            return new(secret ? null : raw, null, secret, !secret && raw is not null);
+        var value = environment.ReadValue(variable) ?? Environment.GetEnvironmentVariable(variable);
+        return new(value, variable, secret, value is not null);
+    }
+
+    public void Bind(string profile, string key, string? variable)
+    {
+        var current = Read(profile, key);
+        if (variable is null)
+        {
+            if (current.IsSecret || !current.IsDefined)
+                throw new InvalidOperationException("Сначала задайте доступное значение поля. Для секрета нужна переменная.");
+            if (current.Variable is not null) Write(profile, KeyPath(key), current.Value!);
+            return;
+        }
+
+        if (!EnvDocument.ValidName(variable))
+            throw new ArgumentException("Некорректное имя переменной.", nameof(variable));
+        if (!FieldCatalog.IsSecret(key) && IsSecretVariable(variable))
+            throw new InvalidOperationException("Секретную переменную нельзя выбрать для открытого поля.");
+        Write(profile, KeyPath(key), "${" + variable + "}");
+    }
+
+    private bool IsSecretVariable(string variable)
+    {
+        if (environment.Current.Entries.Any(entry => entry.Kind == EnvValueKind.SecretReference &&
+                entry.Name.Equals(variable, StringComparison.OrdinalIgnoreCase)))
+            return true;
+        if (form.ReadValue([]) is not JsonObject root)
+            return false;
+        if (root["sonar"] is JsonObject sonar &&
+            variable.Equals(sonar["token_env"]?.ToString() ?? "SONAR_TOKEN", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return HasSecretReference(root, variable);
+    }
+
+    private static bool HasSecretReference(JsonNode? node, string variable, bool secret = false)
+    {
+        if (node is JsonObject mapping)
+            return mapping.Any(pair => HasSecretReference(pair.Value, variable, secret || FieldCatalog.IsSecret(pair.Key)));
+        if (node is JsonArray array)
+            return array.Any(value => HasSecretReference(value, variable, secret));
+        return secret && node is JsonValue scalar && scalar.TryGetValue<string>(out var text) &&
+            variable.Equals(Reference(text), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public void Edit(string profile, string key, string value)
+    {
+        var current = Read(profile, key);
+        var variable = current.Variable;
+        if (variable is null && current.IsSecret)
+        {
+            var yaml = form.Document.Draft;
+            do
+            {
+                variable = "V8CI_" + Guid.NewGuid().ToString("N")[..12].ToUpperInvariant();
+            } while (yaml.Contains(variable, StringComparison.OrdinalIgnoreCase)
+                || environment.ReadValue(variable) is not null
+                || Environment.GetEnvironmentVariable(variable) is not null);
+            Bind(profile, key, variable);
+        }
+        if (variable is not null)
+        {
+            environment.Set(variable,
+                value.Length == 0 ? EnvValueKind.Empty
+                    : current.IsSecret ? EnvValueKind.SecretReference
+                    : EnvValueKind.Value,
+                value);
+            return;
+        }
+        Write(profile, KeyPath(key), value);
+    }
+
+    private static string[] KeyPath(string key)
+    {
+        var path = key.Split('.');
+        return path[0] == "infobase" ? path : ["infobase", .. path];
+    }
+
+    private string? ReadRaw(string profile, string[] path)
+    {
+        var keys = profile.Length > 0 && form.ReadValue(["profiles", profile, path[0]]) is JsonObject
+            ? new[] { "profiles", profile }.Concat(path).ToArray()
+            : path;
+        return form.ReadValue(keys) is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+    }
+
+    private void Write(string profile, string[] path, string value)
+    {
+        if (profile.Length == 0)
+        {
+            form.SetValue(path, JsonValue.Create(value));
+            return;
+        }
+
+        var profilePath = new[] { "profiles", profile, path[0] };
+        if (form.ReadValue(profilePath) is null && form.ReadValue([path[0]]) is JsonObject inherited)
+        {
+            var parent = inherited;
+            foreach (var segment in path.Skip(1).SkipLast(1))
+            {
+                if (parent[segment] is not JsonObject child)
+                    parent[segment] = child = new JsonObject();
+                parent = child;
+            }
+            parent[path[^1]] = JsonValue.Create(value);
+            if (ContainsLiteralSecret(inherited))
+                throw new InvalidOperationException("Сначала замените открытый секрет в общих настройках ссылкой на переменную.");
+            form.SetValue(profilePath, inherited);
+            return;
+        }
+        form.SetValue([.. profilePath, ..path.Skip(1)], JsonValue.Create(value));
+    }
+
+    private static bool ContainsLiteralSecret(JsonNode? node, bool secret = false)
+    {
+        if (node is JsonObject mapping)
+            return mapping.Any(pair => ContainsLiteralSecret(pair.Value, secret || FieldCatalog.IsSecret(pair.Key)));
+        if (node is JsonArray array)
+            return array.Any(value => ContainsLiteralSecret(value, secret));
+        return secret && node is JsonValue scalar &&
+            (!scalar.TryGetValue<string>(out var text) || text.Length > 0 && Reference(text) is null);
+    }
+
+    private static string? Reference(string? value)
+    {
+        if (value is not { Length: > 3 } || !value.StartsWith("${", StringComparison.Ordinal) || value[^1] != '}')
+            return null;
+        var name = value[2..^1];
+        return EnvDocument.ValidName(name) ? name : null;
+    }
+}

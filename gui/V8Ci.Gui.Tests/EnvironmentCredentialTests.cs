@@ -73,3 +73,40 @@ public sealed class EnvironmentCredentialTests
         finally { Directory.Delete(root, true); }
     }
 }
+
+public sealed class ProjectFieldBindingTests
+{
+    [Fact]
+    public async Task BoundFieldsUpdateEnvironmentAndDetachOnlySelectedProfile()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8ci-binding-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            var config = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "version: 2\ninfobase: {type: server, server: '${Server1C}'}\nprofiles: {server: {}, server-single: {}}\npipelines: {}\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "workPath: work\n");
+            await File.WriteAllTextAsync(Path.Combine(root, ".env"), "Server1C=srv-1\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var workspace = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "outside"), CancellationToken.None);
+            var binding = new ProjectFieldBinding(documents, workspace);
+            Assert.Equal("srv-1", binding.Read("server", "server").Value);
+            binding.Edit("server", "server", "srv-2");
+            binding.Bind("server", "server", null);
+            binding.Edit("server", "server", "srv-3");
+            Assert.Equal("srv-2", binding.Read("server-single", "server").Value);
+            Assert.Equal("srv-3", binding.Read("server", "server").Value);
+            Assert.Equal("srv-2", workspace.ReadValue("Server1C"));
+            binding.Bind("server", "server", "CI_ONLY");
+            Assert.False(binding.Read("server", "server").IsDefined);
+            Assert.Throws<InvalidOperationException>(() => binding.Bind("server", "server", null));
+            binding.Edit("server", "password", "password-canary");
+            var password = binding.Read("server", "password");
+            Assert.True(password.IsSecret);
+            Assert.Equal("password-canary", workspace.ReadValue(password.Variable!));
+            Assert.DoesNotContain("password-canary", documents.Get(config).Draft);
+            Assert.Throws<InvalidOperationException>(() => binding.Bind("server", "password", null));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+}
