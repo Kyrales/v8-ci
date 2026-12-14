@@ -2561,3 +2561,38 @@ fn pipeline_forms() {
     assert_eq!(snapshot["version"].as_u64(), Some(1));
     assert_eq!(snapshot["pipelines"]["ci"].as_sequence().unwrap().len(), 2);
 }
+
+#[test]
+fn server_assignments() {
+    use serde_yaml::Value;
+    use v8_ci::config::{assignments, decode_pipeline};
+
+    let fixture = include_str!("fixtures/config/pipeline-blocks.yaml");
+    let source = fixture
+        .replace("id: unit, step: v8.test.yaxunit, needs: [prep]", "id: unit, step: v8.test.yaxunit, needs: [prep], database: demo_unit")
+        .replace("database: null", "database: demo_buy");
+    let decode = |yaml: &str| {
+        let doc: Value = serde_yaml::from_str(yaml).unwrap();
+        decode_pipeline(doc["pipelines"]["ci"].clone()).unwrap()
+    };
+    let pipeline = decode(&source);
+    let mut server = resolved("server.yaml").infobase;
+    let InfobaseConfig::Server(config) = &mut server else { unreachable!() };
+    config.databases.va = "legacy_first, legacy_second".into();
+    assert!(assignments(&pipeline, &resolved("minimal-file.yaml").infobase).unwrap().is_empty());
+    assert_eq!(assignments(&pipeline, &server).unwrap()["buy"], "demo_buy");
+    let duplicate = decode(&source.replace("database: demo_buy", "database: ' DEMO_SALES '"));
+    assert!(assignments(&duplicate, &server).is_err());
+    let mut legacy_second = decode(&source.replace("database: demo_buy", "legacy_va_index: 2"));
+    legacy_second.steps.retain(|step| !matches!(step, v8_ci::config::RawStepSpec::Extended(step) if step.id.as_deref() == Some("sales")));
+    assert_eq!(assignments(&legacy_second, &server).unwrap()["buy"], "legacy_second");
+
+    let InfobaseConfig::Server(config) = &mut server else { unreachable!() };
+    config.databases.va = "legacy_first".into();
+    assert!(assignments(&pipeline, &server).is_ok());
+    assert!(assignments(&legacy_second, &server).is_err());
+    for name in ["demo_prepare", "demo_syntax", "demo_unit", "demo_buy"] {
+        let cleared = decode(&source.replace(&format!("database: {name}"), "database: null"));
+        assert!(assignments(&cleared, &server).is_err());
+    }
+}

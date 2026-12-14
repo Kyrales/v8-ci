@@ -1621,6 +1621,8 @@ pub enum ConfigError {
     InvalidVaTags { field: &'static str, value: String },
     #[error("server database names must be nonempty and unique across prepare, yaxunit and VA")]
     InvalidDatabaseAssignments,
+    #[error("stage {stage}: {reason}")]
+    StepDatabaseAssignment { stage: String, reason: &'static str },
     #[error("pipeline {pipeline} has {groups} VA groups but databases.va has {databases} names")]
     VaDatabaseCount {
         pipeline: String,

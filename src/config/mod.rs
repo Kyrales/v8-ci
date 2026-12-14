@@ -1,3 +1,4 @@
+mod database_assignments;
 mod load;
 mod model;
 mod pipeline_definition;
@@ -6,6 +7,7 @@ mod sonar;
 mod structure;
 mod validate;
 
+pub use database_assignments::assignments;
 pub use load::load_config;
 pub use model::*;
 pub use pipeline_definition::{PipelineDefinition, decode_pipeline};
