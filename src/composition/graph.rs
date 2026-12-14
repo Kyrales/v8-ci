@@ -328,6 +328,11 @@ mod tests {
         runtime_lifecycle_form(false, false, false, true).await;
     }
 
+    #[tokio::test]
+    async fn expanded_graph_resumes_with_persisted_identifiers() {
+        runtime_lifecycle_form(true, false, false, true).await;
+    }
+
     async fn runtime_lifecycle_mode(resume: bool, syntax_infra: bool, legacy: bool) {
         runtime_lifecycle_form(resume, syntax_infra, legacy, false).await;
     }
@@ -363,7 +368,7 @@ mod tests {
         };
         let yaml = if expanded {
             format!(
-                "version: 2\nscheduling: {{max_parallel: 3}}\ninfobase: {{type: file, seed: '{}'}}\npipelines:\n  ci:\n    steps:\n      - {{id: prep, step: v8.prepare}}\n      - {{id: syntax, step: v8.syntax, needs: [prep]}}\n      - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}\n      - {{id: smoke, step: v8.test.va, block: checks, needs: [prep]}}\n      - {{id: report, step: report.publish, needs: [checks]}}\n      - {{id: finish, step: v8.cleanup}}\n",
+                "version: 2\nscheduling: {{max_parallel: 3}}\ninfobase: {{type: file, seed: '{}'}}\npipelines:\n  ci:\n    steps:\n      - {{id: prep, step: v8.prepare}}\n      - {{id: syntax, step: v8.syntax, needs: [prep]}}\n      - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}\n      - {{id: smoke, step: v8.test.va, block: checks, needs: [syntax]}}\n      - {{id: sales, step: v8.test.va, block: business, needs: [unit]}}\n      - {{id: report, step: report.publish, needs: [checks, business]}}\n      - {{id: finish, step: v8.cleanup}}\n",
                 seed.display(),
             )
         } else { yaml };
@@ -536,7 +541,7 @@ mod tests {
         .unwrap();
         if expanded {
             assert_eq!(result.exit_code(), crate::domain::AppExitCode::Success, "{:?}", result.outcomes());
-            for id in ["prep", "syntax", "unit", "smoke", "report", "finish", "v8.test.va.barrier.checks"] {
+            for id in ["prep", "syntax", "unit", "smoke", "sales", "report", "finish", "v8.test.va.barrier.checks", "v8.test.va.barrier.business"] {
                 assert!(matches!(result.outcome(&StepId::new(id)), Some(StepExecutionOutcome::Succeeded)), "{id}: {:?}", result.outcomes());
             }
             return;

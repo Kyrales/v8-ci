@@ -2076,6 +2076,15 @@ fn legacy_server_syntax_retry_releases_previous_consumer_lease() {
 
 #[test]
 fn public_run_composes_server_provider_with_rac_and_designer_ports() {
+    run_server_provider(false);
+}
+
+#[test]
+fn public_expanded_run_uses_explicit_server_assignments() {
+    run_server_provider(true);
+}
+
+fn run_server_provider(expanded: bool) {
     let (temp, config) = minimal_config();
     let runner = fake_runner(&temp, "success");
     let server_tool = fake_server_tool(&temp);
@@ -2088,6 +2097,15 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
         ),
     )
     .unwrap();
+    if expanded {
+        let mut yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&config).unwrap()).unwrap();
+        yaml["version"] = 2.into();
+        yaml["infobase"].as_mapping_mut().unwrap().remove("databases");
+        yaml["pipelines"]["ci"] = serde_yaml::from_str(
+            "steps:\n  - {id: prep, step: v8.prepare, database: ci_prepare}\n  - {id: unit, step: v8.test.yaxunit, needs: [prep], database: ci_yaxunit}\n  - {id: finish, step: v8.cleanup}",
+        ).unwrap();
+        fs::write(&config, serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    }
     let registry = temp.path().join("registry");
     fs::create_dir(&registry).unwrap();
     let policy = temp.path().join("policy.yaml");
@@ -2165,20 +2183,21 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
             .lines()
             .any(|call| call.contains("/RestoreIB") && !call.contains("/N"))
     );
-    let permission_code = trace
-        .lines()
-        .find(|call| call.contains("--sessions-deny=on"))
-        .and_then(|call| {
-            call.split_whitespace()
-                .find_map(|arg| arg.strip_prefix("--permission-code="))
-        })
-        .expect("RAC session barrier permission code");
-    assert!(
-        trace
-            .lines()
-            .filter(|call| call.contains("DESIGNER"))
-            .all(|call| call.contains(&format!("/UC {permission_code}")))
-    );
+    let permission_codes = trace.lines()
+        .filter(|call| call.contains("--sessions-deny=on"))
+        .filter_map(|call| call.split_whitespace().find_map(|arg| arg.strip_prefix("--permission-code=")))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!permission_codes.is_empty());
+    assert!(trace.lines().filter(|call| call.contains("DESIGNER")).all(|call| {
+        permission_codes.iter().any(|code| call.contains(&format!("/UC {code}")))
+    }));
+    if expanded {
+        assert!(trace.contains("DESIGNER /S 192.0.2.10\\ci_yaxunit"));
+        let run: serde_json::Value = serde_json::from_slice(
+            &fs::read(single_run_root(&temp).join("run.json")).unwrap(),
+        ).unwrap();
+        assert!(run["test_statistics"]["unit"].is_object());
+    }
     let run_record = fs::read_to_string(single_run_root(&temp).join("run.json")).unwrap();
     assert!(!run_record.contains("cluster-secret"));
     assert!(!run_record.contains("infobase-secret"));

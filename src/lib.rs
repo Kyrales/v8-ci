@@ -409,13 +409,6 @@ async fn run_cli_inner(
             .or(config.default_pipeline.as_deref()),
     );
     validate_static(&config).map_err(config_error)?;
-    if matches!(&cli.command, Command::Run { .. } | Command::Validate { .. })
-        && selected_pipeline.as_ref().or(config.default_pipeline.as_ref())
-            .map_or(!config.expanded_pipelines.is_empty(), |name| config.expanded_pipelines.contains_key(name))
-    {
-        return Err(AppError::Config("expanded pipeline execution is not available yet".into()));
-    }
-
     match cli.command {
         Command::Plan { pipeline, .. } => {
             let pipeline = resolve_pipeline(&config, Some(pipeline))?;
@@ -889,12 +882,9 @@ pub(crate) fn resolve_segment_config(
     boundary: &SegmentBoundary,
 ) -> Result<config::ResolvedConfig, AppError> {
     let scope = match boundary {
-        SegmentBoundary::Through(target) => {
-            let kind = config::StepKind::from_identity(target)
-                .ok_or_else(|| AppError::Config(format!("unknown segment frontier {target}")))?;
-            resolution_scope_through(kind)
-        }
-        SegmentBoundary::Before(_) => {
+        SegmentBoundary::Through(target) if config::StepKind::from_identity(target).is_some() =>
+            resolution_scope_through(config::StepKind::from_identity(target).expect("canonical frontier")),
+        SegmentBoundary::Before(_) | SegmentBoundary::Through(_) => {
             // Select the prefix without resolving credentials for later publications.
             let structural = config::resolve_config_for_segment(
                 raw.clone(),
@@ -1165,8 +1155,8 @@ async fn execute_managed_prefix(
     sonar_options: Option<executor::DockerExecutionOptions>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<scheduler::RunSummary, AppError> {
-    if plan.execution().expanded {
-        return Err(AppError::Config("expanded pipeline execution is not available yet".into()));
+    if plan.execution().expanded && matches!(config.infobase, config::InfobaseConfig::Server(_)) {
+        return Err(AppError::Config("expanded server pipeline execution is not available yet".into()));
     }
     if let Some(bytes) = config.syntax.exception_bytes() {
         store

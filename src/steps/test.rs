@@ -174,10 +174,14 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             }
         };
         if request.step == TestStep::Vanessa {
-            let step = self.log.as_ref().map_or_else(
-                || if matches!(request.id, "va" | "v8-test-va") { "v8.test.va" } else { request.id },
-                |log| log.stage_id.as_str(),
-            );
+            let default_step = if matches!(request.id, "va" | "v8-test-va") {
+                "v8.test.va"
+            } else {
+                request.id
+            };
+            let step = self.log.as_ref()
+                .filter(|log| store.with(|store| store.has_stage(&log.stage_id)))
+                .map_or(default_step, |log| log.stage_id.as_str());
             let database = match &materialized {
                 PreparedInfobase::File(file) => file
                     .database()

@@ -1015,6 +1015,10 @@ impl RunStore {
         self.redactions.clone()
     }
 
+    pub(crate) fn has_stage(&self, id: &str) -> bool {
+        self.record.states.contains_key(id)
+    }
+
     pub fn state_snapshot(&self) -> BTreeMap<StepId, StepState> {
         self.record
             .states
