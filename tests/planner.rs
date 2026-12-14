@@ -1696,6 +1696,14 @@ fn expanded_executable_plan_keeps_catalog_ids() {
     let plan = Planner::build(&config, "ci").unwrap();
     assert!(plan.node(&StepId::new("prep")).is_some());
     assert!(plan.node(&StepId::new("v8.test.va.barrier.business")).is_some());
+    let catalog = Planner::catalog_for_plan(&plan);
+    let select = v8_ci::domain::StageSelection {
+        ids: ["prep", "syntax", "smoke"].into_iter().map(StepId::new).collect(),
+    };
+    let subset = Planner::select(&plan, &select).unwrap();
+    assert!(subset.node(&StepId::new("v8.test.va.barrier.basic")).is_some());
+    assert!(subset.node(&StepId::new("v8.test.va.barrier.business")).is_none());
+    assert!(catalog.nodes.iter().any(|entry| entry.id == StepId::new("report")));
     let encoded = serde_json::to_vec(&ExecutablePlanSnapshot::from_plan(&plan)).unwrap();
     let restored = ExecutablePlanSnapshot::decode_strict(&encoded).unwrap().into_plan().unwrap();
     assert_eq!(serde_json::to_value(restored).unwrap(), serde_json::to_value(plan).unwrap());
