@@ -500,6 +500,7 @@ pub struct EffectiveConfigBuilder {
     retained_junit: bool,
     temporary_release: bool,
     modern: bool,
+    local_windows_edt_roots: Option<Vec<PathBuf>>,
 }
 
 impl EffectiveConfigBuilder {
@@ -523,6 +524,7 @@ impl EffectiveConfigBuilder {
             retained_junit: false,
             temporary_release: false,
             modern: false,
+            local_windows_edt_roots: None,
         }
     }
 
@@ -728,12 +730,49 @@ impl EffectiveConfigBuilder {
         ] {
             map_paths(&mut config, path, primary_dir, &mut mapper)?;
         }
-        map_optional_path(
-            &mut config,
-            &["tools", "edt_cli", "path"],
-            primary_dir,
-            &mut mapper,
-        )?;
+        let needs_edt = config.get("format").and_then(Value::as_str) == Some("EDT")
+            || config.get("tools").and_then(|tools| tools.get("client_mcp"))
+                .and_then(|mcp| mcp.get("extension")).and_then(|extension| extension.get("source"))
+                .and_then(|source| source.get("format")).and_then(Value::as_str) == Some("EDT");
+        if let Some(roots) = self.local_windows_edt_roots.as_ref().filter(|_| needs_edt) {
+            if let Some(value) = config.get_mut("tools").and_then(|tools| tools.get_mut("edt_cli"))
+                .and_then(|edt| edt.get_mut("path"))
+                && let Some(path) = value.as_str().map(Path::new)
+                && (path.is_absolute() || path.components().count() > 1)
+            {
+                // EDT is an installed tool on a local executor, not a project file to mount.
+                let path = primary_dir.join(path);
+                let resolved = path.canonicalize().map_err(|error| EffectiveConfigError::EdtPath {
+                    path: path.clone(),
+                    reason: error.to_string(),
+                })?;
+                if mapper(&path).is_none() {
+                    let candidates = if resolved.is_dir() {
+                        vec![resolved.join("bin/1cedtcli.exe"), resolved.join("1cedtcli.exe")]
+                    } else {
+                        vec![resolved]
+                    };
+                    let launcher = candidates.into_iter().filter_map(|path| path.canonicalize().ok())
+                        .find(|path| path.is_file() && path.file_name().and_then(|name| name.to_str())
+                            .is_some_and(|name| name.eq_ignore_ascii_case("1cedtcli.exe"))
+                            && roots.iter().any(|root| path.starts_with(root)))
+                        .ok_or_else(|| EffectiveConfigError::EdtPath {
+                            path: path.clone(),
+                            reason: "1cedtcli.exe is not in a Windows EDT installation directory or on the host PATH".into(),
+                        })?;
+                    *value = serde_yaml::to_value(launcher)?;
+                } else {
+                    *value = serde_yaml::to_value(path)?;
+                }
+            }
+        } else {
+            map_optional_path(
+                &mut config,
+                &["tools", "edt_cli", "path"],
+                primary_dir,
+                &mut mapper,
+            )?;
+        }
 
         let report_work = self.retained_junit.then(|| {
             private.join(format!("runner-test-{}", uuid::Uuid::new_v4()))
@@ -1002,8 +1041,25 @@ chmod -R u+rwX -- "$dest"
             ExecutorContext::Local(_) => self,
         };
         builder.modern = executor.uses_modern_runner();
+        if cfg!(windows) && matches!(executor, ExecutorContext::Local(_)) {
+            builder.local_windows_edt_roots = Some(windows_edt_roots());
+        }
         builder.build_with_mapper(|path| executor.map_path(path).ok())
     }
+}
+
+fn windows_edt_roots() -> Vec<PathBuf> {
+    let installed = [
+        ("ProgramFiles", r"1C\1CE"),
+        ("ProgramFiles(x86)", r"1C\1CE"),
+        ("LOCALAPPDATA", r"1C\1cedtstart\installations"),
+    ]
+    .into_iter()
+    .filter_map(|(variable, directory)| {
+        PathBuf::from(std::env::var_os(variable)?).join(directory).canonicalize().ok()
+    });
+    let on_path = crate::process::resolve_executable(Path::new("1cedtcli.exe")).ok();
+    installed.chain(on_path).collect()
 }
 
 pub struct EffectiveConfigGuard {
@@ -1024,6 +1080,60 @@ struct SourceCopy {
 #[cfg(test)]
 mod writable_source_tests {
     use super::*;
+
+    #[test]
+    fn local_windows_edt_keeps_explicit_path_outside_project() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let project = root.join("project");
+        let tools = root.join("EDT 2026.2");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&tools).unwrap();
+        let launcher = tools.join("1cedtcli.exe");
+        fs::write(&launcher, b"fixture").unwrap();
+        let primary = project.join("v8project.yaml");
+        fs::write(&primary, "format: EDT\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\n").unwrap();
+        let stage = project.join("step");
+        let build = |value: &str, windows_local: bool| {
+            fs::write(
+                project.join("v8project.local.yaml"),
+                format!("tools: {{edt_cli: {{path: '{value}'}}}}\n"),
+            ).unwrap();
+            let mut builder = EffectiveConfigBuilder::for_step(&primary, &stage, AssignedInfobase::File {
+                database: stage.join("db/1Cv8.1CD"),
+            });
+            builder.local_windows_edt_roots = windows_local.then(|| vec![tools.canonicalize().unwrap()]);
+            builder.build_with_mapper(|path| {
+                crate::executor::canonical(path).ok().filter(|resolved| resolved.starts_with(project.canonicalize().unwrap()))
+                    .and_then(|_| Utf8PathBuf::from_path_buf(path.to_path_buf()).ok())
+            })
+        };
+        let edt_cli = |guard: &EffectiveConfigGuard| {
+            let mut effective: Value = serde_yaml::from_slice(&fs::read(guard.path()).unwrap()).unwrap();
+            let overlay = serde_yaml::from_slice(
+                &fs::read(guard.path().with_file_name("v8project.local.yaml")).unwrap(),
+            ).unwrap();
+            merge(&mut effective, overlay);
+            effective["tools"]["edt_cli"]["path"].clone()
+        };
+        let guard = build("../EDT 2026.2/1cedtcli.exe", true).unwrap();
+        assert_eq!(Path::new(edt_cli(&guard).as_str().unwrap()).canonicalize().unwrap(), launcher.canonicalize().unwrap());
+        drop(guard);
+        assert!(build("../EDT 2026.2/missing.exe", true).err().unwrap().to_string().contains("missing.exe"));
+        let guard = build("2026.2", true).unwrap();
+        assert_eq!(edt_cli(&guard).as_str(), Some("2026.2"));
+        drop(guard);
+        let guard = build(launcher.to_str().unwrap(), false).unwrap();
+        assert!(edt_cli(&guard).is_null());
+        drop(guard);
+        let untrusted = root.join("other");
+        fs::create_dir(&untrusted).unwrap();
+        fs::write(untrusted.join("1cedtcli.exe"), b"fixture").unwrap();
+        assert!(build("../other/1cedtcli.exe", true).is_err());
+        fs::write(&primary, "format: DESIGNER\nsource-set: [{name: main, type: CONFIGURATION, path: src}]\n").unwrap();
+        let guard = build("../EDT 2026.2/missing.exe", true).unwrap();
+        assert!(edt_cli(&guard).is_null());
+    }
 
     #[test]
     fn temporary_release_overrides_both_project_layers_without_retaining_credentials() {
@@ -1280,6 +1390,8 @@ pub enum EffectiveConfigError {
     MissingParent,
     #[error("effective config path cannot be mapped: {path}")]
     Unmappable { path: PathBuf },
+    #[error("tools.edt_cli.path is not accessible: {path}: {reason}")]
+    EdtPath { path: PathBuf, reason: String },
     #[error("file infobase path has no parent directory: {path}")]
     InvalidFileDatabase { path: PathBuf },
     #[error("effective config must contain a mapping at {path}")]
