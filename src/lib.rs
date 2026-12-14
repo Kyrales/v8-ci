@@ -1173,6 +1173,8 @@ async fn execute_managed_prefix(
             .freeze_syntax_exceptions(bytes)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
     }
+    let effective = config.for_plan(plan);
+    let config = effective.as_ref();
     let resources = composition::server_resources(config, plan);
     if !resources.is_empty() {
         store
@@ -2370,6 +2372,8 @@ async fn run_pipeline(
     }
     let plan =
         Planner::build(config, pipeline).map_err(|error| AppError::Config(error.to_string()))?;
+    let effective = config.for_plan(&plan);
+    let config = effective.as_ref();
     let build_root = config_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))

@@ -1140,6 +1140,7 @@ impl Debug for RedactionSet {
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
     pub(crate) runtime_requires_runner: bool,
+    pub(crate) assignments_from_plan: bool,
     pub sonar: Option<super::SonarConfig>,
     pub execution_scope: Option<ExecutionScope>,
     pub syntax: SyntaxConfig,
@@ -1205,6 +1206,21 @@ pub struct CleanupConfig {
 }
 
 impl ResolvedConfig {
+    pub(crate) fn for_plan<'a>(&'a self, plan: &crate::domain::Plan) -> std::borrow::Cow<'a, Self> {
+        if matches!(self.infobase, InfobaseConfig::Server(_))
+            && let Some(assignments) = super::databases_for_plan(plan)
+        {
+            let mut config = self.clone();
+            let InfobaseConfig::Server(server) = &mut config.infobase else {
+                unreachable!("server profile checked above");
+            };
+            server.databases = assignments;
+            config.assignments_from_plan = true;
+            return std::borrow::Cow::Owned(config);
+        }
+        std::borrow::Cow::Borrowed(self)
+    }
+
     pub fn requires_runner(&self) -> bool {
         self.execution_scope
             .as_ref()

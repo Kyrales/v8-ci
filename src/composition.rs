@@ -266,6 +266,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                             host: host_name(),
                         },
                         operations,
+                        config.assignments_from_plan,
                     )
                     .map_err(|error| CompositionError::Server(error.to_string()))?,
                 )

@@ -453,6 +453,7 @@ fn resolve_config_with_scope(
         .or(raw.default_pipeline);
     Ok(ResolvedConfig {
         runtime_requires_runner: uses_infobase,
+        assignments_from_plan: false,
         sonar,
         execution_scope: scope,
         syntax: raw.syntax,
@@ -1878,7 +1879,18 @@ pub async fn validate_runtime(
             .or(config.default_pipeline.as_deref())
             .filter(|name| config.expanded_pipelines.contains_key(*name));
         let plan;
-        let references = if let Some(name) = expanded {
+        let references = if config.assignments_from_plan {
+            [
+                Some(server.databases.prepare.trim()),
+                server.databases.syntax.as_deref(),
+                Some(server.databases.yaxunit.trim()),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(server.databases.va_names())
+            .filter(|reference| !reference.is_empty())
+            .collect()
+        } else if let Some(name) = expanded {
             plan = crate::planner::Planner::build(config, name).map_err(|error| ConfigError::InvalidGraphInput {
                 step: name.to_owned(), required: error.to_string(),
             })?;

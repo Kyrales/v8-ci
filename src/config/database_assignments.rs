@@ -45,7 +45,9 @@ pub(super) fn assign_server(
             Presence::Missing => fallback,
         }
         .map(str::trim)
-        .filter(|name| !name.is_empty() && !name.contains([';', ',']) && !name.chars().any(char::is_control))
+        .filter(|name| {
+            !name.is_empty() && !name.contains([';', ',']) && !name.chars().any(char::is_control)
+        })
         .ok_or_else(|| ConfigError::StepDatabaseAssignment {
             stage: stage.to_owned(),
             reason: "database is missing for the selected profile",
@@ -59,4 +61,60 @@ pub(super) fn assign_server(
         resolved.insert(stage.to_owned(), name.to_owned());
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod selected_assignment_tests {
+    use super::*;
+    use crate::domain::{Plan, PlanExecution, PlanNode, StepId, StepOrdinal, StepPayload};
+
+    #[test]
+    fn expanded_plan_uses_only_bound_database_references() {
+        let prepare = PlanNode::new(
+            StepId::new("prep"),
+            StepOrdinal::new(0),
+            StepPayload::BuiltIn {
+                kind: StepKind::Prepare,
+                timeout: None,
+                retry: 0,
+            },
+            vec![],
+        )
+        .with_database_reference(Some("release_db".into()));
+        let plan = Plan::try_new_with_execution(
+            vec![prepare],
+            PlanExecution {
+                mode: super::super::PipelineExecutionMode::Graph,
+                max_parallel: 1,
+                expanded: true,
+            },
+        )
+        .unwrap();
+        let assigned = databases_for_plan(&plan).unwrap();
+        assert_eq!(assigned.prepare, "release_db");
+        assert!(assigned.yaxunit.is_empty());
+        assert!(assigned.va.is_empty());
+    }
+}
+
+pub(crate) fn databases_for_plan(plan: &crate::domain::Plan) -> Option<super::DatabaseAssignments> {
+    if !plan.execution().expanded {
+        return None;
+    }
+    let mut assignments = super::DatabaseAssignments::default();
+    let mut vanessa = Vec::new();
+    for node in plan.nodes() {
+        let Some(reference) = node.database_reference() else {
+            continue;
+        };
+        match node.payload().built_in_kind() {
+            Some(StepKind::Prepare) => assignments.prepare = reference.to_owned(),
+            Some(StepKind::Syntax) => assignments.syntax = Some(reference.to_owned()),
+            Some(StepKind::Yaxunit) => assignments.yaxunit = reference.to_owned(),
+            Some(StepKind::Va) => vanessa.push(reference),
+            _ => {}
+        }
+    }
+    assignments.va = vanessa.join(",");
+    Some(assignments)
 }

@@ -290,6 +290,7 @@ pub struct ServerProvider<'operations> {
     config: ServerProviderConfig,
     operations: Arc<dyn ServerOperations + 'operations>,
     lease_operations: Option<Arc<dyn ServerOperations>>,
+    assignments_from_plan: bool,
 }
 
 impl ServerProvider<'static> {
@@ -297,7 +298,7 @@ impl ServerProvider<'static> {
         config: ServerProviderConfig,
         operations: Arc<dyn ServerOperations>,
     ) -> Result<Self, ServerProviderError> {
-        Self::construct(config, operations.clone(), Some(operations))
+        Self::construct(config, operations.clone(), Some(operations), false)
     }
 }
 
@@ -305,16 +306,18 @@ impl<'operations> ServerProvider<'operations> {
     pub fn new_borrowed(
         config: ServerProviderConfig,
         operations: Arc<dyn ServerOperations + 'operations>,
+        assignments_from_plan: bool,
     ) -> Result<Self, ServerProviderError> {
-        Self::construct(config, operations, None)
+        Self::construct(config, operations, None, assignments_from_plan)
     }
 
     fn construct(
         mut config: ServerProviderConfig,
         operations: Arc<dyn ServerOperations + 'operations>,
         lease_operations: Option<Arc<dyn ServerOperations>>,
+        assignments_from_plan: bool,
     ) -> Result<Self, ServerProviderError> {
-        validate(&config)?;
+        validate(&config, assignments_from_plan)?;
         config.cluster_endpoint =
             DatabaseLockKey::new(&config.cluster_endpoint, &config.assignments.prepare)?
                 .normalized_endpoint()
@@ -326,11 +329,12 @@ impl<'operations> ServerProvider<'operations> {
             config,
             operations,
             lease_operations,
+            assignments_from_plan,
         })
     }
 
     pub fn validate(&self) -> Result<(), ServerProviderError> {
-        validate(&self.config)
+        validate(&self.config, self.assignments_from_plan)
     }
 
     pub async fn restore_prepare(
@@ -1119,7 +1123,7 @@ fn combine_session_barrier(
     }
 }
 
-fn validate(config: &ServerProviderConfig) -> Result<(), ServerProviderError> {
+fn validate(config: &ServerProviderConfig, assignments_from_plan: bool) -> Result<(), ServerProviderError> {
     let names = [
         config.assignments.prepare.trim(),
         config.assignments.yaxunit.trim(),
@@ -1127,11 +1131,17 @@ fn validate(config: &ServerProviderConfig) -> Result<(), ServerProviderError> {
     .into_iter()
     .chain(config.assignments.va_names())
     .collect::<Vec<_>>();
-    if names.iter().any(|name| name.is_empty()) {
-        return Err(ServerProviderError::InvalidAssignment);
-    }
-    if config.assignments.validate_names().is_err() {
-        return Err(ServerProviderError::AssignmentCollision);
+    if assignments_from_plan {
+        if config.assignments.prepare.trim().is_empty() {
+            return Err(ServerProviderError::InvalidAssignment);
+        }
+    } else {
+        if names.iter().any(|name| name.is_empty()) {
+            return Err(ServerProviderError::InvalidAssignment);
+        }
+        if config.assignments.validate_names().is_err() {
+            return Err(ServerProviderError::AssignmentCollision);
+        }
     }
     DatabaseLockKey::new(&config.cluster_endpoint, &config.assignments.prepare)?;
     if config.locks.timeout.is_zero() {
