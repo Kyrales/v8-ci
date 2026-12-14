@@ -115,7 +115,7 @@ pub struct RawConfigV2 {
     pub profiles: BTreeMap<String, RawProfileConfig>,
     #[serde(default)]
     pub prepare: RawPrepareConfig,
-    pub pipelines: BTreeMap<String, Vec<RawStepSpec>>,
+    pub pipelines: BTreeMap<String, super::PipelineDefinition>,
     #[serde(default)]
     pub report: RawReportConfig,
     #[serde(default)]
@@ -147,9 +147,13 @@ impl<'de> Deserialize<'de> for RawConfig {
             .map_err(D::Error::custom)?
             .version;
         match version {
-            1 => serde_json::from_value(value)
-                .map(Self::V1)
-                .map_err(D::Error::custom),
+            1 => {
+                let config: RawConfigV1 = serde_json::from_value(value).map_err(D::Error::custom)?;
+                for steps in config.pipelines.values() {
+                    super::pipeline_definition::validate_legacy_steps(steps).map_err(D::Error::custom)?;
+                }
+                Ok(Self::V1(config))
+            }
             2 => serde_json::from_value(value)
                 .map(Self::V2)
                 .map_err(D::Error::custom),
@@ -184,7 +188,7 @@ pub(crate) struct NormalizedRawConfig {
     pub infobase: Option<RawInfobaseConfig>,
     pub profiles: BTreeMap<String, RawProfileConfig>,
     pub prepare: RawPrepareConfig,
-    pub pipelines: BTreeMap<String, Vec<RawStepSpec>>,
+    pub pipelines: BTreeMap<String, super::PipelineDefinition>,
     pub allure: Option<RawAllureConfig>,
     pub gitflic: Option<RawGitFlicConfig>,
     pub gitlab: Option<RawGitLabConfig>,
@@ -230,7 +234,7 @@ impl RawConfig {
                 infobase: config.infobase,
                 profiles: config.profiles,
                 prepare: config.prepare,
-                pipelines: config.pipelines,
+                pipelines: config.pipelines.into_iter().map(|(name, steps)| (name, steps.into())).collect(),
                 allure: config.allure,
                 gitflic: config.gitflic,
                 gitlab: None,
@@ -582,6 +586,14 @@ impl<T: Serialize> Serialize for Presence<T> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExtendedStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub database: Presence<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_va_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
     pub needs: Presence<Vec<String>>,
     pub step: String,

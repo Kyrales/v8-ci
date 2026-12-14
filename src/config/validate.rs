@@ -150,7 +150,7 @@ fn resolve_config_with_scope(
             })
             .is_some_and(|steps| {
                 let mut has_builder = false;
-                for step in steps {
+                for step in &steps.steps {
                     let name = match step {
                         RawStepSpec::Short(name) => name.as_str(),
                         RawStepSpec::Extended(step) => step.step.as_str(),
@@ -169,7 +169,7 @@ fn resolve_config_with_scope(
         raw.pipelines
             .iter()
             .filter(|(name, _)| selected_pipeline.is_none_or(|selected| selected == name.as_str()))
-            .flat_map(|(_, steps)| steps.iter())
+            .flat_map(|(_, definition)| definition.steps.iter())
             .filter_map(|step| {
                 let identity = match step {
                     RawStepSpec::Short(name) => name.as_str(),
@@ -259,7 +259,11 @@ fn resolve_config_with_scope(
         .pipelines
         .iter()
         .filter(|(name, _)| scope.as_ref().is_none_or(|scope| *name == &scope.pipeline))
-        .map(|(name, steps)| {
+        .map(|(name, definition)| {
+            if definition.expanded {
+                return Err(ConfigError::Yaml { message: format!("pipeline {name}: expanded pipelines are not executable yet") });
+            }
+            let steps = &definition.steps;
             if let Some(scope) = &scope {
                 let mut selected_steps = Vec::new();
                 for (position, step) in steps.iter().enumerate() {

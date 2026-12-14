@@ -126,7 +126,7 @@ impl RawConfig {
             )],
         )?;
         snapshot.syntax_exceptions = syntax_exceptions;
-        if config.pipelines[&snapshot.selected_pipeline]
+        if config.pipelines[&snapshot.selected_pipeline].steps
             .iter()
             .any(|step| match step {
                 super::RawStepSpec::Short(name) => name == "v8.syntax",

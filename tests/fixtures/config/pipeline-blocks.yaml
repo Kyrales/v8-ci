@@ -1,0 +1,13 @@
+version: 2
+pipelines:
+  ci:
+    description: Проверки перед слиянием
+    steps:
+      - {id: prep, step: v8.prepare, database: demo_prepare}
+      - {id: syntax, step: v8.syntax, needs: [prep], database: demo_syntax}
+      - {id: unit, step: v8.test.yaxunit, needs: [prep]}
+      - {id: smoke, step: v8.test.va, block: basic, needs: [syntax], tag: Дымовые, database: demo_smoke}
+      - {id: sales, step: v8.test.va, block: business, needs: [unit], tag: Продажи, database: demo_sales}
+      - {id: buy, step: v8.test.va, block: business, needs: [unit], tag: Закупки, database: null}
+      - {id: report, step: report.publish, needs: [basic, business]}
+      - {id: cleanup, step: v8.cleanup}

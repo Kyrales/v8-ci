@@ -2527,3 +2527,37 @@ fn gitlab_tls_flag_reaches_resolved_provider_without_affecting_gitflic() {
             .insecure_skip_tls_verify
     );
 }
+
+#[test]
+fn pipeline_forms() {
+    use serde_yaml::Value;
+    use v8_ci::config::{RawConfig, decode_pipeline};
+
+    let fixture = include_str!("fixtures/config/pipeline-blocks.yaml");
+    let source: Value = serde_yaml::from_str(fixture).unwrap();
+    let legacy_source: Value = serde_yaml::from_str("# comment\n[v8.prepare, v8.cleanup]").unwrap();
+    let legacy = decode_pipeline(legacy_source.clone()).unwrap();
+    assert_eq!(legacy.steps.len(), 2);
+    assert_eq!(legacy.description, None);
+    assert_eq!(serde_yaml::to_value(legacy).unwrap(), legacy_source);
+
+    let rich = decode_pipeline(source["pipelines"]["ci"].clone()).unwrap();
+    assert_eq!(rich.steps.len(), 8);
+    assert_eq!(rich.description.as_deref(), Some("Проверки перед слиянием"));
+    let encoded = serde_yaml::to_value(rich).unwrap();
+    assert!(encoded["steps"][2].get("database").is_none());
+    assert_eq!(encoded["steps"][5]["database"], Value::Null);
+    assert_eq!(encoded["steps"][4]["database"].as_str(), Some("demo_sales"));
+    assert!(serde_yaml::from_str::<RawConfig>(fixture).is_ok());
+    assert!(serde_yaml::from_str::<RawConfig>(&fixture.replace("version: 2", "version: 1")).is_err());
+    let invalid = fixture.replace("id: buy", "id: sales");
+    assert!(serde_yaml::from_str::<RawConfig>(&invalid).is_err());
+    let invalid = fixture.replace("database: null", "database: null, legacy_va_index: 2");
+    assert!(serde_yaml::from_str::<RawConfig>(&invalid).is_err());
+
+    let old = "version: 1\npipelines: {ci: [v8.prepare, v8.cleanup]}";
+    let old: RawConfig = serde_yaml::from_str(old).unwrap();
+    let snapshot = serde_yaml::to_value(old).unwrap();
+    assert_eq!(snapshot["version"].as_u64(), Some(1));
+    assert_eq!(snapshot["pipelines"]["ci"].as_sequence().unwrap().len(), 2);
+}

@@ -56,7 +56,11 @@ pub fn validate_structure(
         _ => None,
     };
     let mut selected = None;
-    for (name, steps) in &raw.pipelines {
+    for (name, pipeline_definition) in &raw.pipelines {
+        let steps = &pipeline_definition.steps;
+        if pipeline_definition.expanded {
+            return Err(ConfigError::Yaml { message: format!("pipeline {name}: expanded pipelines are not executable yet") });
+        }
         let definition = super::validate::parse_pipeline(steps, |spec| {
             if let Some(timeout) = &spec.timeout {
                 super::validate::parse_duration(timeout)?;

@@ -1,5 +1,6 @@
 mod load;
 mod model;
+mod pipeline_definition;
 mod snapshot;
 mod sonar;
 mod structure;
@@ -7,6 +8,7 @@ mod validate;
 
 pub use load::load_config;
 pub use model::*;
+pub use pipeline_definition::{PipelineDefinition, decode_pipeline};
 pub use snapshot::*;
 pub use sonar::*;
 pub use structure::{PipelineStructure, validate_structure};
