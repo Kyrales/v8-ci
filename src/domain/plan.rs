@@ -762,10 +762,34 @@ impl Plan {
         }
     }
 
+    fn resolve_boundary(&self, target: &StepId, include_legacy_va_barrier: bool) -> Option<&PlanNode> {
+        if let Some(node) = self.node(target) {
+            return node.va_group.is_none().then_some(node);
+        }
+        if !self.execution.expanded {
+            return (include_legacy_va_barrier && target.as_str() == "v8.test.va")
+                .then(|| self.node(&StepId::new("v8.test.va.barrier")))
+                .flatten();
+        }
+        let block = StepId::new(format!("v8.test.va.barrier.{}", target.as_str()));
+        if let Some(node) = self.node(&block) {
+            return Some(node);
+        }
+        let kind = StepKind::from_identity(target.as_str())?;
+        let mut candidates = self.nodes.iter().filter(|node| {
+            if kind == StepKind::Va {
+                matches!(node.payload, StepPayload::VaBarrier)
+            } else {
+                node.payload.built_in_kind() == Some(kind)
+            }
+        });
+        let result = candidates.next()?;
+        candidates.next().is_none().then_some(result)
+    }
+
     pub fn prefix_before(&self, target: &StepId) -> Result<PlanPrefix<'_>, PlannerError> {
         let boundary = self
-            .node(target)
-            .filter(|node| node.va_group.is_none())
+            .resolve_boundary(target, false)
             .ok_or_else(|| PlannerError::UnknownTarget {
                 target: target.clone(),
             })?;
@@ -797,21 +821,9 @@ impl Plan {
     }
 
     pub fn prefix_through(&self, target: &StepId) -> Result<PlanPrefix<'_>, PlannerError> {
-        let target_node = self
-            .node(target)
-            .or_else(|| {
-                (target.as_str() == "v8.test.va")
-                    .then(|| self.node(&StepId::new("v8.test.va.barrier")))
-                    .flatten()
-            })
-            .ok_or_else(|| PlannerError::UnknownTarget {
-                target: target.clone(),
-            })?;
-        if target_node.va_group.is_some() {
-            return Err(PlannerError::UnknownTarget {
-                target: target.clone(),
-            });
-        }
+        let target_node = self.resolve_boundary(target, true).ok_or_else(|| PlannerError::UnknownTarget {
+            target: target.clone(),
+        })?;
         let mut closure = BTreeSet::from([target_node.id.clone()]);
         if self.execution.mode == PipelineExecutionMode::Graph {
             loop {

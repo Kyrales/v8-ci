@@ -1696,6 +1696,10 @@ fn expanded_executable_plan_keeps_catalog_ids() {
     let plan = Planner::build(&config, "ci").unwrap();
     assert!(plan.node(&StepId::new("prep")).is_some());
     assert!(plan.node(&StepId::new("v8.test.va.barrier.business")).is_some());
+    assert_eq!(plan.prefix_through(&StepId::new("v8.cleanup")).unwrap().target.as_str(), "cleanup");
+    assert_eq!(plan.prefix_through(&StepId::new("basic")).unwrap().target.as_str(), "v8.test.va.barrier.basic");
+    assert!(matches!(plan.prefix_through(&StepId::new("v8.test.va")), Err(PlannerError::UnknownTarget { .. })));
+    assert!(plan.prefix_through(&StepId::new("smoke")).is_err());
     let catalog = Planner::catalog_for_plan(&plan);
     let select = v8_ci::domain::StageSelection {
         ids: ["prep", "syntax", "smoke"].into_iter().map(StepId::new).collect(),
