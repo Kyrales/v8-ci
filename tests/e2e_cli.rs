@@ -2127,7 +2127,7 @@ fn run_server_provider(expanded: bool) {
     .unwrap();
     Command::cargo_bin("v8-ci")
         .unwrap()
-        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RUNNER", &runner)
         .env("V8_CI_RAC", &server_tool)
         .env("V8_CI_DESIGNER", &server_tool)
         .env("IB_PASSWORD", "infobase-secret")
@@ -2197,6 +2197,53 @@ fn run_server_provider(expanded: bool) {
             &fs::read(single_run_root(&temp).join("run.json")).unwrap(),
         ).unwrap();
         assert!(run["test_statistics"]["unit"].is_object());
+    }
+    if expanded {
+        for directory in ["state", "exports", "tools", "durable-locks"] {
+            fs::create_dir(temp.path().join(directory)).unwrap();
+        }
+        let binary = temp.path().join("tools").join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
+        fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
+        let text = fs::read_to_string(&policy).unwrap();
+        fs::write(&policy, format!("{text}continuation:\n  managed_state_roots: {{default: state}}\n  ci_export_roots: [exports]\n  durable_lock_root: durable-locks\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: [tools]\n")).unwrap();
+        let context = temp.path().join("context.json");
+        fs::write(&context, r#"{"provider":"gitlab","project":"https://gitlab.example/group/project","pipeline_id":"42","commit_sha":"0123456789abcdef","ref_name":"main","ref_kind":"branch"}"#).unwrap();
+        let export = temp.path().join("exports/first");
+        let managed = Command::new(&binary)
+            .current_dir(temp.path())
+            .env("V8_CI_RUNNER", &runner)
+            .env("V8_CI_RAC", &server_tool)
+            .env("V8_CI_DESIGNER", &server_tool)
+            .env("IB_PASSWORD", "infobase-secret")
+            .env("PG_PASSWORD", "secret")
+            .env("CLUSTER_PASSWORD", "cluster-secret")
+            .arg("--config").arg(&config)
+            .arg("--policy").arg(&policy)
+            .args(["run", "ci", "--through", "unit", "--context"])
+            .arg(&context).arg("--handoff-out").arg(&export)
+            .output().unwrap();
+        let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(run).unwrap()).unwrap();
+        assert!(managed.status.success(), "{} {:?}", String::from_utf8_lossy(&managed.stderr), record["attempt_history"]);
+        assert!(export.is_dir());
+        Command::new(&binary)
+            .current_dir(temp.path())
+            .env("V8_CI_RUNNER", &runner)
+            .env("V8_CI_RAC", &server_tool)
+            .env("V8_CI_DESIGNER", &server_tool)
+            .env("IB_PASSWORD", "infobase-secret")
+            .env("PG_PASSWORD", "secret")
+            .env("CLUSTER_PASSWORD", "cluster-secret")
+            .arg("--policy").arg(&policy)
+            .args(["continue", "--handoff"]).arg(&export)
+            .arg("--context").arg(&context)
+            .args(["--through", "v8.cleanup"])
+            .assert().success();
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(find_file_option(&temp.path().join("state"), "run.json").unwrap()).unwrap(),
+        ).unwrap();
+        assert_eq!(record["states"]["unit"]["state"], "succeeded");
+        assert!(record["test_statistics"]["unit"].is_object());
     }
     let run_record = fs::read_to_string(single_run_root(&temp).join("run.json")).unwrap();
     assert!(!run_record.contains("cluster-secret"));
