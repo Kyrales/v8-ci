@@ -2456,11 +2456,7 @@ impl RuntimeSeedOperations<'_, '_> {
             "format": "DESIGNER", "workPath": "work", "localPath": "state",
             "providers": {"infobase.create":"designer", "infobase.restore":"designer"}
         });
-        if self.designer.is_absolute() {
-            if let Some(bin) = self.designer.parent() {
-                project["tools"] = serde_json::json!({"platform":{"path":bin}});
-            }
-        }
+        apply_runner_platform(&mut project, self.executor, &self.designer)?;
         let config = crate::runner::managed::ManagedConfig::create(
             &directory,
             serde_yaml::to_value(project).map_err(|error| error.to_string())?,
@@ -2902,6 +2898,40 @@ fn configured_executable(variable: &str, fallback: &str) -> PathBuf {
     std::env::var_os(variable)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(fallback))
+}
+
+fn apply_runner_platform(
+    project: &mut serde_json::Value,
+    executor: &ExecutorContext<'_>,
+    designer: &Path,
+) -> Result<(), String> {
+    let bin = match executor {
+        ExecutorContext::Local(_) if designer.is_absolute() => {
+            designer.parent().and_then(Path::to_str).map(str::to_owned)
+        }
+        ExecutorContext::Local(_) => {
+            match resolve_executable(designer) {
+                Ok(path) => path.parent().and_then(Path::to_str).map(|path| {
+                    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+                        format!(r"\\{unc}")
+                    } else {
+                        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+                    }
+                }),
+                Err(_) if designer == Path::new("1cv8") => None,
+                Err(error) => return Err(format!("V8_CI_DESIGNER: {error}")),
+            }
+        }
+        ExecutorContext::Docker(_) => designer
+            .to_str()
+            .filter(|path| path.starts_with('/'))
+            .and_then(|path| path.rsplit_once('/'))
+            .map(|(bin, _)| if bin.is_empty() { "/" } else { bin }.to_owned()),
+    };
+    if let Some(bin) = bin {
+        project["tools"]["platform"]["path"] = serde_json::Value::String(bin);
+    }
+    Ok(())
 }
 
 fn executor_executable(
@@ -4060,10 +4090,11 @@ impl RuntimeServerOperations<'_, '_> {
                 infobase["password"] = serde_json::json!(password);
             }
         }
-        let project = serde_json::json!({
+        let mut project = serde_json::json!({
             "format":"DESIGNER", "workPath":"work", "localPath":state.as_str(),
             "providers":{"download":"designer","infobase.dump":"designer","infobase.restore":"designer"}
         });
+        apply_runner_platform(&mut project, self.executor, &self.designer).map_err(failed)?;
         let config = crate::runner::managed::ManagedConfig::create(
             &root.join("commands"),
             serde_yaml::to_value(project).map_err(|error| failed(error.to_string()))?,
@@ -4213,6 +4244,40 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn managed_runner_keeps_the_selected_designer_installation() {
+        use crate::config::{HostPolicy, LocalExecutorConfig};
+        use crate::executor::{ExecutorLayout, RunnerRequirement};
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("1C").join("8.5.1.1522").join("bin");
+        let other = root.path().join("1C").join("8.5.1.1621").join("bin");
+        for bin in [&selected, &other] {
+            std::fs::create_dir_all(bin).unwrap();
+            std::fs::write(bin.join("1cv8"), "").unwrap();
+        }
+        let process = crate::process::SystemProcessPort::new();
+        let executor = ExecutorContext::prepare_scoped(
+            ExecutorConfig::Local(LocalExecutorConfig { env: BTreeMap::new() }),
+            HostPolicy::deny_all(),
+            ExecutorLayout {
+                project_root: root.path().into(),
+                run_root: root.path().into(),
+                docker_executable: "unused".into(),
+                runner_executable: "unused".into(),
+                run_id: "platform-selection".into(),
+            },
+            &process,
+            CancellationToken::new(),
+            None,
+            RunnerRequirement::NotRequired,
+        )
+        .await
+        .unwrap();
+        let mut project = serde_json::json!({"format": "DESIGNER"});
+        apply_runner_platform(&mut project, &executor, &selected.join("1cv8")).unwrap();
+        assert_eq!(project["tools"]["platform"]["path"], serde_json::json!(selected));
+    }
 
     #[tokio::test]
     async fn migration_platform_errors_reach_stage_log_and_telegram_archive() {
