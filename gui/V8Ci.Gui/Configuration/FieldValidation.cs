@@ -147,26 +147,36 @@ public static class FieldValidation
         if (root.TryGetProperty("pipelines", out var pipelines) && pipelines.ValueKind == JsonValueKind.Object)
             foreach (var pipeline in pipelines.EnumerateObject())
             {
-                if (pipeline.Value.ValueKind != JsonValueKind.Array) continue;
+                var expanded = pipeline.Value.ValueKind == JsonValueKind.Object;
+                var steps = pipeline.Value;
+                if (expanded && (!steps.TryGetProperty("steps", out steps) || steps.ValueKind != JsonValueKind.Array))
+                {
+                    errors.Add(new(file, Pointer(["pipelines", pipeline.Name]), "укажите список этапов."));
+                    continue;
+                }
+                if (steps.ValueKind != JsonValueKind.Array) continue;
                 var index = 0;
                 var seenVa = false;
                 var endedVa = false;
-                foreach (var step in pipeline.Value.EnumerateArray())
+                foreach (var step in steps.EnumerateArray())
                 {
                     var name = step.ValueKind == JsonValueKind.String ? step.GetString() :
                         step.ValueKind == JsonValueKind.Object && step.TryGetProperty("step", out var namedStep) && namedStep.ValueKind == JsonValueKind.String ? namedStep.GetString() : null;
                     if (name == "v8.test.va")
                     {
-                        if (endedVa) errors.Add(new(file, Pointer(["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture)]), "этапы Vanessa Automation должны идти подряд, без других этапов между ними."));
+                        if (!expanded && endedVa) errors.Add(new(file, Pointer(["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture)]), "этапы Vanessa Automation должны идти подряд, без других этапов между ними."));
                         seenVa = true;
                     }
                     else if (seenVa) endedVa = true;
                     if (step.ValueKind == JsonValueKind.Object)
                     {
                         var kindName = step.TryGetProperty("step", out var stepKind) && stepKind.ValueKind == JsonValueKind.String ? stepKind.GetString() : null;
-                        string StepPointer(string field) => Pointer(["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), field]);
+                        string StepPointer(string field) => Pointer(expanded
+                            ? ["pipelines", pipeline.Name, "steps", index.ToString(CultureInfo.InvariantCulture), field]
+                            : ["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), field]);
                         foreach (var property in step.EnumerateObject())
-                            if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "extensions" or "command" or "args" or "cwd" or "env"))
+                            if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "extensions" or  "command" or "args" or "cwd" or "env") &&
+                                !(expanded && property.Name is "id" or "block" or "database" or "legacy_va_index"))
                                 errors.Add(new(file, StepPointer(property.Name), "неизвестное поле этапа."));
                         if (kindName != "v8.test.va")
                             foreach (var field in new[] {"tag", "untag"})
@@ -181,7 +191,7 @@ public static class FieldValidation
                         }
                         if (kindName == "exec")
                         {
-                            if (step.TryGetProperty("needs", out _)) errors.Add(new(file, StepPointer("needs"), "поле не поддерживается для exec."));
+                            if (!expanded && step.TryGetProperty("needs", out _)) errors.Add(new(file, StepPointer("needs"), "поле не поддерживается для exec."));
                             if (step.TryGetProperty("retry", out _)) errors.Add(new(file, StepPointer("retry"), "поле не поддерживается для exec."));
                             if (!step.TryGetProperty("command", out var command) || command.ValueKind == JsonValueKind.Null)
                                 errors.Add(new(file, StepPointer("command"), "укажите команду."));

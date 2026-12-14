@@ -83,3 +83,38 @@ public sealed class PipelineEditorTests
             Assert.Contains(FieldCatalog.All, f => f.Document == "orchestrator" && f.JsonPath == path);
     }
 }
+
+public sealed class PipelineDraftTests
+{
+    [Fact]
+    public async Task PipelineDraftInsertsOnOneBranchAndRestoresStreams()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8ci-draft-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, "version: 2\npipelines:\n  ci:\n    steps:\n      - {id: prep, step: v8.prepare}\n      - {id: syntax, step: v8.syntax, needs: [prep]}\n      - {id: unit, step: v8.test.yaxunit, needs: [prep]}\n      - {id: sonar, step: sonar.scan, needs: [syntax]}\n      - {id: finish, step: v8.cleanup}\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var form = new ConfigurationForm(documents, path, "orchestrator");
+            var draft = new PipelineDraft(form, "ci");
+            var va = draft.Insert("v8.test.va", "syntax");
+            Assert.Equal("syntax", draft.Predecessor(va));
+            Assert.Equal(va, draft.Predecessor("sonar"));
+            Assert.Equal("prep", draft.Predecessor("unit"));
+            draft.Undo();
+            Assert.False(draft.Contains(va));
+            draft.Redo();
+            Assert.True(draft.Contains(va));
+            var stream = draft.AddStream(va);
+            draft.SetDatabase(stream, "sales");
+            draft.Remove(va);
+            Assert.Equal("syntax", draft.Predecessor("sonar"));
+            draft.Undo();
+            Assert.Contains(draft.Steps, item => item.Id == stream && item.Database == "sales");
+            draft.SetDescription("Проверки");
+            Assert.False(draft.CanRedo);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+}
