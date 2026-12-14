@@ -57,7 +57,7 @@
     <StackPanel>
      <DockPanel Margin="16,11,12,11">
       <Button DockPanel.Dock="Right" Content="⧉" Padding="4,2" MinWidth="25" Click="CopyRunId" ToolTip="Копировать ID сборки" AutomationProperties.Name="Копировать ID сборки" Margin="4,0,0,0"/>
-      <TextBlock DockPanel.Dock="Right" Text="{Binding ResultRunId}" FontFamily="Consolas" FontSize="11" Foreground="#ADC7DE" VerticalAlignment="Center"/>
+      <TextBlock DockPanel.Dock="Right" Text="{Binding ResultRunId, NotifyOnTargetUpdated=True}" TargetUpdated="RunIdUpdated" FontFamily="Consolas" FontSize="11" Foreground="#ADC7DE" VerticalAlignment="Center"/>
       <WrapPanel VerticalAlignment="Center">
        <TextBlock FontSize="18" FontWeight="SemiBold" Focusable="False" VerticalAlignment="Center" Margin="0,0,18,0" AutomationProperties.LiveSetting="Polite">
         <TextBlock.Style><Style TargetType="TextBlock">
@@ -75,6 +75,9 @@
        <TextBlock Text="{Binding ResultStartedLabel}" Foreground="#ADC7DE" VerticalAlignment="Center"/>
       </WrapPanel>
      </DockPanel>
+     <Border BorderBrush="#314657" BorderThickness="0,1,0,0" Padding="8,2">
+      <Expander x:Name="ResultDetails" Header="Результаты проверок" IsExpanded="False" AutomationProperties.Name="Результаты проверок">
+       <StackPanel>
      <TextBlock Style="{StaticResource OptionalText}" Text="{Binding InvocationStatus}" Foreground="#ADC7DE" Margin="16,0"/>
      <views:RunSummaryTable Rows="{Binding ResultRows}" DetailRequested="OpenTestDetail"/>
      <TextBlock Style="{StaticResource OptionalText}" Text="{Binding ResultCleanup}" Foreground="#ADC7DE" TextWrapping="Wrap" Margin="16,4,16,0"/>
@@ -107,9 +110,7 @@
        </WrapPanel>
       </DockPanel>
      </Border>
-    </StackPanel>
-   </Border>
-   <Border Background="#1B2733" BorderBrush="#314657" BorderThickness="1" CornerRadius="8" Margin="0,8,0,0" Padding="8"
+   <Border Background="#1B2733" BorderBrush="#314657" BorderThickness="1" CornerRadius="8" Margin="0,0,0,6" Padding="8"
            Visibility="{Binding IsChecked, ElementName=ArtifactsToggle, Converter={StaticResource BoolToVisibility}}">
     <ItemsControl ItemsSource="{Binding ResultArtifacts}">
      <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
@@ -127,6 +128,11 @@
       </Border>
      </DataTemplate></ItemsControl.ItemTemplate>
     </ItemsControl>
+   </Border>
+       </StackPanel>
+      </Expander>
+     </Border>
+    </StackPanel>
    </Border>
   </StackPanel><Border x:Name="RunGraphHost"><views:PipelineGraphView x:Name="StageGraphView" Plan="{Binding GraphPlan}" Stages="{Binding Stages}" Selection="{Binding GraphSelection}" SelectedStageIds="{Binding GraphSelectedIds}" SelectionEditable="{Binding InputsEditable}" ShowGroupsInitially="{Binding HasCurrentRun}" StageSelected="StageSelected" FailureRequested="OpenTestDetail" Margin="0,12,0,0"/></Border>
   <Expander Header="Журнал этапов" IsExpanded="False" Margin="0,12,0,0" Foreground="{DynamicResource TextBrush}">

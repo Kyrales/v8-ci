@@ -60,13 +60,17 @@ public sealed class RunDesignReviewTests
                 }, 1, index == 0 ? 153000 : 43000)).ToArray());
             var view = new RunView { DataContext = model, FontFamily = new FontFamily("Segoe UI"), FontSize = 13 };
             view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
-            var toggle = Assert.IsType<System.Windows.Controls.Primitives.ToggleButton>(view.FindName("ArtifactsToggle"));
-            toggle.IsChecked = true;
+            var details = Assert.IsType<Expander>(view.FindName("ResultDetails"));
+            var toggle = Assert.IsType<ToggleButton>(view.FindName("ArtifactsToggle"));
             const int width = 1120;
-            view.Measure(new(width, double.PositiveInfinity));
-            view.Arrange(new(0, 0, width, view.DesiredSize.Height)); view.UpdateLayout();
-
+            LayOut(view, width);
+            Assert.False(details.IsExpanded);
             Assert.Contains(Visuals(view).OfType<TextBlock>(), text => text.Text.Contains(caption, StringComparison.Ordinal) && !text.Focusable);
+            Assert.Equal(Visibility.Visible, Assert.IsType<PipelineGraphView>(view.FindName("StageGraphView")).Visibility);
+            Assert.Equal(Visibility.Collapsed, Assert.IsType<ContentPresenter>(details.Template.FindName("ExpandedContent", details)).Visibility);
+            details.IsExpanded = true;
+            toggle.IsChecked = true;
+            LayOut(view, width);
             Assert.Contains(Visuals(view).OfType<Button>(), button => Equals(button.Content, "Открыть папку") && button.Visibility == Visibility.Visible);
             Assert.Contains(Visuals(view).OfType<Button>(), button => Equals(button.Content, "Свернуть группы"));
             Assert.Contains(Visuals(view).OfType<Image>(), icon => icon.Source is not null);
@@ -127,6 +131,10 @@ public sealed class RunDesignReviewTests
                 try
                 {
                     window.Show();
+                    Pump();
+                    view.DataContext = model with { };
+                    Pump();
+                    Assert.True(details.IsExpanded);
                     foreach (var available in new[] { new Size(1024, 780), new Size(1440, 940), new Size(1707, 928), new Size(2560, 1360), new Size(1024, 780) })
                     {
                         window.Width = available.Width;
@@ -153,7 +161,7 @@ public sealed class RunDesignReviewTests
                         Assert.InRange(scroll.ScrollableWidth, 0, 1);
                         Assert.InRange(scroll.ScrollableHeight, 0, 1);
                         Assert.InRange(((ScaleTransform)canvas.LayoutTransform).ScaleX, .65, 1);
-                        if (available.Width >= 1440)
+                        if (available.Width == 2560)
                         {
                             var bottom = scroll.TranslatePoint(new Point(0, scroll.ActualHeight), page).Y;
                             Assert.InRange(bottom, 0, page.ViewportHeight);
@@ -166,6 +174,33 @@ public sealed class RunDesignReviewTests
                         Pump();
                         Assert.Equal(fitted, ((ScaleTransform)canvas.LayoutTransform).ScaleX, 3);
                     }
+
+                    window.Width = 1440;
+                    window.Height = 940;
+                    page.ScrollToTop();
+                    Pump();
+                    var graphTop = chart.TranslatePoint(new Point(), page).Y;
+                    var graphScroll = Visuals(chart).OfType<ScrollViewer>().Single();
+                    var expandedHeight = graphScroll.ViewportHeight;
+                    var header = Assert.IsType<ToggleButton>(details.Template.FindName("HeaderToggle", details));
+                    Assert.True(header.Focus());
+                    Assert.IsAssignableFrom<System.Windows.Automation.Provider.IExpandCollapseProvider>(
+                        new System.Windows.Automation.Peers.ExpanderAutomationPeer(details)
+                            .GetPattern(System.Windows.Automation.Peers.PatternInterface.ExpandCollapse)).Collapse();
+                    Pump();
+                    page.ScrollToTop();
+                    Pump();
+                    Assert.True(header.IsKeyboardFocused);
+                    Assert.True(chart.TranslatePoint(new Point(), page).Y < graphTop - 100);
+                    Assert.True(graphScroll.ViewportHeight > expandedHeight);
+                    Assert.True(graphScroll.TranslatePoint(new Point(0, graphScroll.ActualHeight), page).Y <= page.ViewportHeight);
+                    if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } collapsedOutput)
+                        Capture(page, collapsedOutput, "run-details-collapsed", (int)page.ActualWidth, 1);
+                    details.IsExpanded = true;
+                    view.DataContext = model with { ResultRunId = "another-run" };
+                    Pump();
+                    Assert.False(details.IsExpanded);
+                    Assert.False(toggle.IsChecked);
                 }
                 finally { window.Close(); }
 
@@ -222,7 +257,7 @@ public sealed class RunDesignReviewTests
         public bool HasCurrentRun => true;
         public bool HasAllureReport => RunStatus != "В работе";
         public bool HasSonarReport => true;
-        public string ResultRunId => "55257175-aecd-4f5b-b9d4-f97cbf26d96c";
+        public string ResultRunId { get; init; } = "55257175-aecd-4f5b-b9d4-f97cbf26d96c";
         public string ResultDuration => "00:03:25";
         public string ResultBranchLabel => "Ветка: develop";
         public string ResultStartedLabel => "Начало: 13.12.2026 22:20:54";

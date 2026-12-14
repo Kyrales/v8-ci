@@ -1821,6 +1821,10 @@ public sealed class RunViewModelTests
                     try
                     {
                         window.Show(); view.Measure(new Size(1280, 900)); view.Arrange(new Rect(0, 0, 1280, 900)); view.UpdateLayout();
+                        var details = Assert.IsType<Expander>(view.FindName("ResultDetails"));
+                        Assert.False(details.IsExpanded);
+                        details.IsExpanded = true;
+                        view.UpdateLayout();
                         Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Отчёт Allure ↗") && button.IsVisible && button.IsEnabled);
                         Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), block => block.Text == "failed check");
                         Assert.Contains(result.ResultIssues, issue => issue.Message == "failed check");

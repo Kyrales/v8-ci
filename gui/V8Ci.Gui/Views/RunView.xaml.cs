@@ -125,6 +125,7 @@ public partial class RunView : UserControl
     private RunLogViewModel? subscribedLog;
     private DateTime nextReadinessCheck;
     private bool cliScrollQueued;
+    private string? detailsRunId;
     public RunView()
     {
         InitializeComponent();
@@ -229,6 +230,15 @@ public partial class RunView : UserControl
     {
         if (Model?.ResultRunId is { Length: > 0 } text)
             try { Clipboard.SetText(text); } catch (System.Runtime.InteropServices.ExternalException) { ShowLogError("Буфер обмена занят. Повторите копирование."); }
+    }
+
+    private void RunIdUpdated(object sender, System.Windows.Data.DataTransferEventArgs args)
+    {
+        var id = ((TextBlock)sender).Text;
+        if (id == detailsRunId || ResultDetails is null) return;
+        detailsRunId = id;
+        ResultDetails.IsExpanded = false;
+        ArtifactsToggle.IsChecked = false;
     }
     private void OpenLog(object sender, RoutedEventArgs args)
     {
