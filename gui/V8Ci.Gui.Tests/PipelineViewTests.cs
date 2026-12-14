@@ -337,6 +337,11 @@ public sealed class PipelineDesignerViewTests
                     - report.publish
                     - notify.send
                     - v8.cleanup
+                  sonar-first:
+                    - sonar.scan
+                    - v8.prepare
+                    - v8.syntax
+                    - v8.cleanup
                 """;
             await File.WriteAllTextAsync(path, yaml);
             var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
@@ -384,6 +389,12 @@ public sealed class PipelineDesignerViewTests
                         RunDesignReviewTests.Capture(view, output, $"pipeline-ci-linux-{width}", width, 1);
                     }
                 }
+                Descendants(view).OfType<ComboBox>().Single(box =>
+                    System.Windows.Automation.AutomationProperties.GetName(box) == "Конвейер").SelectedItem = "sonar-first";
+                canvas = Assert.IsType<Canvas>(Descendants(view).OfType<ScrollViewer>().Single().Content);
+                Assert.True(Position("SonarQube").Y < Position("Подготовка").Y);
+                Assert.True(Position("Подготовка").Y < Position("Синтаксис").Y);
+                Assert.False(documents.IsDirty);
             });
         }
         finally { Directory.Delete(root, true); }

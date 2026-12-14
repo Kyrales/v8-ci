@@ -359,9 +359,10 @@ public partial class PipelineDesigner : UserControl
         var remaining = cards.ToList();
         while (remaining.Count > 0)
         {
-            var next = remaining.Where(card =>
-                (levels.Count > 0 || prepare is null || card.Kind != "sonar.scan") &&
-                card.Parents.All(parent => depth.ContainsKey(parent) || !parentsById.ContainsKey(parent))).ToArray();
+            var next = remaining.Where(card => card.Parents.All(parent =>
+                depth.ContainsKey(parent) || !parentsById.ContainsKey(parent))).ToArray();
+            if (levels.Count == 0 && next.Any(card => card.Kind == "v8.prepare"))
+                next = next.Where(card => card.Kind != "sonar.scan").ToArray();
             if (next.Length == 0) next = remaining.ToArray();
             foreach (var card in next) { depth[card.Id] = levels.Count; remaining.Remove(card); }
             levels.Add(next);
