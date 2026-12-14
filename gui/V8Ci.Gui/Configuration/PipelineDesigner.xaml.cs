@@ -336,7 +336,7 @@ public partial class PipelineDesigner : UserControl
                 menu.Items.Add(move);
                 tile.ContextMenu = menu;
             }
-            SetDrop(tile, card.Id);
+            if (card.Kind != "v8.cleanup") SetDrop(tile, card.Id);
             Canvas.SetLeft(tile, points[card.Id].X - tile.Width / 2);
             Canvas.SetTop(tile, points[card.Id].Y);
             drawing.Children.Add(tile);
@@ -529,7 +529,16 @@ public partial class PipelineDesigner : UserControl
     private void SetDrop(UIElement surface, string? after)
     {
         surface.AllowDrop = true;
-        surface.DragOver += (_, args) => DropEffects(args, args.Data.GetDataPresent(PaletteDrag) || args.Data.GetDataPresent(StageDrag));
+        surface.DragOver += (_, args) =>
+        {
+            var allowed = args.Data.GetDataPresent(PaletteDrag) || args.Data.GetDataPresent(StageDrag) && !Equals(args.Data.GetData(StageDrag), after);
+            if (allowed && surface is Control target) target.SetResourceReference(BorderBrushProperty, "AccentBrush");
+            DropEffects(args, allowed);
+        };
+        surface.DragLeave += (_, _) =>
+        {
+            if (surface is Control target) target.SetResourceReference(BorderBrushProperty, "BorderBrush");
+        };
         surface.Drop += (_, args) =>
         {
             if (args.Data.GetData(PaletteDrag) is string kind)
@@ -546,7 +555,7 @@ public partial class PipelineDesigner : UserControl
         args.Handled = true;
     }
 
-    private static void EnableDrag(Button element, string format, string value)
+    private void EnableDrag(Button element, string format, string value)
     {
         Point start = default;
         element.PreviewMouseLeftButtonDown += (_, args) => start = args.GetPosition(element);
@@ -555,7 +564,15 @@ public partial class PipelineDesigner : UserControl
             if (args.LeftButton != MouseButtonState.Pressed) return;
             var delta = args.GetPosition(element) - start;
             if (Math.Abs(delta.X) < SystemParameters.MinimumHorizontalDragDistance && Math.Abs(delta.Y) < SystemParameters.MinimumVerticalDragDistance) return;
-            DragDrop.DoDragDrop(element, new DataObject(format, value), DragDropEffects.Move);
+            insertion = format == PaletteDrag ? value : null;
+            moving = format == StageDrag ? value : null;
+            Render();
+            try { DragDrop.DoDragDrop(this, new DataObject(format, value), DragDropEffects.Move); }
+            finally
+            {
+                insertion = moving = null;
+                Render();
+            }
         };
     }
 
