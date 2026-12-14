@@ -349,14 +349,14 @@ public sealed class PipelineDesignerViewTests
             {
                 var form = new ConfigurationForm(documents, path, "orchestrator");
                 var view = new PipelineDesigner(form);
-                var canvas = Assert.IsType<Canvas>(Descendants(view).OfType<ScrollViewer>().Single().Content);
+                var canvas = Assert.IsType<Canvas>(Descendants(view).OfType<ScrollViewer>().Single(scroll => scroll.Content is Canvas).Content);
                 Point Position(string label)
                 {
                     var card = canvas.Children.OfType<Button>().Single(button =>
                         System.Windows.Automation.AutomationProperties.GetName(button) == label);
                     return new Point(Canvas.GetLeft(card) + card.Width / 2, Canvas.GetTop(card));
                 }
-                var start = Position("Подготовка");
+                var start = Position("Подготовка базы");
                 var syntax = Position("Синтаксис");
                 var unit = Position("YAxUnit");
                 var vanessa = Position("Vanessa 1");
@@ -367,10 +367,9 @@ public sealed class PipelineDesignerViewTests
                 Assert.True(start.Y < syntax.Y && syntax.Y == unit.Y && sonar.Y == unit.Y);
                 Assert.True(unit.Y < vanessa.Y && vanessa.Y < report.Y && report.Y < notification.Y && notification.Y < cleanup.Y);
                 Assert.Equal(start.X, report.X);
-                var links = canvas.Children.OfType<System.Windows.Shapes.Polyline>().ToArray();
-                Assert.DoesNotContain(links, link => link.Points[^1] == sonar);
-                var sonarLink = Assert.Single(links, link => link.Points[0].X == sonar.X && link.Points[^1] == notification);
-                Assert.True(sonarLink.Points[1].Y > report.Y + 54);
+                Assert.Equal(new[] { "Подготовка", "Проверки", "Результат", "Завершение" },
+                    canvas.Children.OfType<TextBlock>().Where(text => text.Text != "Нет блоков").Select(text => text.Text));
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == "Клонирование репозитория");
                 Assert.False(documents.IsDirty);
                 Assert.Equal(yaml, File.ReadAllText(path));
 
@@ -389,12 +388,105 @@ public sealed class PipelineDesignerViewTests
                         RunDesignReviewTests.Capture(view, output, $"pipeline-ci-linux-{width}", width, 1);
                     }
                 }
-                Descendants(view).OfType<ComboBox>().Single(box =>
-                    System.Windows.Automation.AutomationProperties.GetName(box) == "Конвейер").SelectedItem = "sonar-first";
-                canvas = Assert.IsType<Canvas>(Descendants(view).OfType<ScrollViewer>().Single().Content);
-                Assert.True(Position("SonarQube").Y < Position("Подготовка").Y);
-                Assert.True(Position("Подготовка").Y < Position("Синтаксис").Y);
+                view.ChoosePipeline("sonar-first");
+                canvas = Assert.IsType<Canvas>(Descendants(view).OfType<ScrollViewer>().Single(scroll => scroll.Content is Canvas).Content);
+                Assert.True(Position("Подготовка базы").Y < Position("SonarQube").Y);
+                var legacy = new PipelineDraft(form, "sonar-first").Steps;
+                Assert.Contains(legacy[0].Id, legacy[1].Needs);
                 Assert.False(documents.IsDirty);
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task TemplateAndRemovalKeepDefaultAndAllowAnEmptyList()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-designer-template-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, "version: 2\npipelines: {}\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var view = new PipelineDesigner(form);
+                view.CreatePipelineFromTemplate("ci-template");
+                view.CreatePipelineFromTemplate("another");
+                view.ChoosePipeline("ci-template");
+                Assert.Equal("ci-template", form.ReadValue(["default_pipeline"])?.ToString());
+                var template = new PipelineDraft(form, "ci-template");
+                Assert.Equal(new[] { "v8.prepare", "v8.test.va", "v8.syntax", "v8.test.yaxunit", "report.publish", "v8.cleanup" },
+                    template.Steps.Select(step => step.Kind));
+                Assert.All(template.Steps.Skip(1).Take(3), step => Assert.Equal("prepare", Assert.Single(step.Needs)));
+                Assert.Contains(Descendants(view).OfType<Button>(), button =>
+                    System.Windows.Automation.AutomationProperties.GetName(button) == "Копировать v8.prepare");
+                var stage = Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "v8.make.cf"));
+                Click(stage);
+                Assert.DoesNotContain(Descendants(view).OfType<Button>(), button => Equals(button.Content, "↓ После Синтаксис"));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "В начало результата")));
+                var build = template.Steps.Single(step => step.Kind == "v8.make.cf");
+                Assert.Contains(build.Id, template.Steps.Single(step => step.Kind == "report.publish").Needs);
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "release.publish")));
+                Assert.DoesNotContain(Descendants(view).OfType<Button>(), button => Equals(button.Content, "В начало результата"));
+                Assert.Throws<InvalidOperationException>(() => template.Insert("release.publish", PipelineDraft.ResultStart));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "↓ После Сборка CF")));
+                var publication = template.Steps.Single(step => step.Kind == "release.publish");
+                Assert.Throws<InvalidOperationException>(() => template.Move(build.Id, publication.Id));
+                Assert.Throws<InvalidOperationException>(() => template.Insert("v8.make.cfe", publication.Id));
+                var cfe = template.Insert("v8.make.cfe", build.Id);
+                Assert.Throws<InvalidOperationException>(() => template.Move(publication.Id, build.Id));
+                Assert.Throws<InvalidOperationException>(() => template.Move(cfe, publication.Id));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "sonar.scan")));
+                var branch = Descendants(view).OfType<Button>().First(button =>
+                    System.Windows.Automation.AutomationProperties.GetName(button) == "Вставить рядом как параллельную проверку");
+                Click(branch);
+                Assert.Equal("sonar.scan", template.Steps[1].Kind);
+                Assert.Equal("prepare", Assert.Single(template.Steps[1].Needs));
+                view.SelectStage("vanessa");
+                var dependencies = Descendants(view).OfType<ComboBox>().Single(box =>
+                    System.Windows.Automation.AutomationProperties.GetName(box) == "Запускать блок после");
+                Assert.DoesNotContain(dependencies.Items.Cast<KeyValuePair<string, string>>(), option => option.Key == "report");
+                dependencies.SelectedValue = "syntax";
+                Assert.Equal("syntax", template.Predecessor("vanessa"));
+                dependencies = Descendants(view).OfType<ComboBox>().Single(box =>
+                    System.Windows.Automation.AutomationProperties.GetName(box) == "Запускать блок после");
+                dependencies.SelectedValue = "prepare";
+                Assert.Equal("prepare", template.Predecessor("vanessa"));
+                Assert.Equal("prepare", template.Predecessor("syntax"));
+                Assert.Equal("prepare", template.Predecessor("yaxunit"));
+                var window = new Window { Content = view, Width = 1170, Height = 940,
+                    Left = -10000, Top = -10000, ShowInTaskbar = false };
+                try
+                {
+                    window.Show();
+                    view.UpdateLayout();
+                    var picker = Descendants(view).OfType<Button>().Single(button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == "Выбрать конвейер");
+                    Click(picker);
+                    var popup = Descendants(view).OfType<Popup>().Single();
+                    Assert.True(popup.IsOpen);
+                    var options = Descendants(popup.Child).OfType<Button>().ToArray();
+                    Assert.Contains(options, button => System.Windows.Automation.AutomationProperties.GetName(button) == "ci-template · по умолчанию");
+                    Assert.Equal("＋ По шаблону", options[^1].Content);
+                    Click(options.Single(button => Equals(button.Content, "⋯")));
+                    var remove = options.Single(button => Equals(button.Content, "Удалить конвейер…"));
+                    Assert.True(remove.IsVisible);
+                    _ = view.Dispatcher.BeginInvoke(() =>
+                    {
+                        var confirmation = window.OwnedWindows.Cast<Window>().Single();
+                        Assert.Contains(Descendants(confirmation).OfType<TextBlock>(), text => text.Text == "Удалить конвейер «ci-template»?");
+                        Assert.Contains(Descendants(confirmation).OfType<TextBlock>(), text => text.Text == "«another» станет конвейером по умолчанию.");
+                        Click(Descendants(confirmation).OfType<Button>().Single(button => Equals(button.Content, "Удалить")));
+                    }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                    Click(remove);
+                }
+                finally { window.Close(); }
+                Assert.Equal("another", form.ReadValue(["default_pipeline"])?.ToString());
+                view.RemovePipeline("another");
+                Assert.Null(form.ReadValue(["default_pipeline"]));
+                Assert.Empty(Assert.IsType<System.Text.Json.Nodes.JsonObject>(form.ReadValue(["pipelines"])));
             });
         }
         finally { Directory.Delete(root, true); }
@@ -449,7 +541,7 @@ public sealed class PipelineDesignerViewTests
                 view.Foreground = (Brush)view.FindResource("TextBrush");
                 view.FontFamily = new FontFamily("Segoe UI");
                 view.FontSize = 14;
-                var scroll = Descendants(view).OfType<ScrollViewer>().Single();
+                var scroll = Descendants(view).OfType<ScrollViewer>().Single(candidate => candidate.Content is Canvas);
                 var drawing = Assert.IsType<Canvas>(scroll.Content);
                 var baseline = 0d;
                 foreach (var width in new[] { 840, 1170, 1920 })
@@ -489,7 +581,7 @@ public sealed class PipelineDesignerViewTests
                     window.Show();
                     view.SelectStage(secondBlock);
                     Pump();
-                    var graph = Descendants(view).OfType<ScrollViewer>().Single();
+                    var graph = Descendants(view).OfType<ScrollViewer>().Single(candidate => candidate.Content is Canvas);
                     var canvas = Assert.IsType<Canvas>(graph.Content);
                     var initialScale = ((ScaleTransform)canvas.LayoutTransform).ScaleX;
                     Click(Descendants(view).OfType<Button>().Single(button => Equals(button.ToolTip, "Увеличить масштаб")));

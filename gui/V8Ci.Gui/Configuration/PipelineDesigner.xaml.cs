@@ -1,7 +1,9 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
@@ -14,22 +16,24 @@ public partial class PipelineDesigner : UserControl
 {
     private static readonly (string Kind, string Label, string Icon, string Category)[] Palette =
     [
-        ("v8.prepare", "Подготовка", "prep", "Начало"),
+        ("v8.prepare", "Подготовка базы", "prep", "Подготовка"),
         ("v8.syntax", "Синтаксис", "syntax", "Проверки"),
         ("v8.test.yaxunit", "YAxUnit", "unit", "Проверки"),
         ("v8.test.va", "Vanessa", "va", "Проверки"),
         ("sonar.scan", "SonarQube", "sonar", "Проверки"),
-        ("v8.make.cf", "Сборка CF", "cf", "После проверок"),
-        ("v8.make.cfe", "Сборка CFE", "cfe", "После проверок"),
-        ("report.publish", "Отчёт", "report", "После проверок"),
-        ("release.publish", "Публикация", "pub", "После проверок"),
-        ("notify.send", "Уведомление", "notify", "После проверок"),
-        ("exec", "Внешняя команда", "exec", "После проверок"),
+        ("v8.make.cf", "Сборка CF", "cf", "Результат"),
+        ("v8.make.cfe", "Сборка CFE", "cfe", "Результат"),
+        ("report.publish", "Отчёт", "report", "Результат"),
+        ("release.publish", "Публикация", "pub", "Результат"),
+        ("notify.send", "Уведомление", "notify", "Результат"),
+        ("exec", "Внешняя команда", "exec", "Результат"),
         ("v8.cleanup", "Очистка", "cleanup", "Завершение"),
     ];
 
     private const string PaletteDrag = "V8Ci.Pipeline.Kind";
     private const string StageDrag = "V8Ci.Pipeline.Stage";
+    private const string DefaultHelp = "Этот конвейер выбирается автоматически в разделе «Запуск». В CI он используется, если команда v8-ci run вызвана без имени конвейера. Если CI передаёт имя через V8_CI_PIPELINE, запускается конвейер, указанный в этой переменной.";
+    private static readonly string[] PhaseNames = ["Подготовка", "Проверки", "Результат", "Завершение"];
     private sealed record Card(string Id, string Kind, IReadOnlyList<string> Parents, PipelineDraftStep[] Steps);
     private ConfigurationForm? form;
     private readonly Dictionary<string, PipelineDraft> drafts = new(StringComparer.Ordinal);
@@ -37,6 +41,7 @@ public partial class PipelineDesigner : UserControl
     private string? selected;
     private string? insertion;
     private string? moving;
+    private bool draggingFromScheme;
     private string? error;
     private readonly GraphViewport graphViewport = new(minimumHeight: 260, reservedBelow: 155);
     private Border? graphSurface;
@@ -140,7 +145,7 @@ public partial class PipelineDesigner : UserControl
         page.Children.Add(Header());
         if (draft is null)
         {
-            page.Children.Add(Button("+ Добавить конвейер", () => PipelineName(false)));
+            page.Children.Add(new TextBlock { Text = "Конвейеров пока нет", Margin = new Thickness(12) });
             return;
         }
 
@@ -208,27 +213,7 @@ public partial class PipelineDesigner : UserControl
         var title = new TextBlock { Text = "Конвейер", VerticalAlignment = VerticalAlignment.Center, FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 10, 0) };
         DockPanel.SetDock(title, Dock.Left);
         header.Children.Add(title);
-        var picker = new ComboBox { ItemsSource = Names(), SelectedItem = draft?.Name, MinWidth = 85, Margin = new Thickness(0, 0, 8, 0) };
-        System.Windows.Automation.AutomationProperties.SetName(picker, "Конвейер");
-        picker.SelectionChanged += (_, _) =>
-        {
-            if (picker.SelectedItem is not string name) return;
-            draft = GetDraft(name);
-            selected = insertion = moving = null;
-            Render();
-        };
-        picker.ContextMenu = new ContextMenu();
-        foreach (var (label, action) in new (string, Action)[]
-        {
-            ("Добавить…", () => PipelineName(false)),
-            ("Переименовать…", () => PipelineName(true)),
-            ("Удалить", DeletePipeline),
-        })
-        {
-            var item = new MenuItem { Header = label };
-            item.Click += (_, _) => action();
-            picker.ContextMenu.Items.Add(item);
-        }
+        var picker = PipelinePicker();
         DockPanel.SetDock(picker, Dock.Left);
         header.Children.Add(picker);
         if (draft is null) return header;
@@ -244,6 +229,7 @@ public partial class PipelineDesigner : UserControl
             badge.SetResourceReference(ForegroundProperty, "AccentBrush");
             defaultAction = badge;
         }
+        defaultAction.ToolTip = new ToolTip { Content = new TextBlock { Text = DefaultHelp, TextWrapping = TextWrapping.Wrap, MaxWidth = 350 } };
         defaultAction.Margin = new Thickness(0, 0, 8, 0);
         DockPanel.SetDock(defaultAction, Dock.Left);
         header.Children.Add(defaultAction);
@@ -264,11 +250,98 @@ public partial class PipelineDesigner : UserControl
         return header;
     }
 
+    private FrameworkElement PipelinePicker()
+    {
+        var list = new StackPanel { MinWidth = 184, Margin = new Thickness(4) };
+        var popup = new Popup { Placement = PlacementMode.Bottom, StaysOpen = false, AllowsTransparency = true };
+        var picker = Button((draft?.Name ?? "Выбрать") + "  ⌄", () =>
+        {
+            popup.IsOpen = !popup.IsOpen;
+            if (popup.IsOpen)
+                (list.Children.OfType<DockPanel>().SelectMany(row => row.Children.OfType<Button>()).FirstOrDefault(button => Equals(button.Tag, draft?.Name))
+                    ?? list.Children.OfType<Button>().FirstOrDefault())?.Focus();
+        });
+        picker.Margin = new Thickness(0, 0, 8, 0);
+        System.Windows.Automation.AutomationProperties.SetName(picker, "Выбрать конвейер");
+        var favorite = form!.ReadValue(["default_pipeline"])?.ToString();
+        foreach (var name in Names())
+        {
+            var row = new DockPanel();
+            var actions = new StackPanel { Visibility = Visibility.Collapsed };
+            if (name == draft?.Name)
+            {
+                var more = Button("⋯", () => actions.Visibility = actions.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible);
+                System.Windows.Automation.AutomationProperties.SetName(more, "Действия с конвейером " + name);
+                DockPanel.SetDock(more, Dock.Right);
+                row.Children.Add(more);
+                actions.Children.Add(Button("Переименовать…", () => { popup.IsOpen = false; PipelineName(true); }));
+                var remove = Button("Удалить конвейер…", () => { popup.IsOpen = false; DeletePipeline(); });
+                remove.SetResourceReference(ForegroundProperty, "ErrorBrush");
+                actions.Children.Add(remove);
+            }
+            var body = new DockPanel();
+            if (name == favorite)
+            {
+                var star = new TextBlock { Text = "★", Margin = new Thickness(12, 0, 0, 0), ToolTip = "По умолчанию" };
+                star.SetResourceReference(ForegroundProperty, "AccentBrush");
+                DockPanel.SetDock(star, Dock.Right);
+                body.Children.Add(star);
+            }
+            body.Children.Add(new TextBlock { Text = name });
+            var option = Button(body, () => { popup.IsOpen = false; ChoosePipeline(name); });
+            option.Tag = name;
+            option.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            if (name == draft?.Name) option.SetResourceReference(BackgroundProperty, "RaisedBrush");
+            else option.Background = Brushes.Transparent;
+            System.Windows.Automation.AutomationProperties.SetName(option, name == favorite ? name + " · по умолчанию" : name);
+            row.Children.Add(option);
+            list.Children.Add(row);
+            if (name == draft?.Name) list.Children.Add(actions);
+        }
+        list.Children.Add(new Separator());
+        list.Children.Add(Button("＋ По шаблону", () => { popup.IsOpen = false; PipelineName(false, template: true); }));
+        popup.PlacementTarget = picker;
+        var options = Chrome(new ScrollViewer { Content = list, MaxHeight = 340, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, "SurfaceBrush");
+        popup.Child = options;
+        popup.Closed += (_, _) => { if (picker.IsLoaded) picker.Focus(); };
+        list.PreviewKeyDown += (_, args) =>
+        {
+            if (args.Key != Key.Escape) return;
+            popup.IsOpen = false;
+            picker.Focus();
+            args.Handled = true;
+        };
+        var host = new Grid();
+        host.Children.Add(picker);
+        host.Children.Add(popup);
+        return host;
+    }
+
+    internal void ChoosePipeline(string? name)
+    {
+        draft = name is null ? null : GetDraft(name);
+        selected = insertion = moving = null;
+        Render();
+    }
+
     private Border BuildPalette(Card[] cards)
     {
         var list = new StackPanel { Margin = new Thickness(10, 12, 12, 10) };
-        var panel = Chrome(list, "SurfaceBrush");
-        list.Children.Add(new TextBlock { Text = "Блоки", FontWeight = FontWeights.SemiBold });
+        var contents = new Grid();
+        contents.Children.Add(list);
+        var panel = Chrome(contents, "SurfaceBrush");
+        var heading = new TextBlock { Text = draggingFromScheme ? "Убрать со схемы" : "Блоки", FontWeight = FontWeights.SemiBold };
+        list.Children.Add(heading);
+        if (draggingFromScheme)
+        {
+            heading.Foreground = new SolidColorBrush(Color.FromRgb(255, 214, 155));
+            panel.Background = new SolidColorBrush(Color.FromRgb(48, 39, 33));
+            contents.Children.Add(new Rectangle
+            {
+                Stroke = new SolidColorBrush(Color.FromRgb(226, 162, 96)), StrokeThickness = 2,
+                StrokeDashArray = [3, 2], RadiusX = 7, RadiusY = 7, IsHitTestVisible = false
+            });
+        }
         string? group = null;
         foreach (var (kind, label, icon, category) in Palette)
         {
@@ -293,9 +366,10 @@ public partial class PipelineDesigner : UserControl
             {
                 if (canAdd)
                 {
-                    if (kind == "v8.prepare" || cards.Length == 0)
-                        Change(() => selected = draft!.Insert(kind, null));
-                    else { moving = null; insertion = kind; Render(); }
+                    moving = null;
+                    insertion = insertion == kind ? null : kind;
+                    error = CanPlace(kind, cards) ? null : "Сначала добавьте необходимые этапы.";
+                    Render();
                 }
                 else if (cards.FirstOrDefault(card => card.Kind == kind) is { } existing) SelectStage(existing.Id);
             });
@@ -308,10 +382,19 @@ public partial class PipelineDesigner : UserControl
             list.Children.Add(add);
         }
         panel.AllowDrop = true;
-        panel.DragOver += (_, args) => DropEffects(args, args.Data.GetDataPresent(StageDrag));
+        panel.DragOver += (_, args) =>
+        {
+            var allowed = args.Data.GetData(StageDrag) is string id && cards.Any(card => card.Id == id && CanRemove(card, cards));
+            if (allowed) panel.Background = new SolidColorBrush(Color.FromRgb(83, 53, 40));
+            DropEffects(args, allowed);
+        };
+        panel.DragLeave += (_, _) =>
+        {
+            if (draggingFromScheme) panel.Background = new SolidColorBrush(Color.FromRgb(48, 39, 33));
+        };
         panel.Drop += (_, args) =>
         {
-            if (args.Data.GetData(StageDrag) is string id)
+            if (args.Data.GetData(StageDrag) is string id && cards.Any(card => card.Id == id && CanRemove(card, cards)))
             {
                 Change(() => draft!.Remove(id));
                 args.Handled = true;
@@ -354,80 +437,169 @@ public partial class PipelineDesigner : UserControl
                     foreach (var ancestor in ancestors) remainingParents.Push(ancestor);
             return card with { Parents = card.Parents.Where(parent => !indirect.Contains(parent)).ToArray() };
         }).ToArray();
-        var depth = new Dictionary<string, int>();
-        var levels = new List<Card[]>();
-        var remaining = cards.ToList();
-        while (remaining.Count > 0)
+        var activeKind = insertion ?? cards.FirstOrDefault(card => card.Id == moving)?.Kind;
+        var activePhase = activeKind is not null && CanPlace(activeKind, cards) ? PipelineDraft.Phase(activeKind) : -1;
+        const double nodeWidth = 176, nodeHeight = 54, phaseLeft = 32, phaseGap = 18;
+        var zones = PhaseNames.Select((_, phase) =>
         {
-            var next = remaining.Where(card => card.Parents.All(parent =>
-                depth.ContainsKey(parent) || !parentsById.ContainsKey(parent))).ToArray();
-            if (levels.Count == 0 && next.Any(card => card.Kind == "v8.prepare"))
-                next = next.Where(card => card.Kind != "sonar.scan").ToArray();
-            if (next.Length == 0) next = remaining.ToArray();
-            foreach (var card in next) { depth[card.Id] = levels.Count; remaining.Remove(card); }
-            levels.Add(next);
-        }
-        var columns = Math.Max(1, levels.Select(level => level.Length).DefaultIfEmpty().Max());
-        const int nodeWidth = 176;
-        var width = Math.Max(960, columns * 220 + 38);
-        var height = Math.Max(312, 28 + levels.Count * 95 + (insertion is not null || moving is not null ? 38 : 0));
-        var drawing = new Canvas { Width = width, Height = height };
-        var points = new Dictionary<string, Point>();
-        for (var level = 0; level < levels.Count; level++)
-            for (var index = 0; index < levels[level].Length; index++)
-                points[levels[level][index].Id] = new Point(width * (index + .5) / levels[level].Length, 16 + level * 95);
-        foreach (var level in levels.Where(level => level.Length == 1))
-        {
-            var card = level[0];
-            if (card.Parents.Count == 1 && points.TryGetValue(card.Parents[0], out var parent))
-                points[card.Id] = new Point(parent.X, points[card.Id].Y);
-        }
-        foreach (var card in cards)
-            foreach (var predecessor in card.Parents)
-                if (points.TryGetValue(predecessor, out var start) && points.TryGetValue(card.Id, out var end))
-                {
-                    var path = new Polyline { Stroke = new SolidColorBrush(Color.FromRgb(104, 134, 155)), StrokeThickness = 1.4 };
-                    var mid = end.Y - 20;
-                    path.Points = new PointCollection([new(start.X, start.Y + 54), new(start.X, mid), new(end.X, mid), end]);
-                    drawing.Children.Add(path);
-                }
-
-        var cleanup = form!.ReadValue(["cleanup", "enabled"])?.GetValue<bool>() != false;
-        foreach (var card in cards)
-        {
-            var (kind, _, icon, _) = Palette.FirstOrDefault(item => item.Kind == card.Kind);
-            var label = StageLabel(card, cards);
-            if (kind == "v8.cleanup") label = cleanup ? "Очистка после сборки" : "Сохранить ресурсы";
-            var caption = card.Kind == "v8.test.va" ? $"{card.Steps.Length} поток(а)" : TimeoutText(card.Steps[0].Id);
-            var tile = Button(CardBody(icon, label, caption), () => SelectStage(card.Id));
-            System.Windows.Automation.AutomationProperties.SetName(tile, label);
-            tile.Width = card.Kind == "v8.cleanup" ? 198 : nodeWidth;
-            tile.Height = card.Kind == "v8.cleanup" ? 33 : 54;
-            tile.Tag = card.Id;
-            tile.HorizontalContentAlignment = HorizontalAlignment.Left;
-            if (card.Id == selected) tile.SetResourceReference(BorderBrushProperty, "AccentBrush");
-            if (card.Kind is not ("v8.prepare" or "v8.cleanup"))
+            var remaining = cards.Where(card => PipelineDraft.Phase(card.Kind) == phase).ToList();
+            var ids = remaining.Select(card => card.Id).ToHashSet(StringComparer.Ordinal);
+            var drawn = new HashSet<string>(StringComparer.Ordinal);
+            var rows = new List<Card[]>();
+            while (remaining.Count > 0)
             {
-                EnableDrag(tile, StageDrag, card.Id);
-                var menu = new ContextMenu();
-                var move = new MenuItem { Header = "Переместить…" };
-                move.Click += (_, _) => { moving = card.Id; insertion = null; Render(); };
-                menu.Items.Add(move);
-                tile.ContextMenu = menu;
+                var ready = remaining.Where(card => card.Parents.All(parent => !ids.Contains(parent) || drawn.Contains(parent))).ToArray();
+                if (ready.Length == 0) ready = remaining.ToArray();
+                foreach (var card in ready) { drawn.Add(card.Id); remaining.Remove(card); }
+                rows.Add(ready);
             }
-            if (card.Kind != "v8.cleanup") SetDrop(tile, card.Id);
-            Canvas.SetLeft(tile, points[card.Id].X - tile.Width / 2);
-            Canvas.SetTop(tile, points[card.Id].Y);
-            drawing.Children.Add(tile);
+            return rows;
+        }).ToArray();
+        var columns = zones.SelectMany(rows => rows).Select(row => row.Length).DefaultIfEmpty(1).Max();
+        var width = Math.Max(960d, columns * 220 + phaseLeft * 2);
+        var drawing = new Canvas { Width = width };
+        var connector = new SolidColorBrush(Color.FromRgb(104, 134, 155));
+        var cloneIcon = new TextBlock { Text = "\uE72E", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 13,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0), Foreground = connector };
+        var cloneContent = new StackPanel { Orientation = Orientation.Horizontal };
+        cloneContent.Children.Add(cloneIcon);
+        cloneContent.Children.Add(new TextBlock { Text = "Клонирование репозитория", FontSize = 12 });
+        var clone = Chrome(cloneContent, "RaisedBrush");
+        clone.Width = 214;
+        clone.CornerRadius = new CornerRadius(14);
+        clone.Padding = new Thickness(10, 5, 10, 5);
+        Put(clone, (width - clone.Width) / 2, 8);
 
-            if ((insertion is not null || moving is not null) && card.Kind != "v8.cleanup" && card.Id != moving)
-                AddTarget("↓ После " + label, card.Id, points[card.Id].X, points[card.Id].Y + 58);
-        }
-        if (insertion is not null || moving is not null)
+        var y = 55d;
+        Line(new Point(width / 2, 36), new Point(width / 2, y));
+        for (var phase = 0; phase < zones.Length; phase++)
         {
-            AddTarget("+ Параллельная ветка", null, 112, Math.Max(16, height - 33));
-            AddTarget("↓ После объединения", PipelineDraft.JoinTarget, width - 113, Math.Max(16, height - 33));
+            var rows = zones[phase];
+            var zoneCards = rows.SelectMany(row => row).ToArray();
+            var armed = activePhase == phase;
+            var pitch = armed ? 92 : 73;
+            var headSlot = armed && phase == 2 ? 35 : 0;
+            var height = rows.Count == 0 ? 56 : 16 + headSlot + rows.Count * pitch;
+            var outline = new Border
+            {
+                Width = width - phaseLeft * 2, Height = height, CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Color.FromArgb(78, 28, 48, 65)),
+                BorderThickness = new Thickness(1)
+            };
+            outline.SetResourceReference(Border.BorderBrushProperty, armed ? "AccentBrush" : "BorderBrush");
+            Put(outline, phaseLeft, y);
+            var label = new TextBlock { Text = PhaseNames[phase], Padding = new Thickness(7, 0, 7, 0),
+                FontSize = 12, FontWeight = FontWeights.SemiBold };
+            label.SetResourceReference(BackgroundProperty, "BackgroundBrush");
+            label.Foreground = new SolidColorBrush(Color.FromRgb(168, 201, 230));
+            Put(label, phaseLeft + 18, y - 9);
+
+            var points = new Dictionary<string, Point>(StringComparer.Ordinal);
+            var zoneIds = zoneCards.Select(card => card.Id).ToHashSet(StringComparer.Ordinal);
+            var zoneWidth = width - phaseLeft * 2;
+            for (var rowIndex = 0; rowIndex < rows.Count; rowIndex++)
+            {
+                var row = rows[rowIndex];
+                for (var i = 0; i < row.Length; i++)
+                {
+                    var card = row[i];
+                    var x = phaseLeft + zoneWidth * (i + .5) / row.Length;
+                    var localParents = card.Parents.Where(zoneIds.Contains).ToArray();
+                    var parent = localParents.Length == 1 ? points.GetValueOrDefault(localParents[0]) : default;
+                    if (row.Length == 1 && parent != default) x = parent.X;
+                    points[card.Id] = new Point(x, y + 18 + headSlot + rowIndex * pitch);
+                }
+            }
+
+            var rootY = y + 10 + headSlot;
+            var tailY = y + height - 11;
+            if (zoneCards.Length > 0)
+            {
+                Line(new Point(width / 2, y), new Point(width / 2, rootY));
+                Line(new Point(width / 2, tailY), new Point(width / 2, y + height));
+            }
+            var internalParents = zoneCards.SelectMany(card => card.Parents).Where(zoneIds.Contains).ToHashSet(StringComparer.Ordinal);
+            foreach (var card in zoneCards)
+            {
+                var end = points[card.Id];
+                var parents = card.Parents.Where(zoneIds.Contains).Select(id => points[id]).Where(parent => parent.Y < end.Y).ToArray();
+                if (parents.Length == 0) Line(new Point(width / 2, rootY), new Point(end.X, rootY), end);
+                foreach (var parent in parents)
+                    Line(new Point(parent.X, parent.Y + nodeHeight), new Point(parent.X, end.Y - 10), new Point(end.X, end.Y - 10), end);
+                if (!internalParents.Contains(card.Id))
+                    Line(new Point(end.X, end.Y + nodeHeight), new Point(end.X, tailY), new Point(width / 2, tailY));
+            }
+
+            foreach (var card in zoneCards)
+            {
+                var (_, _, icon, _) = Palette.FirstOrDefault(item => item.Kind == card.Kind);
+                var title = StageLabel(card, cards);
+                if (phase == 3) title = form!.ReadValue(["cleanup", "enabled"])?.GetValue<bool>() != false ? "Очистка после сборки" : "Сохранить ресурсы";
+                var count = card.Steps.Length;
+                var timeout = TimeoutText(card.Steps[0].Id);
+                var caption = card.Kind == "v8.test.va" ? $"{count} {(count == 1 ? "поток" : count < 5 ? "потока" : "потоков")}" :
+                    phase == 3 ? null : timeout is { Length: > 1 } && timeout.EndsWith('m') && int.TryParse(timeout[..^1], out _)
+                        ? timeout[..^1] + " мин" : timeout;
+                var tile = Button(CardBody(icon, title, caption), () => SelectStage(card.Id));
+                System.Windows.Automation.AutomationProperties.SetName(tile, title);
+                tile.Width = phase == 3 ? 198 : nodeWidth;
+                tile.Height = nodeHeight;
+                tile.Tag = card.Id;
+                tile.HorizontalContentAlignment = HorizontalAlignment.Left;
+                if (card.Id == selected) tile.SetResourceReference(BorderBrushProperty, "AccentBrush");
+                if (phase is 1 or 2)
+                {
+                    var menu = new ContextMenu();
+                    var move = new MenuItem { Header = "Переместить…" };
+                    move.Click += (_, _) => PreviewInsertion(StageDrag, card.Id, dragging: false);
+                    menu.Items.Add(move);
+                    tile.ContextMenu = menu;
+                }
+                if (phase is 1 or 2 || CanRemove(card, cards)) EnableDrag(tile, StageDrag, card.Id);
+                var point = points[card.Id];
+                Put(tile, point.X - tile.Width / 2, point.Y);
+                if (armed && phase is 1 or 2 && card.Id != moving)
+                    AddTarget("↓ После " + title, card.Id, phase, point.X, point.Y + nodeHeight + 3);
+            }
+
+            if (armed)
+            {
+                if (phase == 1 && rows.Count > 0)
+                {
+                    var first = rows[0].Where(card => card.Id != moving).ToArray();
+                    for (var i = 0; i <= first.Length; i++)
+                    {
+                        var next = i < first.Length ? first[i].Id : "";
+                        var x = first.Length == 0 ? width / 2 : i == 0 ? points[first[0].Id].X - nodeWidth / 2 - 22
+                            : i == first.Length ? points[first[^1].Id].X + nodeWidth / 2 + 22
+                            : (points[first[i - 1].Id].X + points[first[i].Id].X) / 2;
+                        AddTarget("+", PipelineDraft.BranchBefore + next, phase, x, y + 22, side: true);
+                    }
+                }
+                else if (phase == 2 || rows.Count == 0)
+                {
+                    var (title, target) = phase switch
+                    {
+                        0 => ("Подготовка базы", (string?)null),
+                        1 => ("Добавить проверку", PipelineDraft.BranchBefore),
+                        2 => ("В начало результата", PipelineDraft.ResultStart),
+                        _ => ("Очистка после сборки", PipelineDraft.JoinTarget)
+                    };
+                    AddTarget(title, target, phase, width / 2, y + 15);
+                }
+            }
+            else if (rows.Count == 0)
+            {
+                var empty = new TextBlock { Text = "Нет блоков", FontSize = 12, Width = 160, TextAlignment = TextAlignment.Center };
+                empty.SetResourceReference(ForegroundProperty, "MutedBrush");
+                Put(empty, (width - empty.Width) / 2, y + 20);
+            }
+
+            if (phase < zones.Length - 1)
+                Line(new Point(width / 2, y + height), new Point(width / 2, y + height + phaseGap));
+            y += height + phaseGap;
         }
+        drawing.Height = y;
         if (graphSurface is not null) graphSurface.Child = null;
         graphViewport.Show(drawing, reset: !ReferenceEquals(shownGraph, draft));
         shownGraph = draft;
@@ -435,17 +607,60 @@ public partial class PipelineDesigner : UserControl
         graphSurface.Background = DotBackground();
         return graphSurface;
 
-        void AddTarget(string label, string? target, double x, double y)
+        void Put(UIElement element, double x, double top)
         {
-            var drop = Button(label, () => ApplyInsertion(target));
-            drop.Width = 172;
-            drop.Height = 30;
-            drop.SetResourceReference(BorderBrushProperty, "AccentBrush");
-            SetDrop(drop, target);
-            Canvas.SetLeft(drop, x - 86);
-            Canvas.SetTop(drop, y);
-            drawing.Children.Add(drop);
+            Canvas.SetLeft(element, x);
+            Canvas.SetTop(element, top);
+            drawing.Children.Add(element);
         }
+
+        void Line(params Point[] points) => drawing.Children.Add(new Polyline
+        {
+            Points = new PointCollection(points), Stroke = connector, StrokeThickness = 1.4, IsHitTestVisible = false
+        });
+
+        void AddTarget(string label, string? target, int phase, double x, double top, bool side = false)
+        {
+            if (activeKind is null || !CanPlaceAt(activeKind, moving, target, cards)) return;
+            var drop = Button(label, () => ApplyInsertion(target));
+            drop.Width = side ? 30 : 170;
+            drop.Height = side ? 54 : 26;
+            drop.ToolTip = side ? "Вставить рядом как параллельную проверку" : label;
+            System.Windows.Automation.AutomationProperties.SetName(drop, side ? "Вставить рядом как параллельную проверку" : label);
+            drop.Background = new SolidColorBrush(Color.FromRgb(24, 49, 69));
+            drop.BorderBrush = new SolidColorBrush(Color.FromRgb(107, 170, 225));
+            SetDrop(drop, target, phase, cards);
+            Put(drop, x - drop.Width / 2, top);
+        }
+    }
+
+    private static bool CanPlace(string kind, Card[] cards) => kind switch
+    {
+        "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" => cards.Any(card => card.Kind == "v8.prepare"),
+        "report.publish" => cards.Any(card => card.Kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va"),
+        "release.publish" => cards.Any(card => card.Kind is "v8.make.cf" or "v8.make.cfe"),
+        _ => true
+    };
+
+    private static bool CanRemove(Card card, Card[] cards) => card.Kind switch
+    {
+        "v8.prepare" => !cards.Any(item => item.Kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va"),
+        "v8.cleanup" => !cards.Any(item => item.Kind == "v8.prepare"),
+        "v8.make.cf" => !cards.Any(item => item.Kind == "release.publish") || cards.Any(item => item.Kind == "v8.make.cfe"),
+        "v8.make.cfe" => !cards.Any(item => item.Kind == "release.publish") || cards.Any(item => item.Kind == "v8.make.cf"),
+        _ => true
+    };
+
+    private static bool CanPlaceAt(string kind, string? movingId, string? after, Card[] cards)
+    {
+        if (kind is not ("release.publish" or "v8.make.cf" or "v8.make.cfe")) return true;
+        var results = cards.Where(card => PipelineDraft.Phase(card.Kind) == 2 && card.Id != movingId).ToArray();
+        var next = after == PipelineDraft.ResultStart ? 0 : Array.FindIndex(results, card => card.Id == after) + 1;
+        var publication = Array.FindIndex(results, card => card.Kind == "release.publish");
+        if (kind == "release.publish") return results.Take(next).Any(IsBuild) && !results.Skip(next).Any(IsBuild);
+        return publication < 0 || next <= publication;
+
+        static bool IsBuild(Card card) => card.Kind is "v8.make.cf" or "v8.make.cfe";
     }
 
     private FrameworkElement StageSettings(Card stage, Card[] cards)
@@ -454,17 +669,41 @@ public partial class PipelineDesigner : UserControl
         var (_, _, icon, _) = Palette.FirstOrDefault(item => item.Kind == stage.Kind);
         var line = new DockPanel();
         var remove = Button("Удалить этап", () => Change(() => draft!.Remove(stage.Id)));
+        remove.IsEnabled = CanRemove(stage, cards);
         remove.SetResourceReference(ForegroundProperty, "ErrorBrush");
         DockPanel.SetDock(remove, Dock.Right);
         line.Children.Add(remove);
-        line.Children.Add(CardBody(icon, StageLabel(stage, cards), null));
+        var identity = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+        identity.Children.Add(CardBody(icon, StageLabel(stage, cards), null));
+        var code = new TextBlock { Text = stage.Kind, FontFamily = new FontFamily("Consolas"),
+            FontSize = 12, Margin = new Thickness(10, 0, 4, 0), Padding = new Thickness(5, 2, 5, 2),
+            VerticalAlignment = VerticalAlignment.Center, ToolTip = "Имя этапа в YAML" };
+        code.SetResourceReference(BackgroundProperty, "BackgroundBrush");
+        code.SetResourceReference(ForegroundProperty, "MutedBrush");
+        identity.Children.Add(code);
+        var feedback = new TextBlock { VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Margin = new Thickness(6, 0, 0, 0) };
+        feedback.SetResourceReference(ForegroundProperty, "MutedBrush");
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(feedback, System.Windows.Automation.AutomationLiveSetting.Polite);
+        var glyph = new System.Windows.Shapes.Path { Data = Geometry.Parse("M5,5 H13 V13 H5 Z M10,3 V2 H2 V10 H3"), StrokeThickness = 1.2 };
+        glyph.SetResourceReference(Shape.StrokeProperty, "MutedBrush");
+        var copy = Button(glyph, () =>
+        {
+            try { Clipboard.SetText(stage.Kind); feedback.Text = "Скопировано"; }
+            catch (ExternalException) { feedback.Text = "Не удалось скопировать"; }
+        });
+        copy.ToolTip = "Копировать имя этапа";
+        copy.Background = copy.BorderBrush = Brushes.Transparent;
+        System.Windows.Automation.AutomationProperties.SetName(copy, "Копировать " + stage.Kind);
+        identity.Children.Add(copy);
+        identity.Children.Add(feedback);
+        line.Children.Add(identity);
         panel.Children.Add(line);
         var server = HasServerProfile();
         if (stage.Kind == "v8.test.va")
         {
             var after = new ComboBox
             {
-                ItemsSource = cards.Where(card => card.Id != stage.Id && card.Kind != "v8.cleanup")
+                ItemsSource = cards.Where(card => card.Id != stage.Id && PipelineDraft.Phase(card.Kind) <= 1)
                     .Select(card => new KeyValuePair<string, string>(card.Id, StageLabel(card, cards))).ToArray(),
                 DisplayMemberPath = "Value", SelectedValuePath = "Key",
                 SelectedValue = stage.Parents.Count == 1 ? stage.Parents[0] : null,
@@ -472,7 +711,12 @@ public partial class PipelineDesigner : UserControl
             };
             System.Windows.Automation.AutomationProperties.SetName(after, "Запускать блок после");
             System.Windows.Automation.AutomationProperties.SetAutomationId(after, "vanessa-" + stage.Id + "-parent");
-            after.SelectionChanged += (_, _) => { if (after.SelectedValue is string id) Change(() => draft!.Move(stage.Id, id)); };
+            after.SelectionChanged += (_, _) =>
+            {
+                if (after.SelectedValue is not string id) return;
+                var target = cards.Any(card => card.Id == id && card.Kind == "v8.prepare") ? PipelineDraft.BranchBefore : id;
+                Change(() => draft!.Move(stage.Id, target));
+            };
             var dependency = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 9) };
             dependency.Children.Add(new TextBlock { Text = "Запускать блок после", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 9, 0) });
             dependency.Children.Add(after);
@@ -659,12 +903,20 @@ public partial class PipelineDesigner : UserControl
         else if (insertion is { } kind) Change(() => selected = draft!.Insert(kind, after));
     }
 
-    private void SetDrop(UIElement surface, string? after)
+    private void SetDrop(UIElement surface, string? after, int phase, Card[] cards)
     {
+        bool Allowed(IDataObject data)
+        {
+            var id = data.GetData(StageDrag) as string;
+            var kind = data.GetData(PaletteDrag) as string ?? cards.FirstOrDefault(card => card.Id == id)?.Kind;
+            return kind is not null && (id is null || id != after)
+                && PipelineDraft.Phase(kind) == phase && CanPlace(kind, cards) && CanPlaceAt(kind, id, after, cards);
+        }
+
         surface.AllowDrop = true;
         surface.DragOver += (_, args) =>
         {
-            var allowed = args.Data.GetDataPresent(PaletteDrag) || args.Data.GetDataPresent(StageDrag) && !Equals(args.Data.GetData(StageDrag), after);
+            var allowed = Allowed(args.Data);
             if (allowed && surface is Control target) target.SetResourceReference(BorderBrushProperty, "AccentBrush");
             DropEffects(args, allowed);
         };
@@ -674,6 +926,7 @@ public partial class PipelineDesigner : UserControl
         };
         surface.Drop += (_, args) =>
         {
+            if (!Allowed(args.Data)) { DropEffects(args, false); return; }
             if (args.Data.GetData(PaletteDrag) is string kind)
                 Change(() => selected = draft!.Insert(kind, after));
             else if (args.Data.GetData(StageDrag) is string id)
@@ -688,6 +941,14 @@ public partial class PipelineDesigner : UserControl
         args.Handled = true;
     }
 
+    private void PreviewInsertion(string format, string value, bool dragging)
+    {
+        insertion = format == PaletteDrag ? value : null;
+        moving = format == StageDrag ? value : null;
+        draggingFromScheme = dragging && format == StageDrag;
+        Render();
+    }
+
     private void EnableDrag(Button element, string format, string value)
     {
         Point start = default;
@@ -697,13 +958,12 @@ public partial class PipelineDesigner : UserControl
             if (args.LeftButton != MouseButtonState.Pressed) return;
             var delta = args.GetPosition(element) - start;
             if (Math.Abs(delta.X) < SystemParameters.MinimumHorizontalDragDistance && Math.Abs(delta.Y) < SystemParameters.MinimumVerticalDragDistance) return;
-            insertion = format == PaletteDrag ? value : null;
-            moving = format == StageDrag ? value : null;
-            Render();
+            PreviewInsertion(format, value, dragging: true);
             try { DragDrop.DoDragDrop(this, new DataObject(format, value), DragDropEffects.Move); }
             finally
             {
                 insertion = moving = null;
+                draggingFromScheme = false;
                 Render();
             }
         };
@@ -717,14 +977,20 @@ public partial class PipelineDesigner : UserControl
         Render();
     }
 
-    private void PipelineName(bool rename)
+    private void PipelineName(bool rename, bool template = false)
     {
         if (rename && draft is null) return;
-        var entry = new TextBox { Text = rename ? draft!.Name : "", Margin = new Thickness(10) };
+        var suggestion = "ci-template";
+        for (var index = 2; Names().Contains(suggestion); index++) suggestion = $"ci-template-{index}";
+        var entry = new TextBox { Text = rename ? draft!.Name : template ? suggestion : "", Margin = new Thickness(10) };
         var panel = new StackPanel();
         panel.Children.Add(entry);
-        var dialog = new Window { Owner = Window.GetWindow(this), Content = panel, Title = rename ? "Имя конвейера" : "Новый конвейер", Width = 320, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-        panel.Children.Add(Button("Применить", () =>
+        var dialog = new Window { Owner = Window.GetWindow(this), Content = panel, Title = rename ? "Имя конвейера" : template ? "Конвейер по шаблону" : "Новый конвейер", Width = 320, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(10) };
+        var cancel = Button("Отменить", () => dialog.Close());
+        cancel.IsCancel = true;
+        actions.Children.Add(cancel);
+        var apply = Button(template ? "Создать" : "Применить", () =>
         {
             var name = entry.Text.Trim();
             if (name.Length == 0 || Names().Contains(name)) return;
@@ -740,26 +1006,87 @@ public partial class PipelineDesigner : UserControl
                         form.SetValue(["default_pipeline"], JsonValue.Create(name));
                     drafts.Remove(previous);
                 }
-                else form!.SetValue(["pipelines", name], new JsonArray());
+                else
+                {
+                    if (template) CreatePipelineFromTemplate(name);
+                    else form!.SetValue(["pipelines", name], new JsonArray());
+                }
                 draft = GetDraft(name);
+                selected = template ? "vanessa" : null;
             });
             dialog.Close();
-        }));
+        });
+        apply.IsDefault = true;
+        apply.Margin = new Thickness(8, 0, 0, 0);
+        actions.Children.Add(apply);
+        panel.Children.Add(actions);
+        dialog.ShowInTaskbar = false;
+        dialog.SetResourceReference(BackgroundProperty, "SurfaceBrush");
+        dialog.SetResourceReference(ForegroundProperty, "TextBrush");
+        dialog.Loaded += (_, _) => { entry.Focus(); entry.SelectAll(); };
         dialog.ShowDialog();
+    }
+
+    internal void CreatePipelineFromTemplate(string name)
+    {
+        var first = Names().Length == 0;
+        form!.SetValue(["pipelines", name], PipelineDraft.SimpleTemplate());
+        if (first) form.SetValue(["default_pipeline"], JsonValue.Create(name));
     }
 
     private void DeletePipeline()
     {
-        if (draft is null || MessageBox.Show(Window.GetWindow(this), $"Удалить конвейер «{draft.Name}»?", "Конвейер", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
-            return;
-        Change(() =>
+        if (draft is null) return;
+        var name = draft.Name;
+        var next = Names().FirstOrDefault(candidate => candidate != name);
+        var isDefault = form!.ReadValue(["default_pipeline"])?.ToString() == name;
+        var detail = next is null ? "Это последний конвейер. Список останется пустым."
+            : isDefault ? $"«{next}» станет конвейером по умолчанию." : $"Откроется «{next}».";
+        if (ConfirmPipelineRemoval(name, detail)) Change(() => RemovePipeline(name));
+    }
+
+    private bool ConfirmPipelineRemoval(string name, string detail)
+    {
+        var panel = new StackPanel { Margin = new Thickness(18) };
+        var dialog = new Window
         {
-            form!.Remove(["pipelines", draft.Name]);
-            if (form.ReadValue(["default_pipeline"])?.ToString() == draft.Name)
-                form.Remove(["default_pipeline"]);
-            drafts.Remove(draft.Name);
-            draft = Names().FirstOrDefault() is { } next ? GetDraft(next) : null;
-        });
+            Owner = Window.GetWindow(this), Content = panel, Title = "Удаление конвейера", Width = 430,
+            SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
+        dialog.SetResourceReference(BackgroundProperty, "SurfaceBrush");
+        dialog.SetResourceReference(ForegroundProperty, "TextBrush");
+        panel.Children.Add(new TextBlock { Text = $"Удалить конвейер «{name}»?", FontWeight = FontWeights.SemiBold,
+            FontSize = 16, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
+        var info = new TextBlock { Text = detail, TextWrapping = TextWrapping.Wrap };
+        info.SetResourceReference(ForegroundProperty, "MutedBrush");
+        panel.Children.Add(info);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 16, 0, 0) };
+        var cancel = Button("Отменить", () => dialog.DialogResult = false);
+        cancel.IsCancel = cancel.IsDefault = true;
+        actions.Children.Add(cancel);
+        var delete = Button("Удалить", () => dialog.DialogResult = true);
+        delete.SetResourceReference(BackgroundProperty, "BrandBrush");
+        delete.Margin = new Thickness(8, 0, 0, 0);
+        actions.Children.Add(delete);
+        panel.Children.Add(actions);
+        dialog.Loaded += (_, _) => cancel.Focus();
+        return dialog.ShowDialog() == true;
+    }
+
+    internal void RemovePipeline(string name)
+    {
+        form!.Remove(["pipelines", name]);
+        var next = Names().FirstOrDefault();
+        if (form.ReadValue(["default_pipeline"])?.ToString() == name)
+        {
+            if (next is null) form.Remove(["default_pipeline"]);
+            else form.SetValue(["default_pipeline"], JsonValue.Create(next));
+        }
+        drafts.Remove(name);
+        draft = next is null ? null : GetDraft(next);
+        selected = null;
     }
 
     private static Button Button(object content, Action click)

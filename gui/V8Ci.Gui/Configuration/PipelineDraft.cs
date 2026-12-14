@@ -7,6 +7,8 @@ public sealed record PipelineDraftStep(string Id, string Kind, string? Block, IR
 public sealed class PipelineDraft(ConfigurationForm form, string name)
 {
     public const string JoinTarget = "@join";
+    internal const string ResultStart = "@result";
+    internal const string BranchBefore = "@branch:";
     private readonly string[] path = ["pipelines", name];
     private readonly Stack<JsonNode?> undo = new();
     private readonly Stack<JsonNode?> redo = new();
@@ -15,6 +17,24 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     public bool CanUndo => undo.Count > 0;
     public bool CanRedo => redo.Count > 0;
     public bool CanEdit => form.ReadValue(["version"])?.ToString() == "2";
+    internal static JsonObject SimpleTemplate() => (JsonObject)JsonNode.Parse("""
+        {"steps":[
+          {"id":"prepare","step":"v8.prepare","timeout":"8m"},
+          {"id":"vanessa-stream","step":"v8.test.va","block":"vanessa","needs":["prepare"],"timeout":"15m"},
+          {"id":"syntax","step":"v8.syntax","needs":["prepare"],"timeout":"20m"},
+          {"id":"yaxunit","step":"v8.test.yaxunit","needs":["prepare"],"timeout":"4m"},
+          {"id":"report","step":"report.publish","needs":["vanessa","syntax","yaxunit"],"timeout":"5m"},
+          {"id":"cleanup","step":"v8.cleanup"}
+        ]}
+        """)!;
+
+    internal static int Phase(string kind) => kind switch
+    {
+        "v8.prepare" => 0,
+        "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" or "sonar.scan" => 1,
+        "v8.cleanup" => 3,
+        _ => 2
+    };
     public string Description => (form.ReadValue(path) as JsonObject)?["description"]?.GetValue<string>() ?? "";
     public IReadOnlyList<PipelineDraftStep> Steps => Nodes(Preview()).Select(node => new PipelineDraftStep(
         Text(node, "id")!, Text(node, "step")!, Text(node, "block"), Needs(node), Text(node, "database"),
@@ -216,8 +236,11 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             throw new InvalidOperationException("Добавьте подготовку базы перед проверками.");
         if (kinds.Contains("report.publish") && !kinds.Any(kind => kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va"))
             throw new InvalidOperationException("Для отчёта нужна хотя бы одна проверка.");
-        if (kinds.Contains("release.publish") && !kinds.Any(kind => kind is "v8.make.cf" or "v8.make.cfe"))
-            throw new InvalidOperationException("Для публикации нужна сборка CF или CFE.");
+        var publication = Array.IndexOf(kinds, "release.publish");
+        if (publication >= 0 &&
+            (!kinds.Take(publication).Any(kind => kind is "v8.make.cf" or "v8.make.cfe") ||
+                kinds.Skip(publication + 1).Any(kind => kind is "v8.make.cf" or "v8.make.cfe")))
+            throw new InvalidOperationException("Публикация должна идти после всех этапов сборки CF и CFE.");
     }
 
     private void Save(JsonNode? value)
@@ -279,6 +302,43 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     {
         var steps = StepsArray(draft);
         var nodes = Nodes(draft).ToArray();
+        if (after == ResultStart)
+        {
+            var results = nodes.Where(node => Phase(Text(node, "step")!) == 2).ToArray();
+            var resultIds = results.Select(GroupId).ToHashSet(StringComparer.Ordinal);
+            var before = nodes.Where(node => Phase(Text(node, "step")!) < 2).ToArray();
+            var ancestors = before.SelectMany(Needs).ToHashSet(StringComparer.Ordinal);
+            var parents = before.Select(GroupId).Distinct().Where(id => !ancestors.Contains(id)).ToArray();
+            foreach (var root in results.Where(node => !Needs(node).Any(resultIds.Contains)))
+                root["needs"] = Names(Needs(root).Append(identity).Distinct());
+            var index = Array.FindIndex(nodes, node => Phase(Text(node, "step")!) >= 2);
+            if (index < 0) index = steps.Count;
+            foreach (var item in items)
+            {
+                item["needs"] = Names(parents);
+                steps.Insert(index++, item);
+            }
+            return;
+        }
+        if (after?.StartsWith(BranchBefore, StringComparison.Ordinal) == true)
+        {
+            var beforeId = after[BranchBefore.Length..];
+            var first = beforeId.Length == 0 ? nodes.FirstOrDefault(node => Phase(Text(node, "step")!) >= 2)
+                : nodes.FirstOrDefault(node => GroupId(node) == beforeId);
+            var index = first is null ? steps.Count : steps.IndexOf(first);
+            var prepare = nodes.FirstOrDefault(node => Text(node, "step") == "v8.prepare");
+            if (prepare is not null) index = Math.Max(index, steps.IndexOf(prepare) + 1);
+            foreach (var item in items)
+            {
+                item["needs"] = Names(prepare is null ? [] : [GroupId(prepare)]);
+                steps.Insert(index++, item);
+            }
+            var results = nodes.Where(node => Phase(Text(node, "step")!) == 2).ToArray();
+            var resultIds = results.Select(GroupId).ToHashSet(StringComparer.Ordinal);
+            foreach (var result in results.Where(node => !Needs(node).Any(resultIds.Contains)))
+                result["needs"] = Names(Needs(result).Append(identity).Distinct());
+            return;
+        }
         if (after is null)
         {
             var anchor = nodes.FirstOrDefault(node => Text(node, "step") == "v8.prepare");
