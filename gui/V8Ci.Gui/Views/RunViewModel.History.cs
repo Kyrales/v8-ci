@@ -5,6 +5,9 @@ using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Views;
 
+public sealed record RunTestRow(string Id, string Name, string Details, string Status, string State,
+    long? Total, long? Passed, long? Failed, long? Skipped, long? Errors, bool IsSyntax);
+
 public sealed record ResultArtifact(string Name, string RelativePath, int FileCount, bool Available, string Status);
 
 public sealed partial class RunViewModel
@@ -23,6 +26,33 @@ public sealed partial class RunViewModel
     }
     private string? allurePublicationStatus;
     public string AllureStatus => HasAllureReport ? "Allure: открыть отчёт ↗" : allurePublicationStatus ?? "Allure: нет данных";
+    public IReadOnlyList<RunTestRow> ResultRows => CurrentRun is { } run
+        ? BuildResultRows(run).Select(row => row with { Name = MaskResult(row.Name), Details = MaskResult(row.Details) }).ToArray()
+        : [];
+
+    internal static IReadOnlyList<RunTestRow> BuildResultRows(RunObservation run) => run.Plan
+        .Where(plan => !plan.IsVaBarrier && (plan.Kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" ||
+            plan.Id is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" || plan.VaGroupIndex is not null))
+        .OrderBy(plan => plan.Kind == "v8.syntax" || plan.Id == "v8.syntax" ? 0 : 1)
+        .ThenBy(plan => plan.Order)
+        .Select(plan =>
+        {
+            var stage = run.Stages.FirstOrDefault(stage => stage.Id == plan.Id);
+            var state = stage?.State ?? "waiting";
+            var status = state == "test-failed" ? "Не пройдены" : new StageNode(plan.Id, null, plan.Name, state, 0, null).StatusText;
+            var counts = state is "running" or "pending" or "ready" or "waiting" ? null : stage?.Counters;
+            var syntax = stage?.Syntax;
+            var isSyntax = plan.Kind == "v8.syntax" || plan.Id == "v8.syntax";
+            var details = stage?.Executions.LastOrDefault()?.EmptySelection == true ? "Отбор пуст · " + plan.GroupDetails : plan.GroupDetails;
+            return new RunTestRow(plan.Id, plan.Name, details, status, state,
+                counts?.Total, counts?.Passed, isSyntax ? null : counts?.Failed, syntax?.Excluded ?? counts?.Skipped,
+                isSyntax ? syntax?.Remaining ?? counts?.Errors : counts?.Errors, isSyntax);
+        }).ToArray();
+
+    internal string? GetStageFailure(string id) =>
+        ResultIssues.LastOrDefault(issue => !issue.Warning && issue.Step == id)?.Message;
+
+    internal string MaskResultDetail(string value) => MaskResult(value);
     public string ResultTestCounts => CurrentRun is { } run && run.Stages.Any(stage => stage.Id == "v8.syntax" || stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null) ? MaskResult(ResultSummary.TestResults(run)) : "";
     public string ResultExecutionStatus => RunStatus + (Stages.Where(stage => stage.State == "running").Select(stage => stage.Name).ToArray() is { Length: > 0 } names ? " · " + string.Join(", ", names) : "");
     public string ResultCleanup => CurrentRun is { Cleanup: not null } run && run.Cleanup != new ObservedCleanup(0, 0, false) ? ResultSummary.CleanupStatus(run) : "";
@@ -95,7 +125,7 @@ public sealed partial class RunViewModel
     private string MaskResult(string value)
     { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
     private void ResultChanged()
-    { foreach (var name in new[] { nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
+    { foreach (var name in new[] { nameof(ResultRows), nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
     public string? GetArtifactFolder(ResultArtifact artifact)
     {
         if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&

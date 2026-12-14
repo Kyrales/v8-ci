@@ -412,3 +412,29 @@ public sealed class PipelineGraphTests
         }
     }
 }
+
+public sealed class MultipleVanessaGraphTests
+{
+    [Fact]
+    public void ExpandedVanessaBlocksCollapseIndependentlyAndKeepTheirOwnStatus()
+    {
+        PlannedStage Node(string id, int order, params string[] parents) => new(id, order, id, "") { PredecessorIds = parents };
+        var firstBarrier = "v8.test.va.barrier.basic";
+        var secondBarrier = "v8.test.va.barrier.business";
+        var plan = new[]
+        {
+            Node("prep", 1),
+            Node("smoke", 2, "prep") with { VaGroupIndex = 0 },
+            Node(firstBarrier, 3, "smoke") with { IsVaBarrier = true, Name = "Завершение Vanessa" },
+            Node("sales", 4, "prep") with { VaGroupIndex = 1 },
+            Node(secondBarrier, 5, "sales") with { IsVaBarrier = true, Name = "Завершение Vanessa" },
+        };
+        var graph = PipelineGraphLayout.Build(plan, new HashSet<string> { firstBarrier });
+        Assert.Contains(graph.Nodes, node => node.Id == "smoke");
+        Assert.DoesNotContain(graph.Nodes, node => node.Id == "sales");
+        var second = Assert.Single(graph.Nodes, node => node.Id == secondBarrier);
+        Assert.Equal("running", PipelineGraphLayout.AggregateState(second,
+            [new("sales", null, "", "running", 1, null), new(secondBarrier, null, "", "waiting", 0, null),
+                new(firstBarrier, null, "", "infra-failed", 1, 100)]));
+    }
+}

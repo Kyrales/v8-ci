@@ -383,3 +383,40 @@ public sealed class RunObservationTests
         finally { Directory.Delete(root, true); }
     }
 }
+
+public sealed class RunSummaryTableTests
+{
+    [Fact]
+    public void RunSummaryOnlyLinksPositiveFailuresErrorsAndInfrastructure()
+    {
+        Sta.Run(() =>
+        {
+            var table = new V8Ci.Gui.Views.RunSummaryTable
+            {
+                Rows =
+                [
+                    new("syntax", "Синтаксис", "", "Не пройдены", "test-failed", null, null, null, 15, 1, true),
+                    new("unit", "YAxUnit", "", "Не пройдены", "test-failed", 8, 5, 2, 0, 1, false),
+                    new("sales", "Vanessa", "Теги: Продажи", "Ошибка инфраструктуры", "infra-failed", null, null, null, null, null, false),
+                    new("smoke", "Vanessa", "Теги: Дымовые", "В работе", "running", null, null, null, null, null, false),
+                ],
+            };
+            var links = Children(table).OfType<System.Windows.Controls.Button>().ToArray();
+            Assert.Equal(new[] { "syntax/errors", "unit/failed", "unit/errors", "sales/infrastructure" },
+                links.Select(link => link.Tag?.ToString()));
+            var opened = new List<string>();
+            table.DetailRequested += (_, args) => opened.Add(args.Id + "/" + args.Category);
+            links[1].RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            Assert.Equal(new[] { "unit/failed" }, opened);
+        });
+    }
+
+    private static IEnumerable<System.Windows.DependencyObject> Children(System.Windows.DependencyObject element)
+    {
+        foreach (var child in System.Windows.LogicalTreeHelper.GetChildren(element).OfType<System.Windows.DependencyObject>())
+        {
+            yield return child;
+            foreach (var item in Children(child)) yield return item;
+        }
+    }
+}

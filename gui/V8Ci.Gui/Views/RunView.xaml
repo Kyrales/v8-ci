@@ -50,18 +50,25 @@
 
   </StackPanel>
   <Border Background="{DynamicResource RaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,8,0,6"><Border.Style><Style TargetType="Border"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding HasCurrentRun}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></Border.Style><StackPanel>
-<DockPanel><Button DockPanel.Dock="Right" Content="Копировать ID сборки" Click="CopyRunId" Margin="12,0,0,0"/><StackPanel><TextBlock Text="{Binding ResultExecutionStatus}" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap"/><TextBlock Text="{Binding ResultRunId}" FontFamily="Consolas" FontSize="12" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,3,0,0"/></StackPanel></DockPanel>
-<WrapPanel Margin="0,5,0,0"><TextBlock Text="{Binding ResultStartedLabel}" Foreground="{DynamicResource MutedBrush}" Margin="0,0,20,0"/><TextBlock Text="{Binding ResultDurationLabel}" Foreground="{DynamicResource MutedBrush}" Margin="0,0,20,0"/><TextBlock Text="{Binding ResultBranchLabel}" Foreground="{DynamicResource MutedBrush}" TextTrimming="CharacterEllipsis" ToolTip="{Binding ResultBranchLabel}"/></WrapPanel>
+<DockPanel Margin="0,0,0,6">
+ <Button DockPanel.Dock="Right" Content="⧉" Click="CopyRunId" ToolTip="Копировать ID сборки" AutomationProperties.Name="Копировать ID сборки" Margin="4,0,0,0"/>
+ <TextBlock DockPanel.Dock="Right" Text="{Binding ResultRunId}" FontFamily="Consolas" FontSize="11" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+ <WrapPanel>
+  <TextBlock Text="{Binding RunStatus}" FontSize="16" FontWeight="SemiBold" Focusable="False" VerticalAlignment="Center" Margin="0,0,14,0"/>
+  <TextBlock Text="{Binding ResultDurationLabel}" VerticalAlignment="Center" Margin="0,0,16,0"/>
+  <TextBlock Text="{Binding ResultBranchLabel}" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,16,0"/>
+  <TextBlock Text="{Binding ResultStartedLabel}" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+ </WrapPanel>
+</DockPanel>
 <TextBlock Style="{StaticResource OptionalText}" Text="{Binding InvocationStatus}" Foreground="{DynamicResource MutedBrush}"/>
-<TextBlock Style="{StaticResource OptionalText}" Text="{Binding ResultTestCounts}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+<views:RunSummaryTable Rows="{Binding ResultRows}" DetailRequested="OpenTestDetail" Margin="0,4,0,4"/>
 <TextBlock Style="{StaticResource OptionalText}" Text="{Binding ResultCleanup}" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,4,0,0"/>
-<Button Visibility="{Binding ShowAllureControl, Converter={StaticResource BoolToVisibility}}" Content="{Binding AllureStatus}" Click="OpenAllure" IsEnabled="{Binding HasAllureReport}" HorizontalAlignment="Left" Margin="0,6,0,0"/>
-<StackPanel Visibility="{Binding ShowSonarControl, Converter={StaticResource BoolToVisibility}}" Margin="0,6,0,0">
-<TextBlock Text="{Binding SonarStatus}" TextWrapping="Wrap"/>
-<Button Content="Открыть SonarQube ↗" Click="OpenSonar" IsEnabled="{Binding HasSonarReport}" HorizontalAlignment="Left" Margin="0,4,0,0"/>
-</StackPanel>
+<WrapPanel Margin="0,4,0,0">
+ <Button Visibility="{Binding HasAllureReport, Converter={StaticResource BoolToVisibility}}" Content="Отчёт Allure ↗" Click="OpenAllure" Margin="0,0,8,0"/>
+ <Button Visibility="{Binding HasSonarReport, Converter={StaticResource BoolToVisibility}}" Content="SonarQube ↗" Click="OpenSonar"/>
+</WrapPanel>
 <Expander Header="Артефакты" Foreground="{DynamicResource TextBrush}" Margin="0,10,0,0"><Expander.Style><Style TargetType="Expander" BasedOn="{StaticResource {x:Type Expander}}"><Style.Triggers><DataTrigger Binding="{Binding ResultArtifacts.Count}" Value="0"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></Expander.Style><ItemsControl ItemsSource="{Binding ResultArtifacts}"><ItemsControl.ItemTemplate><DataTemplate><DockPanel Margin="0,8"><Button DockPanel.Dock="Right" Content="{Binding Status}" Click="OpenArtifactFolder" IsEnabled="{Binding Available}" Margin="12,0,0,0"/><StackPanel><TextBlock Text="{Binding Name}" TextWrapping="Wrap"/><TextBlock Text="{Binding FileCount, StringFormat=Файлов: {0}}" Foreground="{DynamicResource MutedBrush}"/></StackPanel></DockPanel></DataTemplate></ItemsControl.ItemTemplate></ItemsControl></Expander>
-</StackPanel></Border><Border x:Name="RunGraphHost"><views:PipelineGraphView x:Name="StageGraphView" Plan="{Binding GraphPlan}" Stages="{Binding Stages}" Selection="{Binding GraphSelection}" SelectedStageIds="{Binding GraphSelectedIds}" SelectionEditable="{Binding InputsEditable}" StageSelected="StageSelected" Margin="0,12,0,0"/></Border>
+</StackPanel></Border><Border x:Name="RunGraphHost"><views:PipelineGraphView x:Name="StageGraphView" Plan="{Binding GraphPlan}" Stages="{Binding Stages}" Selection="{Binding GraphSelection}" SelectedStageIds="{Binding GraphSelectedIds}" SelectionEditable="{Binding InputsEditable}" StageSelected="StageSelected" FailureRequested="OpenTestDetail" Margin="0,12,0,0"/></Border>
   <Expander Header="Журнал этапов" IsExpanded="False" Margin="0,12,0,0" Foreground="{DynamicResource TextBrush}">
   <StackPanel Margin="0,10,0,0">
   <TextBlock Text="{Binding StageLogUnavailableMessage}" Style="{StaticResource OptionalText}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
