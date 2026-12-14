@@ -6,6 +6,27 @@
             <ResourceDictionary.MergedDictionaries>
                 <ResourceDictionary Source="../Theme/PipelineIcons.xaml"/>
             </ResourceDictionary.MergedDictionaries>
+            <Style x:Key="PropertiesSplitter" TargetType="GridSplitter">
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="GridSplitter">
+                            <Grid Background="Transparent">
+                                <Border Height="1" Background="{DynamicResource BorderBrush}" VerticalAlignment="Center"/>
+                                <Border x:Name="Handle" Width="36" Height="3" CornerRadius="1.5"
+                                        Background="{DynamicResource MutedBrush}"/>
+                            </Grid>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Handle" Property="Background" Value="{DynamicResource TextBrush}"/>
+                                </Trigger>
+                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                    <Setter TargetName="Handle" Property="Background" Value="{DynamicResource TextBrush}"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
         </ResourceDictionary>
     </UserControl.Resources>
     <Grid x:Name="Workspace"/>

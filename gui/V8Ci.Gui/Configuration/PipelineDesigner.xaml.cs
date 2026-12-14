@@ -43,7 +43,13 @@ public partial class PipelineDesigner : UserControl
     private string? moving;
     private bool draggingFromScheme;
     private string? error;
-    private readonly GraphViewport graphViewport = new(minimumHeight: 260);
+    private readonly GraphViewport graphViewport = new(minimumHeight: 260) { FillAvailableHeight = true };
+    private Grid? page;
+    private ScrollContentPresenter? pageViewport;
+    private RowDefinition? graphRow;
+    private RowDefinition? propertiesRow;
+    private GridLength graphShare = new(3, GridUnitType.Star);
+    private GridLength propertiesShare = new(1, GridUnitType.Star);
     private Border? graphSurface;
     private PipelineDraft? shownGraph;
 
@@ -51,6 +57,8 @@ public partial class PipelineDesigner : UserControl
     {
         InitializeComponent();
         InitializeSchemeCheck();
+        LayoutUpdated += FitWorkspaceToPage;
+        Unloaded += (_, _) => pageViewport = null;
         PreviewKeyDown += (_, args) =>
         {
             if (args.Key == Key.Escape && (insertion is not null || moving is not null))
@@ -140,15 +148,24 @@ public partial class PipelineDesigner : UserControl
 
     private void Render()
     {
+        if (propertiesRow is not null && graphRow is not null)
+        {
+            graphShare = graphRow.Height;
+            propertiesShare = propertiesRow.Height;
+        }
+        graphRow = propertiesRow = null;
         Workspace.Children.Clear();
         if (form is null) return;
         UpdateSchemeCheck();
-        var page = new StackPanel();
+        page = new Grid();
+        page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        page.RowDefinitions.Add(new RowDefinition());
+        page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Workspace.Children.Add(page);
         page.Children.Add(Header());
         if (draft is null)
         {
-            page.Children.Add(new TextBlock { Text = "Конвейеров пока нет", Margin = new Thickness(12) });
+            AddToRow(page, new TextBlock { Text = "Конвейеров пока нет", Margin = new Thickness(12) }, 1);
             return;
         }
 
@@ -165,7 +182,7 @@ public partial class PipelineDesigner : UserControl
         }
         catch (InvalidOperationException failure)
         {
-            page.Children.Add(new TextBlock { Text = failure.Message, TextWrapping = TextWrapping.Wrap });
+            AddToRow(page, new TextBlock { Text = failure.Message, TextWrapping = TextWrapping.Wrap }, 1);
             return;
         }
         if (selected is null || !cards.Any(card => card.Id == selected)) selected = cards.FirstOrDefault()?.Id;
@@ -173,25 +190,66 @@ public partial class PipelineDesigner : UserControl
         var content = new Grid();
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(184) });
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var palette = BuildPalette(cards);
+        var palette = new ScrollViewer
+        {
+            Content = BuildPalette(cards), VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
         content.Children.Add(palette);
-        var main = new StackPanel();
+        var main = new Grid();
         Grid.SetColumn(main, 1);
         content.Children.Add(main);
+        main.RowDefinitions.Add(graphRow = new RowDefinition { Height = graphShare, MinHeight = 120 });
+        main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        main.RowDefinitions.Add(propertiesRow = new RowDefinition { Height = new GridLength(0) });
+        main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         main.Children.Add(Scheme(cards));
-        var properties = new StackPanel();
         if (cards.FirstOrDefault(card => card.Id == selected) is { } stage)
-            properties.Children.Add(StageSettings(stage, cards));
-        properties.Children.Add(Footer());
-        main.Children.Add(properties);
-        graphViewport.ContentBelow = properties;
-        page.Children.Add(content);
+        {
+            propertiesRow.Height = propertiesShare;
+            propertiesRow.MinHeight = 100;
+            var handle = new GridSplitter
+            {
+                Height = 8, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Center,
+                ResizeDirection = GridResizeDirection.Rows, ResizeBehavior = GridResizeBehavior.PreviousAndNext,
+                Cursor = Cursors.SizeNS, ToolTip = "Перетащите, чтобы изменить высоту схемы и свойств"
+            };
+            handle.SetResourceReference(StyleProperty, "PropertiesSplitter");
+            System.Windows.Automation.AutomationProperties.SetName(handle, "Размер панели свойств этапа");
+            AddToRow(main, handle, 1);
+            AddToRow(main, StageSettings(stage, cards), 2);
+        }
+        else propertiesRow = null;
+        AddToRow(main, Footer(), 3);
+        AddToRow(page, content, 1);
         if (error is not null)
         {
             var problem = new TextBlock { Text = error, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(8, 8, 8, 0) };
             problem.SetResourceReference(ForegroundProperty, "ErrorBrush");
-            page.Children.Add(problem);
+            AddToRow(page, problem, 2);
         }
+    }
+
+    private static void AddToRow(Grid grid, UIElement element, int row)
+    {
+        Grid.SetRow(element, row);
+        grid.Children.Add(element);
+    }
+
+    private void FitWorkspaceToPage(object? sender, EventArgs args)
+    {
+        if (page is null) return;
+        if (pageViewport is null)
+            for (var ancestor = VisualTreeHelper.GetParent(this); ancestor is not null; ancestor = VisualTreeHelper.GetParent(ancestor))
+                if (ancestor is ScrollContentPresenter { TemplatedParent: ScrollViewer } viewport)
+                {
+                    pageViewport = viewport;
+                    break;
+                }
+        if (pageViewport is not { ActualHeight: > 0, TemplatedParent: ScrollViewer outer }) return;
+        var top = TranslatePoint(new Point(), pageViewport).Y + outer.VerticalOffset;
+        var height = Math.Max(340, pageViewport.ActualHeight - top);
+        if (double.IsNaN(page.Height) || Math.Abs(page.Height - height) >= 1) page.Height = height;
     }
 
     private DockPanel Header()
@@ -676,9 +734,10 @@ public partial class PipelineDesigner : UserControl
 
     private FrameworkElement StageSettings(Card stage, Card[] cards)
     {
-        var panel = new StackPanel { Margin = new Thickness(12, 10, 12, 10) };
+        var panel = new StackPanel { Margin = new Thickness(12, 0, 12, 10) };
         var (_, _, icon, _) = Palette.FirstOrDefault(item => item.Kind == stage.Kind);
-        var line = new DockPanel();
+        var line = new DockPanel { Margin = new Thickness(12, 10, 12, 0) };
+        System.Windows.Automation.AutomationProperties.SetAutomationId(line, "PipelineStageHeader");
         var remove = Button("Удалить этап", () => Change(() => draft!.Remove(stage.Id)));
         remove.IsEnabled = CanRemove(stage, cards);
         remove.SetResourceReference(ForegroundProperty, "ErrorBrush");
@@ -708,7 +767,6 @@ public partial class PipelineDesigner : UserControl
         identity.Children.Add(copy);
         identity.Children.Add(feedback);
         line.Children.Add(identity);
-        panel.Children.Add(line);
         var server = HasServerProfile();
         if (stage.Kind == "v8.test.va")
         {
@@ -815,7 +873,17 @@ public partial class PipelineDesigner : UserControl
             }
             panel.Children.Add(inputs);
         }
-        return Chrome(panel, "SurfaceBrush");
+        var scroll = new ScrollViewer
+        {
+            Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        System.Windows.Automation.AutomationProperties.SetName(scroll, "Свойства этапа");
+        var settings = new DockPanel();
+        DockPanel.SetDock(line, Dock.Top);
+        settings.Children.Add(line);
+        settings.Children.Add(scroll);
+        return Chrome(settings, "SurfaceBrush");
     }
 
     private static string StageLabel(Card card, Card[] cards) => card.Kind == "v8.test.va"

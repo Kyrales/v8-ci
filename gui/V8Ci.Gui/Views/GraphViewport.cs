@@ -29,6 +29,7 @@ internal sealed class GraphViewport : DockPanel
 
     public FrameworkElement? ContentBelow { get; set; }
     internal bool EnlargeOnWideViewport { get; set; }
+    internal bool FillAvailableHeight { get; init; }
 
     public GraphViewport(double minimumHeight)
     {
@@ -79,7 +80,7 @@ internal sealed class GraphViewport : DockPanel
 
         void UpdateLayoutSize(object? sender, EventArgs args)
         {
-            if (graph is null || graph.Width <= 0 || graph.Height <= 0) return;
+            if (FillAvailableHeight || graph is null || graph.Width <= 0 || graph.Height <= 0) return;
             if (pageViewport is null)
             {
                 for (var ancestor = VisualTreeHelper.GetParent(this); ancestor is not null; ancestor = VisualTreeHelper.GetParent(ancestor))
@@ -124,7 +125,7 @@ internal sealed class GraphViewport : DockPanel
             header?.Measure(constraint);
             var space = Math.Max(0, constraint.Height - tools.DesiredSize.Height - (header?.DesiredSize.Height ?? 0));
             var idealHeight = ContentBelow is not null && pageViewport is not null ? heightBudget : graph.Height + 2;
-            scroll.Height = Math.Min(Math.Min(space, idealHeight), heightBudget);
+            scroll.Height = FillAvailableHeight && double.IsFinite(space) ? space : Math.Min(Math.Min(space, idealHeight), heightBudget);
             var maximum = EnlargeOnWideViewport && pageViewport is not null && constraint.Width >= WideViewport ? ZoomStep : 1;
             var fitted = Math.Min(maximum, Math.Min((constraint.Width - 2) / graph.Width, (scroll.Height - 2) / graph.Height));
             ApplyScale(manualScale ?? Math.Max(expandedScale ?? .001, fitted));

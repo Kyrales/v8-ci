@@ -707,6 +707,48 @@ public sealed class PipelineDesignerViewTests
                     Pump();
                     Assert.Equal("Продажи и склад", new PipelineDraft(form, "ci").ReadSetting(secondStreams[0].Id, "tag")?.ToString());
                     Assert.True(Input("VA 1 · Исключить теги").IsKeyboardFocused);
+
+                    for (var index = 0; index < 7; index++)
+                        Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "+ Добавить поток")));
+                    window.Height = 720;
+                    Pump();
+                    var properties = PropertiesScroll();
+                    Assert.Equal(Visibility.Visible, properties.ComputedVerticalScrollBarVisibility);
+                    var header = StageHeader("Vanessa 2");
+                    var headerTop = header.TranslatePoint(new Point(), page).Y;
+                    properties.ScrollToBottom();
+                    Pump();
+                    Assert.True(properties.VerticalOffset > 0);
+                    Assert.Equal(headerTop, header.TranslatePoint(new Point(), page).Y, 2);
+                    var splitter = Descendants(view).OfType<GridSplitter>().Single();
+                    var priorHeight = properties.ActualHeight;
+                    splitter.RaiseEvent(new DragStartedEventArgs(0, 0) { RoutedEvent = Thumb.DragStartedEvent });
+                    splitter.RaiseEvent(new DragDeltaEventArgs(0, -100) { RoutedEvent = Thumb.DragDeltaEvent });
+                    splitter.RaiseEvent(new DragCompletedEventArgs(0, -100, false) { RoutedEvent = Thumb.DragCompletedEvent });
+                    Pump();
+                    Assert.InRange(properties.ActualHeight, priorHeight + 99, priorHeight + 101);
+                    Assert.InRange(header.TranslatePoint(new Point(), page).Y, headerTop - 101, headerTop - 99);
+                    Assert.True(header.TranslatePoint(new Point(0, header.ActualHeight), properties).Y <= 0);
+                    var resizedHeight = properties.ActualHeight;
+                    if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } splitOutput)
+                        RunDesignReviewTests.Capture(page, splitOutput, "pipeline-properties-nine-streams", (int)page.ActualWidth, 1);
+                    view.SelectStage("syntax");
+                    Pump();
+                    Assert.Equal(Visibility.Collapsed, PropertiesScroll().ComputedVerticalScrollBarVisibility);
+                    Assert.InRange(PropertiesScroll().ActualHeight, resizedHeight - 1, resizedHeight + 1);
+                    StageHeader("Синтаксис");
+                    Assert.InRange(Descendants(view).OfType<CheckBox>().Single().TranslatePoint(new Point(), page).Y, 0, page.ViewportHeight);
+
+                    ScrollViewer PropertiesScroll() => Descendants(view).OfType<ScrollViewer>().Single(item =>
+                        System.Windows.Automation.AutomationProperties.GetName(item) == "Свойства этапа");
+
+                    DockPanel StageHeader(string name)
+                    {
+                        var stageHeader = Descendants(view).OfType<DockPanel>().Single(item =>
+                            System.Windows.Automation.AutomationProperties.GetAutomationId(item) == "PipelineStageHeader");
+                        Assert.Contains(Descendants(stageHeader).OfType<TextBlock>(), item => item.Text == name && item.ActualHeight > 0);
+                        return stageHeader;
+                    }
                 }
                 finally { window.Close(); }
 
