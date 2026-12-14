@@ -1,0 +1,339 @@
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using V8Ci.Gui.Security;
+
+namespace V8Ci.Gui.Configuration;
+
+public sealed partial class ConfigurationFormView
+{
+    public static readonly DependencyProperty EnvironmentSettingsProperty = DependencyProperty.Register(
+        nameof(EnvironmentSettings), typeof(EnvironmentWorkspace), typeof(ConfigurationFormView), new PropertyMetadata(null, Changed));
+
+    public EnvironmentWorkspace? EnvironmentSettings
+    {
+        get => (EnvironmentWorkspace?)GetValue(EnvironmentSettingsProperty);
+        set => SetValue(EnvironmentSettingsProperty, value);
+    }
+
+    public event RoutedEventHandler? SettingsRequested;
+    private ToggleButton? revealedProjectPassword;
+
+    private void AddProjectWorkspace(StackPanel panel, ConfigurationForm form)
+    {
+        revealedProjectPassword = null;
+        var profiles = form.ReadValue(["profiles"]) as JsonObject;
+        var names = profiles?.Select(profile => profile.Key).ToArray() ?? [];
+        var defaultProfile = form.ReadValue(["default_profile"])?.ToString();
+        if (profileDocument != form.Document.Path)
+        {
+            profileDocument = form.Document.Path;
+            editingProfile = defaultProfile;
+        }
+        if (editingProfile is null || !names.Contains(editingProfile))
+            editingProfile = names.FirstOrDefault();
+
+        var title = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+        var settings = new Button { Content = "✎  Файлы настроек", Margin = new Thickness(10, 0, 0, 0) };
+        settings.Click += (sender, args) => SettingsRequested?.Invoke(sender, args);
+        DockPanel.SetDock(settings, Dock.Right);
+        title.Children.Add(settings);
+        var selectedDefault = new TextBlock
+        {
+            Text = defaultProfile is null ? "По умолчанию   Не задан" : $"По умолчанию   ★ {defaultProfile}",
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        selectedDefault.SetResourceReference(ForegroundProperty, "MutedBrush");
+        DockPanel.SetDock(selectedDefault, Dock.Right);
+        title.Children.Add(selectedDefault);
+        title.Children.Add(new TextBlock { Text = "Проект", FontSize = 20, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        panel.Children.Add(title);
+        panel.Children.Add(ProjectDivider());
+
+        var workspace = new Grid { Margin = new Thickness(0, 12, 0, 8) };
+        workspace.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(176) });
+        workspace.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var list = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
+        AddHeading(list, "Профили");
+        foreach (var name in names)
+        {
+            var profile = new StackPanel();
+            profile.Children.Add(new TextBlock { Text = name + (name == defaultProfile ? " ★" : ""), FontWeight = FontWeights.SemiBold });
+            var summary = new TextBlock { Text = ProfileSummary(form, name), Margin = new Thickness(0, 4, 0, 0), FontSize = 12 };
+            summary.SetResourceReference(ForegroundProperty, "MutedBrush");
+            profile.Children.Add(summary);
+            var row = new Button { Content = profile, HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 3, 0, 3), Padding = new Thickness(9) };
+            if (name == editingProfile)
+                row.SetResourceReference(BorderBrushProperty, "AccentBrush");
+            row.Click += (_, _) => { editingProfile = name; Rebuild(); };
+            var actions = new ContextMenu();
+            foreach (var (label, action) in new (string, Action)[]
+            {
+                ("Копировать…", () => ProfileNameDialog(form, true, false)),
+                ("Переименовать…", () => ProfileNameDialog(form, false, true)),
+                ("Удалить…", () => DeleteProfile(form)),
+            })
+            {
+                var item = new MenuItem { Header = label };
+                item.Click += (_, _) => { editingProfile = name; action(); };
+                actions.Items.Add(item);
+            }
+            row.ContextMenu = actions;
+            list.Children.Add(row);
+        }
+        var add = new Button { Content = "+ Добавить", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0) };
+        add.Click += (_, _) => ProfileNameDialog(form, false, false);
+        list.Children.Add(add);
+        if (defaultProfile is null)
+        {
+            var root = form.ReadValue(["infobase"]) is JsonObject
+                ? $"Без выбора — {ProfileSummary(form, null)}"
+                : "Без выбора укажите профиль на запуске";
+            list.Children.Add(new TextBlock { Text = root, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 0) });
+        }
+        workspace.Children.Add(list);
+
+        var fields = new StackPanel();
+        Grid.SetColumn(fields, 1);
+        workspace.Children.Add(fields);
+        panel.Children.Add(workspace);
+        var nameHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+        if (editingProfile is { } selected)
+        {
+            var makeDefault = new Button { Content = selected == defaultProfile ? "★ По умолчанию" : "Сделать по умолчанию", IsEnabled = selected != defaultProfile };
+            makeDefault.Click += (_, _) => Apply(() => form.SetValue(["default_profile"], JsonValue.Create(selected)), true);
+            DockPanel.SetDock(makeDefault, Dock.Right);
+            nameHeader.Children.Add(makeDefault);
+        }
+        nameHeader.Children.Add(new TextBlock { Text = editingProfile is null ? "Подключение проекта" : $"Профиль {editingProfile}", FontSize = 16, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        fields.Children.Add(nameHeader);
+
+        var baseConfig = Effective(form, editingProfile, "infobase");
+        var executor = Effective(form, editingProfile, "executor");
+        var server = baseConfig?["type"]?.ToString() == "server";
+        var docker = executor?["type"]?.ToString() == "docker";
+        var type = new UniformGrid { Columns = 2 };
+        type.Children.Add(ProjectChoice("Тип базы", server ? "server" : "file", [("file", "Файловая"), ("server", "Серверная")],
+            value => Apply(() => ChangeProjectType(form, "infobase", value), true)));
+        type.Children.Add(ProjectChoice("Среда выполнения", docker ? "docker" : "local", [("local", "На компьютере"), ("docker", "Docker")],
+            value => Apply(() => ChangeProjectType(form, "executor", value), true)));
+        fields.Children.Add(type);
+        if (!docker)
+            fields.Children.Add(CompactField(form, ProfilePath(form, "infobase", "seed"), "Исходная база"));
+
+        ProjectFieldBinding? binding = Documents is { } documents && EnvironmentSettings is { } environment
+            ? new ProjectFieldBinding(documents, environment) : null;
+        FrameworkElement Input(string key, string label) =>
+            binding is null ? CompactField(form, ProfilePath(form, "infobase", key), label)
+                : ProjectBoundInput(binding, key, label);
+
+        AddHeading(fields, "Подключение к 1С");
+        if (server) fields.Children.Add(Input("server", "Сервер 1С"));
+        var credentials = new UniformGrid { Columns = 2 };
+        credentials.Children.Add(Input("user", "Пользователь 1С"));
+        credentials.Children.Add(Input("password", "Пароль 1С"));
+        fields.Children.Add(credentials);
+
+        if (server)
+        {
+            AddHeading(fields, "Подключение к СУБД");
+            var database = new UniformGrid { Columns = 2 };
+            database.Children.Add(ProjectChoice("СУБД", baseConfig?["dbms"]?["kind"]?.ToString() ?? "postgresql",
+                [("postgresql", "PostgreSQL"), ("mssql", "Microsoft SQL Server")],
+                value => Apply(() => WriteProjectField(form, "infobase", "dbms.kind", value), false)));
+            database.Children.Add(Input("dbms.server", "Сервер СУБД"));
+            database.Children.Add(Input("dbms.user", "Пользователь"));
+            database.Children.Add(Input("dbms.password", "Пароль"));
+            fields.Children.Add(database);
+        }
+
+        if (docker && EnvironmentSettings is { } workspaceEnvironment)
+        {
+            fields.Children.Add(ProjectDivider());
+            fields.Children.Add(ProjectHaspInput(form, executor, workspaceEnvironment));
+        }
+    }
+
+    private FrameworkElement ProjectBoundInput(ProjectFieldBinding binding, string key, string label)
+    {
+        var profile = editingProfile ?? "";
+        var bound = binding.Read(profile, key);
+        var body = ProjectFieldLabel(label);
+        var input = new DockPanel();
+        if (bound.Variable is { } variable)
+        {
+            var reference = new TextBlock { Text = "${" + variable + "}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 5, 0) };
+            reference.SetResourceReference(ForegroundProperty, "MutedBrush");
+            DockPanel.SetDock(reference, Dock.Right);
+            input.Children.Add(reference);
+        }
+
+        if (bound.IsSecret)
+        {
+            var password = new PasswordBox { Password = bound.Value ?? "", MinHeight = 34, ToolTip = bound.IsDefined ? null : "Не задан" };
+            var plain = new TextBox { Text = bound.Value ?? "", Visibility = Visibility.Collapsed, MinHeight = 34 };
+            var reveal = new ToggleButton { Content = "◉", Width = 32, ToolTip = "Показать пароль" };
+            System.Windows.Automation.AutomationProperties.SetName(reveal, "Показать пароль");
+            System.Windows.Automation.AutomationProperties.SetName(password, label);
+            System.Windows.Automation.AutomationProperties.SetName(plain, label);
+            reveal.Checked += (_, _) =>
+            {
+                if (revealedProjectPassword is { } revealed && !ReferenceEquals(revealed, reveal))
+                    revealed.IsChecked = false;
+                revealedProjectPassword = reveal;
+                plain.Text = password.Password;
+                plain.Visibility = Visibility.Visible;
+                password.Visibility = Visibility.Collapsed;
+            };
+            reveal.Unchecked += (_, _) =>
+            {
+                if (ReferenceEquals(revealedProjectPassword, reveal)) revealedProjectPassword = null;
+                password.Password = plain.Text;
+                plain.Text = "";
+                plain.Visibility = Visibility.Collapsed;
+                password.Visibility = Visibility.Visible;
+            };
+            password.LostKeyboardFocus += (_, _) =>
+            {
+                if (password.Visibility == Visibility.Visible && password.Password != (binding.Read(profile, key).Value ?? ""))
+                    Apply(() => binding.Edit(profile, key, password.Password), true);
+            };
+            plain.LostKeyboardFocus += (_, _) =>
+            {
+                if (plain.Visibility == Visibility.Visible && plain.Text != (binding.Read(profile, key).Value ?? ""))
+                    Apply(() => binding.Edit(profile, key, plain.Text), true);
+            };
+            DockPanel.SetDock(reveal, Dock.Right);
+            input.Children.Insert(0, reveal);
+            var editors = new Grid();
+            editors.Children.Add(password);
+            editors.Children.Add(plain);
+            input.Children.Add(editors);
+        }
+        else
+        {
+            var choose = new Button { Content = "⌄", Width = 32, ToolTip = "Выбрать переменную" };
+            System.Windows.Automation.AutomationProperties.SetName(choose, "Выбрать переменную");
+            DockPanel.SetDock(choose, Dock.Right);
+            input.Children.Insert(0, choose);
+            choose.Click += (_, _) =>
+            {
+                var menu = new ContextMenu { PlacementTarget = choose };
+                if (bound.Variable is not null)
+                {
+                    var unlink = new MenuItem { Header = "Отвязать переменную", IsEnabled = bound.IsDefined };
+                    unlink.Click += (_, _) => Apply(() => binding.Bind(profile, key, null), true);
+                    menu.Items.Add(unlink);
+                }
+                foreach (var name in binding.AvailableVariables)
+                {
+                    var item = new MenuItem { Header = "${" + name + "}", IsChecked = name == bound.Variable };
+                    item.Click += (_, _) => Apply(() => binding.Bind(profile, key, name), true);
+                    menu.Items.Add(item);
+                }
+                if (menu.Items.Count > 0) menu.IsOpen = true;
+            };
+            var box = new TextBox { Text = bound.Value ?? "", MinHeight = 34, ToolTip = bound.IsDefined ? null : "Не задан" };
+            System.Windows.Automation.AutomationProperties.SetName(box, label);
+            box.LostKeyboardFocus += (_, _) =>
+            {
+                if (box.Text != (binding.Read(profile, key).Value ?? ""))
+                    Apply(() => binding.Edit(profile, key, box.Text), true);
+            };
+            input.Children.Add(box);
+        }
+        body.Children.Add(input);
+        return body;
+    }
+
+    private FrameworkElement ProjectHaspInput(ConfigurationForm form, JsonObject? executor, EnvironmentWorkspace environment)
+    {
+        const string variable = "ONEC_HASP_SERVER";
+        var body = ProjectFieldLabel("HASP-сервер (необязательно)");
+        var enabled = (executor?["env"] as JsonArray)?.Any(value => value?.ToString() == variable) == true;
+        var initial = enabled ? environment.ReadValue(variable) ?? Environment.GetEnvironmentVariable(variable) ?? "" : "";
+        var row = new DockPanel();
+        var reference = new TextBlock { Text = "${ONEC_HASP_SERVER}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+        reference.SetResourceReference(ForegroundProperty, "MutedBrush");
+        DockPanel.SetDock(reference, Dock.Right);
+        row.Children.Add(reference);
+        var input = new TextBox { Text = initial, MinHeight = 34 };
+        System.Windows.Automation.AutomationProperties.SetName(input, "HASP-сервер (необязательно)");
+        input.LostKeyboardFocus += (_, _) =>
+        {
+            if (input.Text == initial) return;
+            Apply(() =>
+            {
+                var settings = EnsureProfileObject(form, "executor");
+                var names = (form.ReadValue([.. settings, "env"]) as JsonArray)?
+                    .Select(entry => entry?.GetValue<string>()).Where(name => name != variable).ToList() ?? [];
+                if (input.Text.Trim() is { Length: > 0 } address)
+                {
+                    environment.Set(variable, EnvValueKind.Value, address);
+                    names.Add(variable);
+                }
+                form.SetValue([.. settings, "env"], new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray()));
+            }, true);
+        };
+        row.Children.Add(input);
+        body.Children.Add(row);
+        return body;
+    }
+
+    private void ChangeProjectType(ConfigurationForm form, string root, string value)
+    {
+        var keys = EnsureProfileObject(form, root);
+        ChangeProfileType(form, [.. keys, "type"], value);
+    }
+
+    private void WriteProjectField(ConfigurationForm form, string root, string path, string value)
+        => form.SetValue([.. EnsureProfileObject(form, root), .. path.Split('.')], JsonValue.Create(value));
+
+    private string[] EnsureProfileObject(ConfigurationForm form, string root)
+    {
+        if (editingProfile is null) return [root];
+        string[] keys = ["profiles", editingProfile, root];
+        if (form.ReadValue(keys) is null && form.ReadValue([root]) is JsonObject inherited)
+            form.SetValue(keys, inherited);
+        return keys;
+    }
+
+    private string[] ProfilePath(ConfigurationForm form, string root, string key) =>
+        editingProfile is not null && form.ReadValue(["profiles", editingProfile, root]) is not null
+            ? ["profiles", editingProfile, root, .. key.Split('.')]
+            : [root, .. key.Split('.')];
+
+    private static JsonObject? Effective(ConfigurationForm form, string? name, string root) =>
+        ((name is null ? null : form.ReadValue(["profiles", name, root])) ?? form.ReadValue([root])) as JsonObject;
+
+    private static string ProfileSummary(ConfigurationForm form, string? name)
+    {
+        var type = Effective(form, name, "infobase")?["type"]?.ToString() switch
+        { "server" => "Серверная", "file" => "Файловая", _ => "База не настроена" };
+        var executor = Effective(form, name, "executor")?["type"]?.ToString() == "docker" ? "Docker" : "На компьютере";
+        return $"{type} · {executor}";
+    }
+
+    private static StackPanel ProjectFieldLabel(string label)
+    {
+        var body = new StackPanel { Margin = new Thickness(0, 0, 8, 8) };
+        body.Children.Add(new TextBlock { Text = label, FontSize = 12, Margin = new Thickness(0, 0, 0, 4) });
+        return body;
+    }
+
+    private static StackPanel ProjectChoice(string label, string value, (string Key, string Label)[] options, Action<string> change)
+    {
+        var body = ProjectFieldLabel(label);
+        var combo = new ComboBox { SelectedValuePath = "Tag", MinHeight = 34 };
+        System.Windows.Automation.AutomationProperties.SetName(combo, label);
+        foreach (var option in options)
+            combo.Items.Add(new ComboBoxItem { Tag = option.Key, Content = option.Label });
+        combo.SelectedValue = value;
+        combo.SelectionChanged += (_, _) => { if (combo.SelectedValue is string selected) change(selected); };
+        body.Children.Add(combo);
+        return body;
+    }
+
+    private static Separator ProjectDivider() => new() { Margin = new Thickness(0, 5, 0, 10) };
+}

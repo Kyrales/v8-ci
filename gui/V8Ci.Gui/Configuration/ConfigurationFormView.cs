@@ -93,7 +93,7 @@ public sealed partial class ConfigurationFormView : UserControl
                 if (!document.IsSyntaxValid || document.IsReadOnly)
                     panel.Children.Add(new TextBlock { Text = "Исправьте YAML в редакторе файла.", TextWrapping = TextWrapping.Wrap });
                 else if (Section == "Базы и профили") AddProfiles(panel, form);
-                else AddProject(panel, form);
+                else AddProjectWorkspace(panel, form);
                 continue;
             }
             var roots = form.Fields.Where(f => !f.JsonPath.Contains('.') && (f.Section == Section || form.Fields.Any(child => child.JsonPath.StartsWith(f.JsonPath + ".", StringComparison.Ordinal) && child.Section == Section))).OrderBy(f => Order(f.JsonPath)).ToArray();

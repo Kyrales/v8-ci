@@ -31,7 +31,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public bool HasProject => selectedProject is not null;
     public bool IsEmpty => !HasProject && SelectedSection != ServersSection && !ShowRemoteRun && !ShowRemoteHistory;
     private int selectedSection;
-    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); NotifyRemoteNavigation(); if (value == 5) LegacySectionSelected(); } }
+    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; if (value == 2) value = 1; if (value == 5) value = ServersSection; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); NotifyRemoteNavigation(); } }
     public string SectionTitle => SelectedSection == ServersSection ? ServersPageTitle : Sections[SelectedSection];
     private string? error;
     public string? Error { get => error; set { error = value; Changed(); } }

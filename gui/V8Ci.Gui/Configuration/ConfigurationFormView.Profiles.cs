@@ -221,7 +221,11 @@ public sealed partial class ConfigurationFormView
         {
             var next = name.Text.Trim(); var profiles = form.ReadValue(["profiles"]) as JsonObject ?? new JsonObject();
             if (next.Length == 0 || profiles.ContainsKey(next)) { name.ToolTip = "Укажите уникальное имя профиля"; return; }
-            var value = copy || rename ? form.ReadValue(["profiles", editingProfile!]) : new JsonObject();
+            var value = copy || rename ? form.ReadValue(["profiles", editingProfile!]) : new JsonObject
+            {
+                ["infobase"] = new JsonObject { ["type"] = "file" },
+                ["executor"] = new JsonObject { ["type"] = "local" },
+            };
             Apply(() =>
             {
                 profiles[next] = value; if (rename) profiles.Remove(editingProfile!);

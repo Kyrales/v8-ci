@@ -9,6 +9,15 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
 {
     private readonly ConfigurationForm form = new(documents, documents.ConfigurationPath, "orchestrator");
 
+    public IReadOnlyList<string> AvailableVariables => environment.Current.Entries.Select(entry => entry.Name)
+        .Concat(environment.DeclaredNames)
+        .Concat(System.Text.RegularExpressions.Regex.Matches(form.Document.Draft, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+            .Select(match => match.Groups[1].Value))
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .Where(variable => !IsSecretVariable(variable))
+        .OrderBy(variable => variable, StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+
     public BoundField Read(string profile, string key)
     {
         var path = KeyPath(key);
