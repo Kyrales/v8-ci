@@ -317,6 +317,79 @@ public sealed class PipelineViewTests
 public sealed class PipelineDesignerViewTests
 {
     [Fact]
+    public async Task LegacyParallelPipelineDrawsChecksAndFollowUpStagesBelowPreparation()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-designer-layout-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            const string yaml = """
+                version: 2
+                default_pipeline: ci-linux
+                pipelines:
+                  ci-linux:
+                    - v8.prepare
+                    - {step: v8.syntax, needs: [v8.prepare], timeout: 20m}
+                    - {step: v8.test.yaxunit, needs: [v8.prepare]}
+                    - {step: v8.test.va, needs: [v8.test.yaxunit], tag: Поступление1}
+                    - {step: v8.test.va, needs: [v8.test.yaxunit], tag: Поступление2}
+                    - sonar.scan
+                    - report.publish
+                    - notify.send
+                    - v8.cleanup
+                """;
+            await File.WriteAllTextAsync(path, yaml);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var view = new PipelineDesigner(form);
+                var canvas = Assert.IsType<Canvas>(Descendants(view).OfType<ScrollViewer>().Single().Content);
+                Point Position(string label)
+                {
+                    var card = canvas.Children.OfType<Button>().Single(button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == label);
+                    return new Point(Canvas.GetLeft(card) + card.Width / 2, Canvas.GetTop(card));
+                }
+                var start = Position("Подготовка");
+                var syntax = Position("Синтаксис");
+                var unit = Position("YAxUnit");
+                var vanessa = Position("Vanessa 1");
+                var sonar = Position("SonarQube");
+                var report = Position("Отчёт");
+                var notification = Position("Уведомление");
+                var cleanup = Position("Очистка после сборки");
+                Assert.True(start.Y < syntax.Y && syntax.Y == unit.Y && sonar.Y == unit.Y);
+                Assert.True(unit.Y < vanessa.Y && vanessa.Y < report.Y && report.Y < notification.Y && notification.Y < cleanup.Y);
+                Assert.Equal(start.X, report.X);
+                var links = canvas.Children.OfType<System.Windows.Shapes.Polyline>().ToArray();
+                Assert.DoesNotContain(links, link => link.Points[^1] == sonar);
+                var sonarLink = Assert.Single(links, link => link.Points[0].X == sonar.X && link.Points[^1] == notification);
+                Assert.True(sonarLink.Points[1].Y > report.Y + 54);
+                Assert.False(documents.IsDirty);
+                Assert.Equal(yaml, File.ReadAllText(path));
+
+                if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
+                {
+                    view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                    view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                    view.Background = (Brush)view.FindResource("SurfaceBrush");
+                    view.Foreground = (Brush)view.FindResource("TextBrush");
+                    view.FontFamily = new FontFamily("Segoe UI");
+                    foreach (var width in new[] { 1170, 1700 })
+                    {
+                        view.Measure(new(width, double.PositiveInfinity));
+                        view.Arrange(new(0, 0, width, view.DesiredSize.Height));
+                        view.UpdateLayout();
+                        RunDesignReviewTests.Capture(view, output, $"pipeline-ci-linux-{width}", width, 1);
+                    }
+                }
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task DesignerInteractionsTargetOneBranchAndUseAllTwelveIcons()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8ci-designer-" + Guid.NewGuid());

@@ -322,13 +322,46 @@ public partial class PipelineDesigner : UserControl
 
     private FrameworkElement Scheme(Card[] cards)
     {
+        var prepare = cards.FirstOrDefault(card => card.Kind == "v8.prepare");
+        var tests = cards.Where(card => card.Kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va").Select(card => card.Id).ToArray();
+        var effective = cards.Select((card, index) =>
+        {
+            var preceding = cards.Take(index).ToArray();
+            IEnumerable<string> required = card.Kind switch
+            {
+                "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" when prepare is not null => [prepare.Id],
+                "report.publish" => tests,
+                "v8.make.cf" or "v8.make.cfe" => tests.Concat(preceding.Where(item => item.Kind == "v8.prepare").Select(item => item.Id)),
+                "release.publish" => preceding.Where(item => item.Kind is "v8.make.cf" or "v8.make.cfe").Select(item => item.Id),
+                "exec" or "notify.send" or "v8.cleanup" => preceding.Select(item => item.Id),
+                _ => []
+            };
+            return card with
+            {
+                Parents = card.Parents.Concat(required).Concat(preceding.Where(item => item.Kind == "exec").Select(item => item.Id))
+                    .Distinct(StringComparer.Ordinal).ToArray()
+            };
+        }).ToArray();
+        var parentsById = effective.ToDictionary(card => card.Id, card => card.Parents, StringComparer.Ordinal);
+        // Show only the immediate links. The editor continues to change the original YAML dependencies.
+        cards = effective.Select(card =>
+        {
+            var indirect = new HashSet<string>(StringComparer.Ordinal);
+            var remainingParents = new Stack<string>(card.Parents
+                .Where(parentsById.ContainsKey).SelectMany(parent => parentsById[parent]));
+            while (remainingParents.TryPop(out var parent))
+                if (indirect.Add(parent) && parentsById.TryGetValue(parent, out var ancestors))
+                    foreach (var ancestor in ancestors) remainingParents.Push(ancestor);
+            return card with { Parents = card.Parents.Where(parent => !indirect.Contains(parent)).ToArray() };
+        }).ToArray();
         var depth = new Dictionary<string, int>();
         var levels = new List<Card[]>();
         var remaining = cards.ToList();
         while (remaining.Count > 0)
         {
-            var next = remaining.Where(card => card.Parents.All(parent =>
-                depth.ContainsKey(parent) || !cards.Any(item => item.Id == parent))).ToArray();
+            var next = remaining.Where(card =>
+                (levels.Count > 0 || prepare is null || card.Kind != "sonar.scan") &&
+                card.Parents.All(parent => depth.ContainsKey(parent) || !parentsById.ContainsKey(parent))).ToArray();
             if (next.Length == 0) next = remaining.ToArray();
             foreach (var card in next) { depth[card.Id] = levels.Count; remaining.Remove(card); }
             levels.Add(next);
@@ -353,7 +386,7 @@ public partial class PipelineDesigner : UserControl
                 if (points.TryGetValue(predecessor, out var start) && points.TryGetValue(card.Id, out var end))
                 {
                     var path = new Polyline { Stroke = new SolidColorBrush(Color.FromRgb(104, 134, 155)), StrokeThickness = 1.4 };
-                    var mid = (start.Y + 54 + end.Y) / 2;
+                    var mid = end.Y - 20;
                     path.Points = new PointCollection([new(start.X, start.Y + 54), new(start.X, mid), new(end.X, mid), end]);
                     drawing.Children.Add(path);
                 }
