@@ -7,6 +7,8 @@ use crate::domain::{
     ArtifactKind, Dependency, Plan, PlanNode, StepId, StepOrdinal, StepPayload, VaGroup,
 };
 use std::collections::BTreeSet;
+#[cfg(test)]
+mod blocks;
 mod layout;
 mod selection;
 use layout::{Layout, LayoutNode, ShapePayload};
