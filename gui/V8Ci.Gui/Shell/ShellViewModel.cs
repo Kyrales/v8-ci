@@ -325,7 +325,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             if (record.Kind == OperationKind.DockerUpdate) return $"Обновление сервера {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте результат на сервере; удалённая операция могла продолжиться.";
             var message = $"Операция Docker {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте состояние в Docker и registry.";
             if (record.ComponentBuild is not { } checkpoint) return message;
-            return message + $"\nContext: {record.DockerContext}\nИтоговый тег: {checkpoint.TargetReference}\nКандидат: {checkpoint.CandidateReference}\nВременные файлы: {checkpoint.WorkspaceDirectory}\nОбраз автоматически не применяется. После проверки отвяжите неизвестную операцию в списке сборок; копии можно удалить в разделе Docker.";
+            return message + $"\nContext: {record.DockerContext}\nИтоговый тег: {checkpoint.TargetReference}\nКандидат: {checkpoint.CandidateReference}\nВременные файлы: {checkpoint.WorkspaceDirectory}\nОбраз автоматически не применяется. После проверки отвяжите неизвестную операцию в списке сборок.";
         }
     }
     public async Task SelectBuildAsync(BuildCardViewModel build, CancellationToken ct)
@@ -341,7 +341,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             await Run!.ObserveRecoveredAsync(record, ct);
         UpdateBuildSelection();
         var currentPcBuild = selectedRecord?.ComponentBuild?.CandidateReference.StartsWith("v8-ci-current-pc:", StringComparison.Ordinal) == true;
-        SelectedSection = isDocker ? currentPcBuild ? ServersSection : 5 : 0;
+        SelectedSection = isDocker ? ServersSection : 0;
         if(currentPcBuild)OpenCurrentPcImages(operationId:build.OperationId);
         Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(CanDetachRecoveredDocker)); Changed(nameof(RecoveredDockerMessage));
     }

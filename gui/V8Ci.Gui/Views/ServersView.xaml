@@ -34,6 +34,8 @@
     <TextBlock x:Name="StatusText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
    </DockPanel>
   </Border>
+  <TextBlock Text="{Binding RecoveredDockerMessage}" TextWrapping="Wrap" Margin="0,0,0,8"
+             Visibility="{Binding IsRecoveredDockerSelected, Converter={StaticResource BoolToVisibility}}"/>
   <StackPanel x:Name="ContentPanel" IsEnabled="{Binding HasProject}"/>
  </StackPanel>
 </UserControl>

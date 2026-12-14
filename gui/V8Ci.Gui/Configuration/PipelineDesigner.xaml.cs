@@ -256,6 +256,7 @@ public partial class PipelineDesigner : UserControl
                 else if (cards.FirstOrDefault(card => card.Kind == kind) is { } existing) SelectStage(existing.Id);
             });
             add.Tag = kind;
+            System.Windows.Automation.AutomationProperties.SetName(add, label);
             add.Margin = new Thickness(0, 2, 0, 2);
             add.MinHeight = 38;
             add.HorizontalContentAlignment = HorizontalAlignment.Stretch;
@@ -322,6 +323,7 @@ public partial class PipelineDesigner : UserControl
             if (kind == "v8.cleanup") label = cleanup ? "Очистка после сборки" : "Сохранить ресурсы";
             var caption = card.Kind == "v8.test.va" ? $"{card.Steps.Length} поток(а)" : TimeoutText(card.Steps[0].Id);
             var tile = Button(CardBody(icon, label ?? card.Kind, caption), () => SelectStage(card.Id));
+            System.Windows.Automation.AutomationProperties.SetName(tile, label ?? card.Kind);
             tile.Width = card.Kind == "v8.cleanup" ? 198 : nodeWidth;
             tile.Height = 54;
             tile.Tag = card.Id;
@@ -397,7 +399,9 @@ public partial class PipelineDesigner : UserControl
                 if (server) fields.Add(Field("Серверная база", Database(stream)));
                 fields.Add(Field("Мин.", TimeoutEditor(stream.Id)));
                 fields.Add(Field("Повторы", RetryEditor(stream.Id)));
-                fields.Add(Button("×", () => Change(() => draft!.RemoveStream(stage.Id, stream.Id))));
+                var removeStream = Button("×", () => Change(() => draft!.RemoveStream(stage.Id, stream.Id)));
+                System.Windows.Automation.AutomationProperties.SetName(removeStream, "Удалить поток " + stream.Id);
+                fields.Add(removeStream);
                 for (var index = 0; index < fields.Count; index++)
                 {
                     row.ColumnDefinitions.Add(new ColumnDefinition
