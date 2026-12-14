@@ -283,7 +283,7 @@ public sealed class RemoteNavigationTests
     public void DisconnectKeepsLocalProjectNavigation()
     {
         var shell = new ShellViewModel();
-        shell.SelectedSection = 5;
+        shell.SelectedSection = 1;
         shell.SelectedSection = ShellViewModel.ServersSection;
         var profile = new ServerProfile { Name = "Test", Host = "example.test", Username = "ci" };
         shell.OpenRemoteSection(profile, 7);
@@ -291,7 +291,7 @@ public sealed class RemoteNavigationTests
         Assert.Equal("История", shell.SectionTitle);
         shell.ReturnToLocal();
         Assert.Null(shell.RemoteServer);
-        Assert.Equal(5, shell.SelectedSection);
+        Assert.Equal("Проект", shell.SectionTitle);
     }
 
     [Fact]

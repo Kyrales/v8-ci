@@ -1413,7 +1413,7 @@ public sealed class RunViewModelTests
     [InlineData("generated")]
     [InlineData("dockerfile")]
     [InlineData("script")]
-    public async Task DockerContextIsSharedWithRunAndBothViewsUseOneModel(string mode)
+    public async Task DockerContextIsSharedWithRunAndServersWithoutLegacyPage(string mode)
     {
         var custom = mode != "ready";
         await WithRun(async (_, documents, root) =>
@@ -1462,31 +1462,9 @@ public sealed class RunViewModelTests
                     var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
                     {
-                        shell.SelectedSection = 5; window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
-                        var view = Assert.Single(Descendants(window).OfType<DockerView>());
-                        var buildSection = Assert.IsType<Expander>(view.FindName("BuildSettings"));
-                        var imageSection = Assert.IsType<Expander>(view.FindName("ImageSelection"));
-                        Assert.False(buildSection.IsExpanded); Assert.False(imageSection.IsExpanded);
-                        buildSection.IsExpanded = true; imageSection.IsExpanded = true; Assert.IsType<Expander>(view.FindName("AdditionalSettings")).IsExpanded = true; Assert.IsType<Expander>(view.FindName("DockerConnection")).IsExpanded = true; window.UpdateLayout();
-                        Assert.True(Assert.Single(Descendants(view).OfType<DockerBuildView>()).IsVisible);
-                        Assert.True(view.IsVisible); Assert.Same(shell.DockerSettings, view.DataContext);
-                        Assert.Equal("another-context", Assert.Single(Descendants(view).OfType<ComboBox>(), combo => System.Windows.Automation.AutomationProperties.GetName(combo) == "Docker context образа").SelectedItem);
-                        Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Обновить список"));
-                        Assert.DoesNotContain(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Запустить CI"));
-                        if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
-                        {
-                            Directory.CreateDirectory(output);
-                            foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
-                            {
-                                window.Width = size.Width; window.Height = size.Height;
-                                var content = (FrameworkElement)window.Content;
-                                content.Measure(size); content.Arrange(new Rect(new Point(), size)); content.UpdateLayout();
-                                var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
-                                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                                using var stream = File.Create(Path.Combine(output, $"{(mode == "script" ? "g13-docker-script" : mode == "dockerfile" ? "g12-docker-existing" : custom ? "g12-docker-build" : "g11-docker")}-{size.Width}.png")); encoder.Save(stream);
-                            }
-                        }
-                        shell.SelectedSection = 0; window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
+                        shell.SelectedSection = 0; window.Show();
+                        window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
+                        Assert.Empty(Descendants(window).OfType<DockerView>());
                         var runView = Assert.Single(Descendants(window).OfType<RunView>());
                         Assert.Empty(Descendants(runView).OfType<DockerOperationView>());
                         Assert.DoesNotContain(Descendants(runView).OfType<TextBox>(), field => System.Windows.Automation.AutomationProperties.GetName(field) == "Docker context для запуска");
@@ -1843,7 +1821,7 @@ public sealed class RunViewModelTests
                     try
                     {
                         window.Show(); view.Measure(new Size(1280, 900)); view.Arrange(new Rect(0, 0, 1280, 900)); view.UpdateLayout();
-                        Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Allure: открыть отчёт ↗") && button.IsEnabled);
+                        Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Отчёт Allure ↗") && button.IsVisible && button.IsEnabled);
                         Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), block => block.Text == "failed check");
                         Assert.Contains(result.ResultIssues, issue => issue.Message == "failed check");
                         Assert.DoesNotContain(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Запустить CI") && button.IsVisible);

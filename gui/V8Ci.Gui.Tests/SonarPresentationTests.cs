@@ -106,7 +106,7 @@ public sealed class SonarPresentationTests
                     {
                         window.Width = width; window.UpdateLayout();
                         await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
-                        var open = Assert.Single(Visuals(view).OfType<Button>(), button => button.Content?.ToString() == "Открыть SonarQube ↗");
+                        var open = Assert.Single(Visuals(view).OfType<Button>(), button => button.Content?.ToString() == "SonarQube ↗");
                         Assert.True(open.IsVisible); Assert.True(open.IsEnabled);
                         Capture(view, $"sonar-result-{width}");
                     }
@@ -114,7 +114,7 @@ public sealed class SonarPresentationTests
                     await model.RefreshRunAsync(CancellationToken.None);
                     await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
                     Assert.False(model.HasSonarReport);
-                    Assert.False(Assert.Single(Visuals(view).OfType<Button>(), button => button.Content?.ToString() == "Открыть SonarQube ↗").IsEnabled);
+                    Assert.DoesNotContain(Visuals(view).OfType<Button>(), button => button.IsVisible && button.Content?.ToString() == "SonarQube ↗");
                     Capture(view, "sonar-result-unavailable");
                     var form = new V8Ci.Gui.Configuration.ConfigurationFormView { Documents = documents, Section = "Интеграции" };
                     window.Content = form;
