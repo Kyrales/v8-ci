@@ -1550,13 +1550,13 @@ impl RunStore {
         let planned = if self.record.plan_written {
             let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
             plan.nodes.iter().any(|node| {
-                node.id.as_str() == step && (node.va_group.is_some() || step == "v8.test.va")
+                node.id.as_str() == step && node.step.as_ref().and_then(|payload| payload.kind) == Some(crate::config::StepKind::Va)
             })
         } else {
             true
         };
-        if !(step == "v8.test.va" || group)
-            || !planned
+        if !planned
+            || (!self.record.plan_written && !(step == "v8.test.va" || group))
             || attempt == 0
             || database.trim().is_empty()
             || database.len() > 4096
@@ -1653,15 +1653,15 @@ impl RunStore {
         statistics: TestStatistics,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("record test statistics")?;
-        let is_test = if matches!(step, "v8.syntax" | "v8.test.yaxunit" | "v8.test.va") {
-            true
-        } else if step.starts_with("v8.test.va.") {
+        let is_test = if self.record.plan_written {
             let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
-            plan.nodes
-                .iter()
-                .any(|node| node.id.as_str() == step && node.va_group.is_some())
+            plan.nodes.iter().any(|node| {
+                node.id.as_str() == step
+                    && node.step.as_ref().and_then(|step| step.kind)
+                        .is_some_and(crate::config::StepKind::is_test)
+            })
         } else {
-            false
+            matches!(step, "v8.syntax" | "v8.test.yaxunit" | "v8.test.va")
         };
         if !is_test
             || statistics
@@ -4497,7 +4497,14 @@ struct NotificationPlanNode {
     id: StepId,
     ordinal: crate::domain::StepOrdinal,
     #[serde(default)]
+    step: Option<NotificationPlanStep>,
+    #[serde(default)]
     va_group: Option<crate::domain::VaGroup>,
+}
+
+#[derive(Deserialize)]
+struct NotificationPlanStep {
+    kind: Option<crate::config::StepKind>,
 }
 
 fn attempt_reason_key(step: &str) -> &str {

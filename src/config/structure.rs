@@ -66,7 +66,7 @@ pub fn validate_structure(
             }
             Ok(spec.clone())
         })?;
-        if !pipeline_definition.expanded && let Some(databases) = &va_databases {
+        if name == &pipeline && !pipeline_definition.expanded && let Some(databases) = &va_databases {
             let groups = definition
                 .steps
                 .iter()
@@ -100,7 +100,7 @@ pub fn validate_structure(
                     super::database_assignments::assign_server(pipeline_definition, databases)?,
                 _ => Default::default(),
             },
-            va_databases: va_databases.clone(),
+            va_databases: if name == &pipeline { va_databases.clone() } else { None },
             fingerprint_source: serde_json::to_vec(&(raw.version, &profile, name, pipeline_definition))
                 .expect("raw steps are JSON serializable"),
         };

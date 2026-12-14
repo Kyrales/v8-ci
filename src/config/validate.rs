@@ -45,7 +45,9 @@ pub fn resolve_config_for_selection(
             required: error.to_string(),
         }
     })?;
-    if catalog.fingerprint != actual.fingerprint {
+    if catalog.fingerprint != actual.fingerprint
+        || serde_json::to_value(&catalog.nodes).ok() != serde_json::to_value(&actual.nodes).ok()
+    {
         return Err(ConfigError::InvalidGraphInput {
             step: structure.pipeline,
             required: "Каталог этапов устарел. Повторите проверку".into(),

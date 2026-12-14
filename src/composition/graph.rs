@@ -91,6 +91,11 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
             redactions: self.config.redactions.clone(),
         };
         *pipeline.operation_log.lock().expect("stage log lock") = Some(log.clone());
+        let kind = stage.node.payload().built_in_kind();
+        let mut consumer_stage = kind.map(StepKind::identity).unwrap_or(id.as_str()).to_owned();
+        if let Some(group) = stage.node.va_group() {
+            consumer_stage = format!("v8.test.va.{}", group.index + 1);
+        }
         let outcome = match stage.node.payload() {
             StepPayload::BuiltIn { kind, timeout, .. } => match kind {
                 StepKind::Prepare => {
@@ -133,8 +138,8 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
                     } else {
                         TestStep::Vanessa
                     };
-                    let safe_id = if id.as_str().starts_with("v8.test.va.") {
-                        id.as_str().to_owned()
+                    let safe_id = if consumer_stage.starts_with("v8.test.va.") {
+                        consumer_stage.clone()
                     } else if matches!(self.config.infobase, InfobaseConfig::Server(_)) {
                         if *kind == StepKind::Yaxunit {
                             "yaxunit".into()
@@ -142,13 +147,13 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
                             "va".into()
                         }
                     } else {
-                        id.as_str().replace('.', "-")
+                        consumer_stage.replace('.', "-")
                     };
                     pipeline.attempts.insert(safe_id, stage.context.attempt - 1);
                     pipeline
                         .test_access(
                             store,
-                            id.as_str(),
+                            &consumer_stage,
                             step,
                             stage
                                 .node
@@ -169,15 +174,15 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
                 StepExecutionOutcome::infra("graph.payload", "worker accepts only database checks")
             }
         };
-        let resources_quiescent = store.with(|store| match id.as_str() {
-            "v8.prepare" => {
+        let resources_quiescent = store.with(|store| match kind {
+            Some(StepKind::Prepare) => {
                 store.consumer_resources_quiescent()
                     && store
                         .prepare_workspace()
                         .is_none_or(|workspace| !workspace.is_pending())
             }
-            "sonar.scan" => crate::executor::sonar::resources_quiescent(store.root()),
-            _ => store.consumer_stage_resources_quiescent(id.as_str()),
+            Some(StepKind::SonarScan) => crate::executor::sonar::resources_quiescent(store.root()),
+            _ => store.consumer_stage_resources_quiescent(&consumer_stage),
         }) && !matches!(&outcome, StepExecutionOutcome::InfraFailedWithReason { reason } if matches!(reason.code.as_str(), "test.cleanup-uncertain" | "runner.cleanup-uncertain"));
         if let Some(materialized) = pipeline.syntax_materialized.take() {
             pipeline.materialized.push(materialized);
@@ -188,7 +193,7 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
             outcome,
             resources_quiescent,
             materialized: pipeline.materialized,
-            prepared: if id.as_str() == "v8.prepare" {
+            prepared: if kind == Some(StepKind::Prepare) {
                 pipeline.prepared
             } else {
                 None
@@ -318,7 +323,16 @@ mod tests {
         runtime_lifecycle_mode(resume, syntax_infra, false).await;
     }
 
+    #[tokio::test]
+    async fn expanded_graph_runs_prepare_and_tests_by_kind() {
+        runtime_lifecycle_form(false, false, false, true).await;
+    }
+
     async fn runtime_lifecycle_mode(resume: bool, syntax_infra: bool, legacy: bool) {
+        runtime_lifecycle_form(resume, syntax_infra, legacy, false).await;
+    }
+
+    async fn runtime_lifecycle_form(resume: bool, syntax_infra: bool, legacy: bool, expanded: bool) {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         fs::create_dir_all(&project).unwrap();
@@ -347,6 +361,12 @@ mod tests {
         } else {
             yaml
         };
+        let yaml = if expanded {
+            format!(
+                "version: 2\nscheduling: {{max_parallel: 3}}\ninfobase: {{type: file, seed: '{}'}}\npipelines:\n  ci:\n    steps:\n      - {{id: prep, step: v8.prepare}}\n      - {{id: syntax, step: v8.syntax, needs: [prep]}}\n      - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}\n      - {{id: smoke, step: v8.test.va, block: checks, needs: [prep]}}\n      - {{id: report, step: report.publish, needs: [checks]}}\n      - {{id: finish, step: v8.cleanup}}\n",
+                seed.display(),
+            )
+        } else { yaml };
         let mut config = crate::config::resolve_config(
             serde_yaml::from_str(&yaml).unwrap(),
             crate::config::Selection::default(),
@@ -434,7 +454,7 @@ mod tests {
             RunStore::create(temp.path(), RedactionSet::default()).unwrap()
         };
         let port = Runtime {
-            checks: tokio::sync::Barrier::new(if legacy { 1 } else { 3 }),
+            checks: tokio::sync::Barrier::new(if legacy || expanded { 1 } else { 3 }),
             pushed: Default::default(),
             syntax_infra,
         };
@@ -494,7 +514,7 @@ mod tests {
         } else {
             &plan
         };
-        let all = plan.prefix_through(&StepId::new("v8.cleanup")).unwrap();
+        let all = plan.prefix_through(&StepId::new(if expanded { "finish" } else { "v8.cleanup" })).unwrap();
         let capture = ProgressCapture::default();
         let progress = crate::progress::ProgressReporter::with_writer(capture.clone());
         let result = tokio::time::timeout(Duration::from_secs(5), async {
@@ -514,6 +534,13 @@ mod tests {
         .await
         .expect("borrowed runtime must overlap checks")
         .unwrap();
+        if expanded {
+            assert_eq!(result.exit_code(), crate::domain::AppExitCode::Success, "{:?}", result.outcomes());
+            for id in ["prep", "syntax", "unit", "smoke", "report", "finish", "v8.test.va.barrier.checks"] {
+                assert!(matches!(result.outcome(&StepId::new(id)), Some(StepExecutionOutcome::Succeeded)), "{id}: {:?}", result.outcomes());
+            }
+            return;
+        }
         let progress = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         let summary = "Test summary: v8.syntax;";
         assert_eq!(progress.matches(summary).count(), 1, "{progress}");

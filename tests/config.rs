@@ -2670,3 +2670,16 @@ fn expanded_selection_includes_only_its_vanessa_completion() {
     assert!(included.contains(&StepId::new("v8.test.va.barrier.basic")));
     assert!(!included.contains(&StepId::new("v8.test.va.barrier.business")));
 }
+
+#[test]
+fn legacy_server_catalog_checks_only_selected_pipeline_assignments() {
+    use serde_yaml::Value;
+    use v8_ci::config::{RawConfig, validate_structure};
+    let mut yaml: Value = serde_yaml::from_str(include_str!("fixtures/config/server.yaml")).unwrap();
+    yaml["profiles"]["server"]["infobase"]["databases"]["va"] = Value::String("first, second".into());
+    yaml["pipelines"]["parallel"] = serde_yaml::from_str("[v8.prepare, v8.test.va, v8.test.va]").unwrap();
+    let raw: RawConfig = serde_yaml::from_value(yaml).unwrap();
+    let request = Selection { pipeline: Some("parallel".into()), ..Selection::default() };
+    assert!(validate_structure(&raw, &request).is_ok());
+    assert!(matches!(validate_structure(&raw, &Selection::default()), Err(ConfigError::VaDatabaseCount { .. })));
+}

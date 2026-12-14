@@ -842,7 +842,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Some(summary) = result.summary
             && let Err(error) = store.with(|store| {
                 store.record_test_statistics(
-                    id,
+                    &log.stage_id,
                     crate::run_store::TestStatistics {
                         total: summary.total,
                         passed: summary.passed,
@@ -938,7 +938,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Some(summary) = result.summary {
             if let Err(error) = store.with(|store| {
                 store.record_test_statistics(
-                    "v8.syntax",
+                    &log.stage_id,
                     crate::run_store::TestStatistics {
                         total: summary.total,
                         passed: summary.passed,

@@ -105,7 +105,8 @@ impl Scheduler<'_> {
             let node = plan
                 .node(&id)
                 .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
-            if unsafe_resources && !matches!(id.as_str(), "notify.send" | "v8.cleanup") {
+            let kind = node.payload().built_in_kind();
+            if unsafe_resources && !matches!(kind, Some(crate::config::StepKind::NotifySend | crate::config::StepKind::Cleanup)) {
                 ready.pop_first();
                 self.terminalize_without_execution(
                     &id,
@@ -150,7 +151,7 @@ impl Scheduler<'_> {
             self.store.transition(&id, StepState::Running)?;
             statuses.insert(id.clone(), NodeStatus::Running);
             start_order.push(id.clone());
-            if id.as_str() == "v8.cleanup" && !unsafe_resources {
+            if kind == Some(crate::config::StepKind::Cleanup) && !unsafe_resources {
                 retained.clear();
             }
             let outcome = execute_with_retry_store(
@@ -178,6 +179,25 @@ impl Scheduler<'_> {
             outcomes,
             start_order,
         })
+    }
+}
+
+fn va_barrier_members(node: &PlanNode) -> &[StepId] {
+    match node.dependencies() {
+        [crate::domain::Dependency::AllSelectedTestsTerminal { tests }] => tests,
+        _ => &[],
+    }
+}
+
+fn va_barrier_state(node: &PlanNode, outcomes: &BTreeMap<StepId, StepExecutionOutcome>) -> StepState {
+    let states = || va_barrier_members(node).iter()
+        .filter_map(|member| outcomes.get(member)).map(outcome_state);
+    if states().any(|state| matches!(state, StepState::InfraFailed)) {
+        StepState::InfraFailed
+    } else if states().any(|state| matches!(state, StepState::TestFailed)) {
+        StepState::TestFailed
+    } else {
+        StepState::Succeeded
     }
 }
 
@@ -318,30 +338,12 @@ async fn run_epoch(
                         let writer = open_writer(&mut store, &id).await?;
                         store.with(|store| store.transition(&id, StepState::Running))?;
                         start_order.push(id.clone());
-                        let group_outcomes = outcomes
-                            .iter()
-                            .filter(|(id, _)| {
-                                id.as_str()
-                                    .strip_prefix("v8.test.va.")
-                                    .is_some_and(|ordinal| {
-                                        !ordinal.is_empty()
-                                            && ordinal.bytes().all(|byte| byte.is_ascii_digit())
-                                    })
-                            })
-                            .map(|(_, outcome)| outcome_state(outcome))
-                            .collect::<Vec<_>>();
-                        let outcome = if group_outcomes
-                            .iter()
-                            .any(|state| matches!(state, StepState::InfraFailed))
-                        {
-                            store.with(|store| va_block_failure(store))
-                        } else if group_outcomes
-                            .iter()
-                            .any(|state| matches!(state, StepState::TestFailed))
-                        {
-                            StepExecutionOutcome::TestFailed
-                        } else {
-                            StepExecutionOutcome::Succeeded
+                        let outcome = match va_barrier_state(node, outcomes) {
+                            StepState::InfraFailed => store.with(|store| {
+                                va_block_failure_for(store, Some(va_barrier_members(node)))
+                            }),
+                            StepState::TestFailed => StepExecutionOutcome::TestFailed,
+                            _ => StepExecutionOutcome::Succeeded,
                         };
                         store.with(|store| {
                             if let StepExecutionOutcome::InfraFailedWithReason { reason } = &outcome
@@ -587,5 +589,29 @@ async fn run_epoch(
         Err(error)
     } else {
         Ok(unsafe_resources)
+    }
+}
+
+#[cfg(test)]
+mod expanded_barrier_tests {
+    use super::*;
+    use crate::domain::{Dependency, StepOrdinal};
+
+    #[test]
+    fn vanessa_barrier_ignores_failures_from_other_blocks() {
+        let own = StepId::new("smoke");
+        let other = StepId::new("sales");
+        let barrier = PlanNode::new(
+            StepId::new("v8.test.va.barrier.basic"),
+            StepOrdinal::new(1),
+            StepPayload::VaBarrier,
+            vec![Dependency::all_selected_tests_terminal(vec![own.clone()])],
+        );
+        let outcomes = BTreeMap::from([
+            (own.clone(), StepExecutionOutcome::TestFailed),
+            (other, StepExecutionOutcome::InfraFailed),
+        ]);
+        assert_eq!(va_barrier_members(&barrier), &[own]);
+        assert_eq!(va_barrier_state(&barrier, &outcomes), StepState::TestFailed);
     }
 }
