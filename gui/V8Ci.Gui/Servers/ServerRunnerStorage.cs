@@ -109,7 +109,8 @@ public sealed partial class ServerProfileStore
                 {
                     RemoteImageInputs Replace(RemoteImageInputs input)=>input.RunnerServerPath is null?input:input with
                     {RunnerServerPath=runner.RunnerServerPath,RunnerStorageScope=runner.RunnerStorageScope,RunnerRepository=runner.RunnerRepository,
-                        RunnerRevision=runner.RunnerRevision,RunnerCommit=runner.RunnerCommit,RunnerVersion=runner.RunnerVersion,RunnerSha256=runner.RunnerSha256,RunnerLocalPath=null};
+                        RunnerRevision=runner.RunnerRevision,RunnerCommit=runner.RunnerCommit,RunnerVersion=runner.RunnerVersion,RunnerSha256=runner.RunnerSha256,
+                        RunnerLocalPath=null,RunnerFilePath=input.RunnerSha256==runner.RunnerSha256?input.RunnerFilePath:null};
                     if(configuration[nameof(ServerProfile.ImageInputs)]?.Deserialize<RemoteImageInputs>() is {} inputs)
                         configuration[nameof(ServerProfile.ImageInputs)]=JsonSerializer.SerializeToNode(Replace(inputs));
                     if(configuration[nameof(ServerProfile.DistributionCleanupInputs)]?.Deserialize<RemoteImageInputs[]>() is {} cleanup)

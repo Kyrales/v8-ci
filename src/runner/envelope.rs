@@ -14,6 +14,21 @@ pub(crate) struct Envelope<T> {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct ModernEnvelope<T> {
+    pub ok: bool,
+    pub command: String,
+    pub data: T,
+    pub error: Option<ModernError>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ModernError {
+    pub code: String,
+    pub kind: String,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnvelopeError {
     pub code: String,
@@ -290,6 +305,7 @@ pub(crate) enum TestErrorKind {
     EnterpriseSpawnFailed,
     EnterpriseStartupCheckFailed,
     EnterpriseExitedEarly,
+    EnterpriseEndUnconfirmed,
     EnterpriseStdoutLogIo,
     EnterpriseStderrLogIo,
     EnterpriseTimedOut,
@@ -299,6 +315,7 @@ pub(crate) enum TestErrorKind {
     JunitEmpty,
     JunitMalformed,
     JunitExportFailed,
+    NoTestsSelected,
 }
 
 #[derive(Debug, Deserialize)]

@@ -49,6 +49,77 @@ public sealed class RunnerReleaseDownloadTests:IDisposable
     private static byte[] Binary(){var bytes=new byte[64];new byte[]{127,69,76,70,2,1,1}.CopyTo(bytes,0);bytes[16]=2;bytes[18]=62;bytes[20]=1;return bytes;}
     private RemoteImageInputs Inputs(string revision="0.11.3",string suffix="")=>new(){RunnerRepository="https://github.com/"+Slug+suffix,RunnerRevision=revision};
 
+    [Theory]
+    [InlineData(false, "0.19.14")]
+    [InlineData(true, "0.20.1")]
+    [InlineData(false, "0.19.14+ci.1")]
+    public async Task LocalRunnerUsesSelectedBytesWithoutRepository(bool archive, string version)
+    {
+        binary = [.. Binary(), .. System.Text.Encoding.ASCII.GetBytes("v8-runner" + version + "\0"),
+            .. "V8TR_MAINTENANCE_CODE\0restore-pending\0retain-junit\0"u8];
+        var path = Path.Combine(root, archive ? "runner.tar.gz" : "runner");
+        await File.WriteAllBytesAsync(path, archive ? Archive() : binary);
+        var inputs = new RemoteImageInputs { RunnerRepository = "offline", RunnerFilePath = path };
+        using var prepared = await RunnerReleaseDownload.PrepareAsync(inputs, default);
+        Assert.Equal(version, prepared.Version);
+        Assert.Equal(Hash(binary), prepared.Sha256);
+        Assert.Equal(binary, await File.ReadAllBytesAsync(prepared.LocalPath));
+        using var saved = await RunnerReleaseDownload.PrepareAsync(
+            inputs with { RunnerVersion = version, RunnerSha256 = prepared.Sha256 }, default);
+        Assert.Equal(prepared.Sha256, saved.Sha256);
+    }
+
+    [Fact]
+    public async Task CorruptLocalArchiveReturnsTheFileDiagnostic()
+    {
+        var path = Path.Combine(root, "bad-runner.tar.gz");
+        await File.WriteAllBytesAsync(path, "this file is not gzip"u8.ToArray());
+        var error = await Assert.ThrowsAsync<IOException>(
+            () => RunnerReleaseDownload.PrepareLocalAsync(path, default));
+        Assert.Equal("Повреждён архив v8-runner.", error.Message);
+        Assert.IsType<InvalidDataException>(error.InnerException);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LocalRunnerRejectsWrongPlatform(bool windows)
+    {
+        var path = Path.Combine(root, "bad-runner");
+        var invalid = Binary();
+        if (windows) { invalid[0] = (byte)'M'; invalid[1] = (byte)'Z'; }
+        else invalid[18] = 183;
+        await File.WriteAllBytesAsync(path, invalid);
+        await Assert.ThrowsAsync<IOException>(() => RunnerReleaseDownload.PrepareLocalAsync(path, default));
+    }
+
+    [Fact]
+    public async Task ChangedLocalRunnerCannotBeReplacedByOldCachedBytes()
+    {
+        var path = Path.Combine(root, "runner");
+        binary = [.. Binary(), .. "v8-runner0.19.14\0V8TR_MAINTENANCE_CODE\0restore-pending\0retain-junit\0"u8];
+        await File.WriteAllBytesAsync(path, binary);
+        using var prepared = await RunnerReleaseDownload.PrepareLocalAsync(path, default);
+        binary[^1] = 1;
+        await File.WriteAllBytesAsync(path, binary);
+        var inputs = new RemoteImageInputs
+        {
+            RunnerFilePath = path, RunnerLocalPath = prepared.LocalPath,
+            RunnerVersion = prepared.Version, RunnerSha256 = prepared.Sha256
+        };
+        await Assert.ThrowsAsync<IOException>(() => RunnerReleaseDownload.PrepareAsync(inputs, default));
+    }
+
+    [Fact]
+    public async Task LocalRunnerRejectsModernBinaryWithoutTheRequiredContract()
+    {
+        var path = Path.Combine(root, "runner");
+        binary = [.. Binary(), .. "v8-runner0.19.14\0retain-junit\0"u8];
+        await File.WriteAllBytesAsync(path, binary);
+        var error = await Assert.ThrowsAsync<IOException>(() => RunnerReleaseDownload.PrepareLocalAsync(path, default));
+        Assert.Contains("несовместима с v8-ci", error.Message);
+    }
+
     [Fact]
     [Trait("Category","Workstation")]
     public async Task WorkstationResolvesCurrentDevelopWithExistingCredentials()

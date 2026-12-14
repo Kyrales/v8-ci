@@ -24,7 +24,7 @@ internal sealed class ImageCompositionView : StackPanel
         var hasBase = saved is not null && (showServerPaths || File.Exists(saved.Base.LocalPath));
         var hasPlatform = saved is not null && (showServerPaths && saved.Platform.ExistingServerPath is not null || File.Exists(saved.Platform.LocalPath));
         var hasEdt = saved is not null && (saved.Edt is null || showServerPaths && saved.Edt.ExistingServerPath is not null || File.Exists(saved.Edt.LocalPath));
-        var hasRunner = saved is not null && (showServerPaths || saved.RunnerCommit is not null);
+        var hasRunner = saved is not null && (showServerPaths || saved.RunnerCommit is not null || saved.RunnerFilePath is not null);
         Panel ImageSection(string title, string? hint = null) => owner.ImageSection(title, hint, this);
         TextBlock PathSummary(Panel panel, string location) => owner.PathSummary(panel, location);
         TextBlock ServerPath(Panel panel) => showServerPaths ? owner.ServerPath(panel) : new TextBlock();
@@ -96,8 +96,8 @@ internal sealed class ImageCompositionView : StackPanel
         var runnerSection = ImageSection("v8-runner");
         static string DisplayRepository(string value) => value.TrimEnd('/').EndsWith(".git", StringComparison.OrdinalIgnoreCase)
             ? value.TrimEnd('/')[..^4] : value;
-        var runnerMode = SourceOptions(runnerSection, "Источник v8-runner", ["Оставить текущий", "Изменить репозиторий или версию"],
-            hasRunner, draft is not null?1:hasRunner ? 0 : 1);
+        var runnerMode = SourceOptions(runnerSection, "Источник v8-runner", ["Оставить текущий", "Изменить репозиторий или версию", "Выбрать файл на ПК"],
+            hasRunner, draft is not null ? (current.RunnerFilePath is null ? 1 : 2) : hasRunner ? 0 : 1);
         var runnerEditor = new StackPanel();
         var runner = Input(runnerEditor, "Репозиторий", DisplayRepository(current.RunnerRepository));
         var openRepository = Button("↗", () =>
@@ -120,6 +120,14 @@ internal sealed class ImageCompositionView : StackPanel
         repositoryRow.Children.Add(runnerFields);
         runnerSection.Children.Add(repositoryRow);
         var revision = Input(runnerEditor, "Версия / ветка", current.RunnerRevision);
+        var runnerFileEditor = new StackPanel();
+        var runnerFile = FileInput(runnerFileEditor, "Путь на ПК", current.RunnerFilePath ?? "",
+            "Бинарник или архив v8-runner|v8-runner*;*.tar.gz|Все файлы|*");
+        var runnerFileVersion = Text("");
+        runnerFileEditor.Children.Add(runnerFileVersion);
+        runnerSection.Children.Add(runnerFileEditor);
+        CancellationTokenSource? runnerFileCheck = null;
+        RemoteImageInputs? verifiedRunnerFile = null;
         var runnerLocation = ServerPath(runnerSection);
         RemoteImageInputs? selectedServerPlatform=draft?.Platform.ExistingServerPath is not null?draft:null,
             selectedServerEdt=draft?.Edt?.ExistingServerPath is not null?draft:null,
@@ -140,9 +148,10 @@ internal sealed class ImageCompositionView : StackPanel
                 PlatformVersion = platformMode.SelectedIndex == 0 ? saved!.PlatformVersion : platformVersion.Text.Trim(),
                 EdtVersion = edtMode.SelectedIndex == 0 ? saved!.EdtVersion : edtVersion.Text.Trim(),
                 RunnerRepository = runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text.Trim(),
-                RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : revision.Text.Trim(),
+                RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : runnerMode.SelectedIndex == 2 ? "local-file" : revision.Text.Trim(),
                 RunnerServerPath = RunnerSource()?.RunnerServerPath,
                 RunnerLocalPath = RunnerSource()?.RunnerLocalPath,
+                RunnerFilePath = runnerMode.SelectedIndex == 2 ? runnerFile.Text.Trim() : RunnerSource()?.RunnerFilePath,
                 RunnerStorageScope = RunnerSource()?.RunnerStorageScope,
                 RunnerCommit=RunnerSource()?.RunnerCommit,
                 RunnerVersion=RunnerSource()?.RunnerVersion,
@@ -154,6 +163,7 @@ internal sealed class ImageCompositionView : StackPanel
             };
         }
         RemoteImageInputs? RunnerSource()=>runnerMode.SelectedIndex==0?saved:
+            runnerMode.SelectedIndex==2?verifiedRunnerFile:
             selectedServerRunner is {} choice&&runner.Text==DisplayRepository(choice.RunnerRepository)&&revision.Text==choice.RunnerRevision?choice:null;
         void Refresh()
         {
@@ -171,10 +181,14 @@ internal sealed class ImageCompositionView : StackPanel
             edtCurrent.Text = saved?.Edt?.LocalPath ?? "";
             edtCurrentVersion.Visibility = edtMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
             edtCurrentVersion.Text = saved?.Edt is null ? "Без EDT" : "Версия   " + saved.EdtVersion;
-            runnerEditor.Visibility = runnerMode.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+            runnerEditor.Visibility = runnerMode.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            runnerFileEditor.Visibility = runnerMode.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+            openRepository.Visibility = runnerMode.SelectedIndex == 2 || runnerMode.SelectedIndex == 0 && saved?.RunnerFilePath is not null
+                ? Visibility.Collapsed : Visibility.Visible;
             runnerCurrent.Visibility = runnerMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
-            runnerCurrent.Text = "Репозиторий   " + DisplayRepository(saved?.RunnerRepository ?? "")
-                + "\nВерсия / ветка   " + saved?.RunnerRevision;
+            runnerCurrent.Text = saved?.RunnerFilePath is { } savedRunnerFile
+                ? "На ПК   " + savedRunnerFile + "\nВерсия   " + saved.RunnerVersion
+                : "Репозиторий   " + DisplayRepository(saved?.RunnerRepository ?? "") + "\nВерсия / ветка   " + saved?.RunnerRevision;
             var inputs = Read();
             credentials.Visibility = inputs.BaseFormat == RemoteBaseFormat.File ? Visibility.Visible : Visibility.Collapsed;
             if (inputs.BaseFormat != RemoteBaseFormat.File) basePassword.Clear();
@@ -225,6 +239,40 @@ internal sealed class ImageCompositionView : StackPanel
         edtVersion.TextChanged+=(_,_)=>{selectedServerEdt=null;Refresh();};
         runner.TextChanged+=(_,_)=>{selectedServerRunner=null;Refresh();};
         revision.TextChanged+=(_,_)=>{selectedServerRunner=null;Refresh();};
+        async Task CheckRunnerFileAsync()
+        {
+            runnerFileCheck?.Cancel();
+            using var check = new CancellationTokenSource();
+            runnerFileCheck = check;
+            verifiedRunnerFile = null;
+            var file = runnerFile.Text.Trim();
+            runnerFileVersion.Text = "";
+            Refresh();
+            try
+            {
+                if (runnerMode.SelectedIndex != 2 || file.Length == 0) return;
+                runnerFileVersion.Text = "Проверка файла…";
+                using var prepared = await RunnerReleaseDownload.PrepareLocalAsync(file, check.Token);
+                if (check.IsCancellationRequested) return;
+                verifiedRunnerFile = new RemoteImageInputs {
+                    RunnerFilePath = file, RunnerVersion = prepared.Version, RunnerSha256 = prepared.Sha256
+                };
+                runnerFileVersion.Text = "Версия   " + prepared.Version;
+                Refresh();
+            }
+            catch (OperationCanceledException) when (check.IsCancellationRequested) { }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                if (!check.IsCancellationRequested) runnerFileVersion.Text = error.Message;
+            }
+            finally
+            {
+                if (ReferenceEquals(runnerFileCheck, check)) runnerFileCheck = null;
+            }
+        }
+        runnerFile.TextChanged += async (_, _) => await CheckRunnerFileAsync();
+        runnerMode.SelectionChanged += async (_, _) => await CheckRunnerFileAsync();
+        selectLocal[runnerFile] = () => runnerMode.SelectedIndex = 2;
         void AddSavedPaths(TextBox field, ImageInputKind kind, string label, Action<SavedImagePath> select)
         {
             Button? button = null;
@@ -265,6 +313,17 @@ internal sealed class ImageCompositionView : StackPanel
         { selectLocal[platform](); platformVersion.Text = item.Version ?? ""; platform.Text = item.Path; });
         AddSavedPaths(edtFile, ImageInputKind.Edt, "EDT", item =>
         { selectLocal[edtFile](); edtVersion.Text = item.Version ?? ""; edtFile.Text = item.Path; });
+        AddSavedPaths(runnerFile, ImageInputKind.Runner, "v8-runner", item =>
+        {
+            if (runnerMode.SelectedIndex == 2 && runnerFile.Text == item.Path)
+                _ = CheckRunnerFileAsync();
+            else
+            {
+                selectLocal[runnerFile]();
+                runnerFile.Text = item.Path;
+            }
+        });
         Refresh();
+        if (runnerMode.SelectedIndex == 2) _ = CheckRunnerFileAsync();
     }
 }

@@ -193,7 +193,8 @@ public sealed partial class ServerImageBuild
         ManifestPython+"\n"+action+"\nV8CI_MANIFEST\n) 8>>/srv/v8-ci/locks/software-manifest.lock\n";
 
     private static string CatalogPublication(RemoteImageInputs inputs,bool rollback=false)=>ManifestCommand(
-        "import base64\npublish(json.loads(base64.b64decode("+Quote(Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(inputs)))+")), "+(rollback?"True":"False")+")");
+        "import base64\npublish(json.loads(base64.b64decode("+Quote(Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(
+            inputs with { RunnerFilePath = null, RunnerLocalPath = null })))+")), "+(rollback?"True":"False")+")");
 
     internal async Task PublishSoftwareCatalogAsync(RemoteImageInputs inputs,CancellationToken ct)
     {

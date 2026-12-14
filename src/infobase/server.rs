@@ -797,6 +797,12 @@ impl<'operations> ServerProvider<'operations> {
             ensure_active(&cancellation)
         }
         .await;
+        if matches!(
+            &result,
+            Err(ServerProviderError::Operation(ServerOperationError::Uncertain { .. })),
+        ) {
+            return result;
+        }
         let cleanup = self.operations.allow_sessions(reference).await;
         if cleanup.is_ok() {
             store.with(|store| store.clear_server_barrier())?;

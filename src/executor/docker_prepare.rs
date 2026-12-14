@@ -487,6 +487,7 @@ test ! -L /volume/m1
 cd /volume/m1
 find . -type f -print0 | while IFS= read -r -d '' file; do
  case "$file" in
+  */ibcmd-data/session-data/*) continue ;;
   *.log|*.log.*|*/logs/*|*/diagnostics/*|*/technology/*|*/result.exit|*/1cedtcli*|*/platform.out*|*/platform.stderr*)
    if [ "$(stat -c %h -- "$file")" != 1 ]; then exit 31; fi
    sha256sum --zero -- "$file" >> /exchange/diagnostics.sha256

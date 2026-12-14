@@ -45,13 +45,14 @@ fn main() {
         command_context_secret_is_redacted_in_both_streams().await;
         timeout_terminates_owned_process_tree().await;
         cancellation_terminates_owned_process_tree().await;
+        critical_process_finishes_after_cancellation().await;
         dropping_run_future_terminates_owned_process_tree().await;
         cancellation_wins_when_already_ready_with_timeout().await;
         invalid_inputs_return_typed_errors().await;
         sensitive_diagnostics_hide_arguments_and_environment().await;
         trusted_windows_environment_overrides_request_values().await;
         object_safe_port_works_behind_arc().await;
-        eprintln!("process integration scenarios: 16 passed");
+        eprintln!("process integration scenarios: 17 passed");
     });
 }
 
@@ -86,6 +87,13 @@ fn helper(mode: &str) {
             println!("before-timeout-marker");
             io::stdout().flush().unwrap();
             std::thread::sleep(Duration::from_secs(60));
+        }
+        "critical-write" => {
+            fs::write("ready", b"").unwrap();
+            while !Path::new("finish").is_file() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            println!("critical write finished");
         }
         "truncated-secret" => {
             let fill = vec![b'x'; SystemProcessPort::OUTPUT_LIMIT - "token-".len()];
@@ -179,6 +187,25 @@ async fn argv_env_and_streams_round_trip_without_shell() {
     assert_eq!(output.stderr.text, "stderr-ok\n");
     assert!(!output.stdout.truncated);
     assert!(!output.stderr.truncated);
+}
+
+async fn critical_process_finishes_after_cancellation() {
+    let temp = TempDir::new().unwrap();
+    let mut request = helper_request("critical-write", temp.path());
+    request.timeout = Duration::MAX;
+    let cancellation = CancellationToken::new();
+    let child_token = cancellation.clone();
+    let running = tokio::spawn(async move { SystemProcessPort::new().run(request, child_token).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !temp.path().join("ready").is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    cancellation.cancel();
+    fs::write(temp.path().join("finish"), b"").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap().unwrap();
+    assert_eq!(result.status, ProcessStatus::Exited(0));
+    assert!(result.stdout.text.contains("critical write finished"));
 }
 
 async fn split_and_overlapping_secrets_are_redacted_on_both_streams() {

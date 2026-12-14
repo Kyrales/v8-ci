@@ -6,7 +6,9 @@ public sealed partial class ServerImageBuild
     {
         Base = stored.Base with { LocalPath = selected.Base.LocalPath },
         Platform = stored.Platform with { LocalPath = selected.Platform.LocalPath },
-        Edt = stored.Edt is { } edt && selected.Edt is { } source ? edt with { LocalPath = source.LocalPath } : stored.Edt
+        Edt = stored.Edt is { } edt && selected.Edt is { } source ? edt with { LocalPath = source.LocalPath } : stored.Edt,
+        RunnerFilePath = stored.RunnerSha256 is not null && stored.RunnerSha256 == selected.RunnerSha256
+            ? selected.RunnerFilePath : stored.RunnerFilePath
     };
 
     internal Task<RemoteImageInputs> PrepareLocalInputsAsync(RemoteImageInputs inputs, CancellationToken ct)

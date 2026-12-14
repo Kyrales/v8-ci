@@ -1,7 +1,7 @@
 use std::{fs, process::Command};
 
 #[test]
-fn direct_ssh_json_and_managed_flags_work_through_real_cli_without_relaxing_yaml() {
+fn configured_and_managed_scanners_verify_the_expected_image_id() {
     let root = tempfile::tempdir().unwrap();
     let fake = root.path().join(if cfg!(windows) {
         "docker.exe"
@@ -27,7 +27,7 @@ fn direct_ssh_json_and_managed_flags_work_through_real_cli_without_relaxing_yaml
     let config = root.path().join("v8ci.yaml.direct.json");
     fs::write(&config, serde_json::to_vec(&serde_json::json!({
         "version": 2, "executor": {"type": "local"}, "default_pipeline": "scan", "pipelines": {"scan": ["sonar.scan"]},
-        "sonar": {"server_url": "http://sonar:9000", "scanner": {"image": "sonarsource/sonar-scanner-cli:latest", "context": "wrong-local-context", "transport": "copy"}}
+        "sonar": {"server_url": "http://sonar:9000", "scanner": {"image": "sonarsource/sonar-scanner-cli:latest", "context": "default", "transport": "copy"}}
     })).unwrap()).unwrap();
     let policy = root.path().join("policy.json");
     fs::write(
@@ -72,14 +72,18 @@ fn direct_ssh_json_and_managed_flags_work_through_real_cli_without_relaxing_yaml
         String::from_utf8_lossy(&success.stderr)
     );
     let ordinary = invoke(false, id);
-    assert!(!ordinary.status.success());
-    assert!(String::from_utf8_lossy(&ordinary.stderr).contains("pinned"));
     assert!(
-        !invoke(
-            true,
-            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        )
-        .status
-        .success()
+        ordinary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ordinary.stderr)
     );
+    for managed in [false, true] {
+        assert!(
+            !invoke(
+                managed,
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ).status.success(),
+            "scanner accepted a different image ID with managed={managed}"
+        );
+    }
 }

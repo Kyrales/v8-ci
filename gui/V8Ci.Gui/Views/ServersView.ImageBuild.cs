@@ -149,7 +149,6 @@ public partial class ServersView
         var validation = Text("");
         validation.SetResourceReference(TextBlock.ForegroundProperty,"ErrorBrush");
         AutomationProperties.SetName(validation,"Ошибка состава CI-образа");
-        static string DisplayRepository(string value) => value.TrimEnd('/').EndsWith(".git", StringComparison.OrdinalIgnoreCase) ? value.TrimEnd('/')[..^4] : value;
         RemoteImageInputs ReadInputs() => composition.ReadInputs() with
         {
             TargetRepository = ServerImageTarget.QualifiedRepository(profile),
@@ -227,11 +226,13 @@ public partial class ServersView
             AddImageSummary("Платформа 1С", inputs.Platform.LocalPath, preview.PlatformPath);
             if (inputs.Edt is null) ContentPanel.Children.Add(Row("EDT", "Без EDT"));
             else AddImageSummary("EDT", inputs.Edt.LocalPath, preview.EdtPath!);
-            ContentPanel.Children.Add(Row("v8-runner", DisplayRepository(inputs.RunnerRepository) + " · " + inputs.RunnerRevision));
+            ContentPanel.Children.Add(Row("v8-runner", RunnerInputSummary(inputs)));
             ServerPath(ContentPanel).Text = preview.RunnerPath;
             ContentPanel.Children.Add(Row("Новый образ", preview.Reference));
             var transferred = new[] { inputs.Base, inputs.Platform, inputs.Edt }.OfType<RemoteImageInput>()
-                .Where(file => file.ExistingServerPath is null && File.Exists(file.LocalPath)).Sum(file => new FileInfo(file.LocalPath).Length);
+                .Where(file => file.ExistingServerPath is null).Select(file => file.LocalPath)
+                .Concat(inputs is { RunnerServerPath: null, RunnerFilePath: {} runnerFile } ? [runnerFile] : [])
+                .Where(File.Exists).Sum(file => new FileInfo(file).Length);
             var size = transferred >= 1_000_000_000 ? $"{transferred / 1_000_000_000d:N2} ГБ" : $"{transferred / 1_000_000d:N2} МБ";
             ContentPanel.Children.Add(Text($"Выбраны локальные файлы: {size}. Неизменившиеся файлы повторно не передаются."));
             if (preview.ActivationUnavailableReason is { } reason) ContentPanel.Children.Add(Text(reason));
@@ -307,6 +308,14 @@ public partial class ServersView
         Refresh();
         await Task.CompletedTask;
     }
+
+    private static string RunnerInputSummary(RemoteImageInputs inputs) =>
+        inputs.RunnerFilePath is {} file
+            ? $"{file} · {inputs.RunnerVersion}"
+            : $"{DisplayRepository(inputs.RunnerRepository)} · {inputs.RunnerRevision}";
+
+    private static string DisplayRepository(string value) =>
+        value.TrimEnd('/').EndsWith(".git", StringComparison.OrdinalIgnoreCase) ? value.TrimEnd('/')[..^4] : value;
 
     internal Panel ImageSection(string title, string? hint = null, Panel? destination = null)
     {

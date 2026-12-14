@@ -53,6 +53,7 @@ mod sonar;
 pub(crate) async fn verify_retained_server_consumers(
     config: &ResolvedConfig,
     executor: &ExecutorContext<'_>,
+    store: &mut RunStore,
     resources: &[ReservationResource],
     cancellation: CancellationToken,
 ) -> Result<(), CompositionError> {
@@ -74,6 +75,7 @@ pub(crate) async fn verify_retained_server_consumers(
         Some(credentials(config)),
         Arc::new(Mutex::new(None)),
     );
+    let mut verified = std::collections::BTreeSet::new();
     for resource in resources {
         let ReservationResource::Server {
             cluster_id,
@@ -94,6 +96,7 @@ pub(crate) async fn verify_retained_server_consumers(
             ));
         }
         let reference = format!("Srvr={};Ref={reference}", server.server);
+        verified.insert(reference.clone());
         let active = operations
             .active_sessions(&reference, cancellation.clone())
             .await
@@ -102,6 +105,24 @@ pub(crate) async fn verify_retained_server_consumers(
             return Err(CompositionError::Server(format!(
                 "В базе {reference} остаются активные сеансы: {active}"
             )));
+        }
+    }
+    if executor.uses_modern_runner() {
+        if let Some(pending) = store.server_barrier().cloned() {
+            if !verified.contains(&pending.reference) {
+                return Err(CompositionError::Server("База из окна обслуживания отсутствует среди ресурсов запуска".into()));
+            }
+            operations.allow_sessions(&pending.reference).await
+                .map_err(|error| CompositionError::Server(error.to_string()))?;
+            store.clear_server_barrier().map_err(|error| CompositionError::Server(error.to_string()))?;
+        }
+        for (group, pending) in store.group_server_barriers().clone() {
+            if !verified.contains(&pending.reference) {
+                return Err(CompositionError::Server("База из окна обслуживания отсутствует среди ресурсов запуска".into()));
+            }
+            operations.allow_sessions(&pending.reference).await
+                .map_err(|error| CompositionError::Server(error.to_string()))?;
+            store.clear_consumer_server_barrier(&group).map_err(|error| CompositionError::Server(error.to_string()))?;
         }
     }
     Ok(())
@@ -553,15 +574,16 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             }
         }
         if server_mutation {
-            if result.is_err()
+            if let Err(primary) = &result
                 && let Err(error) = self.provider.reconcile_external_state_shared(store).await
             {
                 if let Err(error) = preserve_primary(store) {
                     return infra(&self.config.redactions, "prepare.primary-record", error);
                 }
-                return StepExecutionOutcome::infra(
+                return infra(
+                    &self.config.redactions,
                     "prepare.reconcile",
-                    format!("prepare failed and server mutation reconciliation failed: {error}"),
+                    format!("{primary}; server mutation reconciliation failed: {error}"),
                 );
             }
             if let Err(error) = store.with(|store| store.complete_reservation_mutation()) {
@@ -969,6 +991,18 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Err(error) = store.verify_reservation() {
             return StepExecutionOutcome::infra("make-cf.reservation", error.to_string());
         }
+        if self.modern_runner() && !matches!(self.prepared, Some(PreparedInfobase::Server(_))) {
+            let staged = server_cf_staging_path(store);
+            let result = self
+                .make_with_modern_runner(store, timeout, log, cancellation.clone(), &[(&staged, None)])
+                .await
+                .and_then(|()| publish_cf_artifacts(store, &staged, &cf_name).map_err(|error| error.to_string()));
+            return match result {
+                Ok(artifact) => self.complete_cf(artifact),
+                Err(_) if cancellation.is_cancelled() => StepExecutionOutcome::Cancelled,
+                Err(error) => infra(&self.config.redactions, "make-cf.failed", error),
+            };
+        }
         if let Some(prepared @ PreparedInfobase::Server(_)) = self.prepared.as_ref() {
             let staged = server_cf_staging_path(store);
             if let Err(error) = self
@@ -1072,6 +1106,149 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         StepExecutionOutcome::Succeeded
     }
 
+    fn modern_runner(&self) -> bool {
+        crate::executor::runner_contract(&self.executor.identity().version)
+            == Some(crate::executor::RunnerContract::Modern)
+    }
+
+    async fn make_with_modern_runner(
+        &self,
+        store: &mut RunStore,
+        timeout: Duration,
+        log: ProcessLogContext,
+        cancellation: CancellationToken,
+        exports: &[(&std::path::Path, Option<&str>)],
+    ) -> Result<(), String> {
+        use crate::runner::RunnerCommand;
+        use std::ffi::OsString;
+
+        let stage = log.stage_id.clone();
+        let stage_root = store.root().join("steps").join(&stage);
+        let step_root = (1..=u32::MAX)
+            .map(|attempt| stage_root.join(format!("attempt-{attempt}")))
+            .find(|path| !path.exists())
+            .ok_or("no available release attempt directory")?;
+        let temporary = self.prepared.is_none();
+        let database = match self.prepared.as_ref() {
+            None => {
+                let path = step_root.join("infobase/1Cv8.1CD");
+                store.allocate_file_infobase(DatabasePayloadKind::StepInfobase, &path)
+                    .map_err(|error| error.to_string())?;
+                path
+            }
+            Some(PreparedInfobase::File(file)) => {
+                store.verify_file_infobase(file.database()).map_err(|error| error.to_string())?;
+                file.database().to_path_buf()
+            }
+            Some(PreparedInfobase::Server(_)) => return Err("file infobase required".into()),
+        };
+        let mut builder = EffectiveConfigBuilder::for_step(
+            self.config.project.clone(),
+            step_root,
+            AssignedInfobase::File { database: database.clone() },
+        );
+        let retained_project = store.root().join("v8project.yaml");
+        let layout = if !temporary
+            && self.config.project == retained_project
+            && let Some(project) = store.prepared_release_project()
+        {
+            let platform = &project["tools"]["platform"];
+            if let Some(path) = platform["path"].as_str()
+                && self.executor.map_path(std::path::Path::new(path)).is_err()
+            {
+                return Err(format!(
+                    "configured 1C platform path is unavailable to the continuation: {path}"
+                ));
+            }
+            if platform["version"].as_str() == Some("sources") {
+                return Err("continued CF/CFE export requires an explicit 1C platform version when the project selects its version from sources".into());
+            }
+            let primary_yaml = serde_yaml::to_string(project)
+                .map_err(|error| error.to_string())?
+                .into_bytes();
+            let layout = ProjectSourceLayout::from_layers(&retained_project, &primary_yaml, None)
+                .map_err(|error| error.to_string())?;
+            builder = builder.with_frozen_layers(Arc::new(crate::runner::FrozenProjectLayers {
+                primary: retained_project,
+                primary_yaml,
+                local_yaml: None,
+            }));
+            layout
+        } else {
+            ProjectSourceLayout::for_executor(&self.config.project, self.executor)
+                .map_err(|error| error.to_string())?
+        };
+        let config = if temporary {
+            builder.for_temporary_release().build_for_loading(self.executor, cancellation.clone()).await
+        } else {
+            builder.with_credentials(credentials(self.config)).build(self.executor)
+        }.map_err(|error| error.to_string())?;
+
+        if temporary {
+            let data = config.path().parent().ok_or("missing release config directory")?
+                .join("runner-work/ibcmd-data");
+            std::fs::create_dir(&data).map_err(|error| error.to_string())?;
+            store.register_infobase(DatabasePayloadKind::IbcmdData, &data)
+                .map_err(|error| error.to_string())?;
+            let create_args: &[_] = match layout.format {
+                SourceFormat::Designer => &["--empty"],
+                SourceFormat::Edt => &[],
+            };
+            for (command, suffix, args) in [
+                (RunnerCommand::CreateFileInfobase, "create", create_args),
+                (RunnerCommand::Push, "push", &["--force"][..]),
+            ] {
+                let result = RunnerClient::new(self.executor, store, self.config.redactions.clone())
+                    .with_optional_log(Some(log.clone()))
+                    .with_timeout(timeout)
+                    .release_command(
+                        &format!("{stage}-runner-{suffix}"),
+                        &config,
+                        command,
+                        &args.iter().map(OsString::from).collect::<Vec<_>>(),
+                        cancellation.clone(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if result != CommandOutcome::Succeeded {
+                    return Err(format!("v8-runner {suffix} failed: {result:?}"));
+                }
+                store.verify_file_infobase(&database).map_err(|error| error.to_string())?;
+            }
+        }
+
+        for (index, (artifact, extension)) in exports.iter().enumerate() {
+            let parent = artifact.parent().ok_or("missing release output directory")?;
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            let mapped = self.executor.map_path(artifact).map_err(|error| error.to_string())?;
+            let mut args = match extension {
+                Some(name) => vec![OsString::from("--extension"), OsString::from(name)],
+                None => vec![OsString::from(layout.configuration_set.as_deref().ok_or("missing main source-set name")?)],
+            };
+            args.extend([OsString::from("--output"), mapped.as_os_str().to_owned()]);
+            let result = RunnerClient::new(self.executor, store, self.config.redactions.clone())
+                .with_optional_log(Some(log.clone()))
+                .with_timeout(timeout)
+                .release_command(
+                    &format!("{stage}-runner-download-{index}"),
+                    &config,
+                    RunnerCommand::Download,
+                    &args,
+                    cancellation.clone(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if result != CommandOutcome::Succeeded {
+                return Err(format!("v8-runner download failed: {result:?}"));
+            }
+            let file = std::fs::symlink_metadata(artifact).map_err(|error| error.to_string())?;
+            if !file.is_file() || file.file_type().is_symlink() || file.len() == 0 {
+                return Err("v8-runner did not produce a regular, nonempty release artifact".into());
+            }
+        }
+        Ok(())
+    }
+
     async fn make_cfe(
         &self,
         store: &mut RunStore,
@@ -1125,7 +1302,16 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         let attempt = uuid::Uuid::new_v4().to_string();
         let staging = store.root().join("staging/cfe").join(&attempt);
         std::fs::create_dir_all(&staging).map_err(|err| err.to_string())?;
-        if let Some(prepared @ PreparedInfobase::Server(_)) = self.prepared.as_ref() {
+        if self.modern_runner() && !matches!(self.prepared, Some(PreparedInfobase::Server(_))) {
+            let outputs = extensions.iter()
+                .map(|name| (staging.join(release_cfe_name(name)), name))
+                .collect::<Vec<_>>();
+            let exports = outputs.iter()
+                .map(|(path, name)| (path.as_path(), Some(name.as_str())))
+                .collect::<Vec<_>>();
+            self.make_with_modern_runner(store, timeout, log, cancellation.clone(), &exports)
+                .await?;
+        } else if let Some(prepared @ PreparedInfobase::Server(_)) = self.prepared.as_ref() {
             self.provider
                 .reconcile_external_state(store)
                 .await
@@ -2257,6 +2443,56 @@ struct RuntimeSeedOperations<'executor, 'context> {
 }
 
 impl RuntimeSeedOperations<'_, '_> {
+    async fn seed_with_runner(
+        &self,
+        target: &Path,
+        source: Option<&SeedLocator>,
+        cancellation: CancellationToken,
+    ) -> Result<(), String> {
+        let parent = target.parent().ok_or("missing infobase directory")?;
+        let mapped = self.executor.map_path(parent).map_err(|error| error.to_string())?;
+        let directory = self.executor.run_root().join("steps/v8-prepare/private/seed-runner");
+        let mut project = serde_json::json!({
+            "format": "DESIGNER", "workPath": "work", "localPath": "state",
+            "providers": {"infobase.create":"designer", "infobase.restore":"designer"}
+        });
+        apply_runner_platform(&mut project, self.executor, &self.designer)?;
+        let config = crate::runner::managed::ManagedConfig::create(
+            &directory,
+            serde_yaml::to_value(project).map_err(|error| error.to_string())?,
+            serde_yaml::to_value(serde_json::json!({"connection":format!("File={mapped}")}))
+                .map_err(|error| error.to_string())?,
+        )?;
+        let (operation, args) = if let Some(source) = source {
+            let source = self.executor.map_locator(source).map_err(|error| error.to_string())?;
+            (
+                "infobase.restore",
+                vec!["infobase".into(), "restore".into(), "--create".into(), "--input".into(), source.as_str().into()],
+            )
+        } else {
+            ("infobase create", vec!["infobase".into(), "create".into(), "--empty".into()])
+        };
+        let log = self.log.lock().expect("stage log lock").clone();
+        let reply = config.invoke(self.executor, operation, args, self.redactions.clone(), log, None, cancellation)
+            .await.map_err(|error| error.to_string())?;
+        let confirmed = if source.is_some() {
+            reply.data["restored"].as_bool() == Some(true)
+                && reply.data["execution"]["status"].as_str() == Some("succeeded")
+        } else {
+            reply.data["ok"].as_bool() == Some(true)
+                && reply.data["steps"].as_array().is_some_and(|steps| steps.iter().any(|step| {
+                    step["target"].as_str() == Some("infobase")
+                        && step["action"].as_str() == Some("create")
+                        && step["status"].as_str() == Some("ok")
+                }))
+        };
+        if confirmed {
+            Ok(())
+        } else {
+            Err(format!("v8-runner {operation} did not confirm the infobase"))
+        }
+    }
+
     fn designer(&self) -> Result<PathBuf, String> {
         if matches!(self.executor, ExecutorContext::Local(_)) {
             resolve_executable(&self.designer).map_err(|error| error.to_string())
@@ -2275,6 +2511,11 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
     ) -> Result<(), String> {
         if cancellation.is_cancelled() {
             return Err("cancelled".into());
+        }
+        if crate::executor::runner_contract(&self.executor.identity().version)
+            == Some(crate::executor::RunnerContract::Modern)
+        {
+            return self.seed_with_runner(target, None, cancellation).await;
         }
         let log = self.log.lock().expect("stage log lock").clone();
         DesignerAdapter::new(
@@ -2296,6 +2537,11 @@ impl SeedOperations for RuntimeSeedOperations<'_, '_> {
         target: &Path,
         cancellation: CancellationToken,
     ) -> Result<(), String> {
+        if crate::executor::runner_contract(&self.executor.identity().version)
+            == Some(crate::executor::RunnerContract::Modern)
+        {
+            return self.seed_with_runner(target, Some(source), cancellation).await;
+        }
         let log = self.log.lock().expect("stage log lock").clone();
         DesignerAdapter::new(
             self.executor,
@@ -2401,12 +2647,50 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
                 }
             }
         })?;
-        RunnerClient::with_store_access(self.executor, store.reborrow(), self.redactions.clone())
+        let mut runner = RunnerClient::with_store_access(self.executor, store.reborrow(), self.redactions.clone())
             .with_timeout(self.runner_timeout)
-            .with_log(self.log.clone())
-            .push("v8-prepare/push", config, cancellation)
-            .await
-            .map_err(|error| PrepareError::Configuration {
+            .with_log(self.log.clone());
+        let outcome = if self.executor.uses_modern_runner() {
+            use crate::runner::RunnerCommand;
+            let layout = ProjectSourceLayout::read(config.path()).map_err(|error| PrepareError::Configuration {
+                operation: "runner source layout",
+                message: error.to_string(),
+            })?;
+            if layout.format == SourceFormat::Edt {
+                let bootstrap = (1..=u32::MAX)
+                    .map(|attempt| self.step_root.join(format!("attempt-{attempt}")))
+                    .find(|path| !path.exists())
+                    .ok_or(PrepareError::OperationFailed {
+                        operation: "allocate runner EDT workspace",
+                        outcome: CommandOutcome::InfraFailed,
+                    })?;
+                let database = bootstrap.join("infobase/1Cv8.1CD");
+                runner.register_temporary_file_database(&database).map_err(|error| PrepareError::Configuration {
+                    operation: "allocate runner EDT workspace",
+                    message: error.to_string(),
+                })?;
+                let temporary = self.executor.map_path(&bootstrap.join("infobase"))
+                    .map_err(|error| PrepareError::Configuration {
+                        operation: "runner workspace path",
+                        message: error.to_string(),
+                    })?;
+                let setup = runner.release_command("v8-prepare/edt-workspace", &config,
+                    RunnerCommand::CreateFileInfobase, &["--infobase".into(), format!("File={temporary}").into()],
+                    cancellation.clone()).await;
+                match setup {
+                    Ok(CommandOutcome::Succeeded) => {}
+                    Ok(outcome) => return Ok(outcome),
+                    Err(error) => return Err(PrepareError::Configuration {
+                        operation: "runner EDT workspace",
+                        message: self.redactions.redact(&error.to_string()),
+                    }),
+                }
+            }
+            runner.release_command("v8-prepare/push", &config, RunnerCommand::Push, &["--force".into()], cancellation).await
+        } else {
+            runner.push("v8-prepare/push", config, cancellation).await
+        };
+        outcome.map_err(|error| PrepareError::Configuration {
                 operation: "runner push",
                 message: self.redactions.redact(&error.to_string()),
             })
@@ -2614,6 +2898,40 @@ fn configured_executable(variable: &str, fallback: &str) -> PathBuf {
     std::env::var_os(variable)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(fallback))
+}
+
+fn apply_runner_platform(
+    project: &mut serde_json::Value,
+    executor: &ExecutorContext<'_>,
+    designer: &Path,
+) -> Result<(), String> {
+    let bin = match executor {
+        ExecutorContext::Local(_) if designer.is_absolute() => {
+            designer.parent().and_then(Path::to_str).map(str::to_owned)
+        }
+        ExecutorContext::Local(_) => {
+            match resolve_executable(designer) {
+                Ok(path) => path.parent().and_then(Path::to_str).map(|path| {
+                    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+                        format!(r"\\{unc}")
+                    } else {
+                        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+                    }
+                }),
+                Err(_) if designer == Path::new("1cv8") => None,
+                Err(error) => return Err(format!("V8_CI_DESIGNER: {error}")),
+            }
+        }
+        ExecutorContext::Docker(_) => designer
+            .to_str()
+            .filter(|path| path.starts_with('/'))
+            .and_then(|path| path.rsplit_once('/'))
+            .map(|(bin, _)| if bin.is_empty() { "/" } else { bin }.to_owned()),
+    };
+    if let Some(bin) = bin {
+        project["tools"]["platform"]["path"] = serde_json::Value::String(bin);
+    }
+    Ok(())
 }
 
 fn executor_executable(
@@ -3502,7 +3820,11 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<RefProbe, ServerOperationError> {
-        self.ids(reference, cancellation).await?;
+        if self.executor.uses_modern_runner() {
+            self.modern_session_count(reference, cancellation).await?;
+        } else {
+            self.ids(reference, cancellation).await?;
+        }
         Ok(RefProbe {
             reference: reference.to_owned(),
             protected: false,
@@ -3514,6 +3836,9 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError> {
+        if self.executor.uses_modern_runner() {
+            return self.modern_session_access(reference, true, cancellation).await;
+        }
         self.update_sessions_denied(reference, true, cancellation)
             .await
     }
@@ -3523,6 +3848,14 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<(), ServerOperationError> {
+        if self.executor.uses_modern_runner() {
+            let reply = self.modern_server_command(reference, "sessions terminate",
+                vec!["sessions".into(), "terminate".into(), "--all".into()], false, cancellation).await?;
+            if reply["errors"].as_array().is_none_or(Vec::is_empty) {
+                return Ok(());
+            }
+            return Err(ServerOperationError::Failed { message: "v8-runner could not terminate all requested sessions".into() });
+        }
         let (cluster, sessions) = self.sessions(reference, cancellation.clone()).await?;
         for session in sessions {
             self.rac(
@@ -3546,12 +3879,18 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
         reference: &str,
         cancellation: CancellationToken,
     ) -> Result<usize, ServerOperationError> {
+        if self.executor.uses_modern_runner() {
+            return self.modern_session_count(reference, cancellation).await;
+        }
         self.sessions(reference, cancellation)
             .await
             .map(|(_, sessions)| sessions.len())
     }
 
     async fn allow_sessions(&self, reference: &str) -> Result<(), ServerOperationError> {
+        if self.executor.uses_modern_runner() {
+            return self.modern_session_access(reference, false, CancellationToken::new()).await;
+        }
         self.update_sessions_denied(reference, false, CancellationToken::new())
             .await
     }
@@ -3568,6 +3907,18 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
                 .map_err(|error| ServerOperationError::Failed {
                     message: error.to_string(),
                 })?;
+        if self.executor.uses_modern_runner() {
+            let reply = self.modern_server_command(reference, "infobase.restore",
+                vec!["infobase".into(), "restore".into(), "--replace".into(), "--input".into(), dump.as_str().into()],
+                true, cancellation).await?;
+            if reply["restored"].as_bool() == Some(true)
+                && reply["target_state"].as_str() == Some("replaced")
+                && reply["execution"]["status"].as_str() == Some("succeeded")
+            {
+                return Ok(());
+            }
+            return Err(ServerOperationError::Uncertain { message: "v8-runner did not confirm the restore".into() });
+        }
         let target = self.designer_target(reference)?;
         let args = |authenticated: bool| {
             let mut args = vec!["DESIGNER".into(), "/S".into(), target.clone()];
@@ -3631,6 +3982,9 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
                 .map_err(|error| ServerOperationError::Failed {
                     message: error.to_string(),
                 })?;
+        if self.executor.uses_modern_runner() {
+            return self.modern_export(reference, destination.as_str(), None, "dt", cancellation).await;
+        }
         let mut args = vec![
             "DESIGNER".into(),
             "/S".into(),
@@ -3673,6 +4027,150 @@ impl ServerOperations for RuntimeServerOperations<'_, '_> {
 }
 
 impl RuntimeServerOperations<'_, '_> {
+    async fn modern_export(
+        &self,
+        reference: &str,
+        destination: &str,
+        extension: Option<&str>,
+        kind: &str,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        let (operation, mut args) = if kind == "dt" {
+            ("infobase.dump", vec!["infobase".into(), "dump".into()])
+        } else {
+            ("download", vec!["download".into()])
+        };
+        if let Some(name) = extension {
+            args.extend(["--extension".into(), name.into()]);
+        }
+        args.extend(["--output".into(), destination.into()]);
+        let reply = self.modern_server_command(reference, operation, args, true, cancellation).await?;
+        if reply["published"].as_bool() == Some(true)
+            && reply["artifact_kind"].as_str() == Some(kind)
+            && reply["execution"]["status"].as_str() == Some("succeeded")
+            && reply["output"].as_str().is_some_and(|path| {
+                crate::runner::normalize_runner_path(path) == crate::runner::normalize_runner_path(destination)
+            })
+            && extension.is_none_or(|name| reply["subject"]["name"].as_str() == Some(name))
+        {
+            Ok(())
+        } else {
+            Err(ServerOperationError::Failed { message: format!("v8-runner {operation} did not confirm the requested output") })
+        }
+    }
+
+    async fn modern_server_command(
+        &self,
+        reference: &str,
+        operation: &'static str,
+        args: Vec<OsString>,
+        owned: bool,
+        cancellation: CancellationToken,
+    ) -> Result<serde_json::Value, ServerOperationError> {
+        let failed = |message| ServerOperationError::Failed { message };
+        let root = self.executor.run_root().join("steps/v8-prepare/private/server-runner");
+        let state = self.executor.map_path(&root.join("state"))
+            .map_err(|error| failed(error.to_string()))?;
+        let (server_host, _) = server_host_port(&self.server)?;
+        let (cluster_host, _) = server_host_port(&self.cluster_host)?;
+        if !cluster_host.eq_ignore_ascii_case(&server_host) {
+            return Err(failed(format!("v8-runner cannot use a different cluster_host ({cluster_host}) from the database server ({server_host})")));
+        }
+        let connection = format!("Srvr={};Ref={}", self.server, reference_name(reference)?);
+        let mut infobase = serde_json::json!({"connection": connection, "cluster":{"ras":self.ras_endpoint}});
+        if let Some(auth) = &self.cluster_auth {
+            infobase["cluster"]["user"] = serde_json::json!(auth.user);
+            infobase["cluster"]["password"] = serde_json::json!(auth.password.expose_secret());
+        }
+        if let Some(credentials) = &self.infobase_credentials {
+            if !credentials.user.is_empty() {
+                infobase["user"] = serde_json::json!(credentials.user);
+            }
+            if let Some(password) = &credentials.password {
+                infobase["password"] = serde_json::json!(password);
+            }
+        }
+        let mut project = serde_json::json!({
+            "format":"DESIGNER", "workPath":"work", "localPath":state.as_str(),
+            "providers":{"download":"designer","infobase.dump":"designer","infobase.restore":"designer"}
+        });
+        apply_runner_platform(&mut project, self.executor, &self.designer).map_err(failed)?;
+        let config = crate::runner::managed::ManagedConfig::create(
+            &root.join("commands"),
+            serde_yaml::to_value(project).map_err(|error| failed(error.to_string()))?,
+            serde_yaml::to_value(infobase).map_err(|error| failed(error.to_string()))?,
+        ).map_err(failed)?;
+        let owner = owned.then(|| crate::runner::managed::maintenance_code(&root)).transpose().map_err(failed)?;
+        let mut redactions = self.redactions.clone();
+        if let Some(code) = &owner {
+            redactions.insert(code.clone());
+        }
+        let log = self.log.lock().expect("stage log lock").clone();
+        let result = config.invoke(self.executor, operation, args, redactions, log, owner, cancellation).await;
+        result.map(|reply| reply.data).map_err(|error| {
+            use crate::executor::ExecutorError;
+            use crate::runner::managed::ManagedError;
+            match error {
+                ManagedError::Rejected { code, .. } if code == "cancelled" && operation != "infobase.restore" => {
+                    ServerOperationError::Cancelled
+                }
+                ManagedError::Rejected { message, exit_code: Some(exit_code), .. }
+                    if operation == "infobase.restore" && message.contains("Информационная база разрушена") => {
+                    ServerOperationError::InfobaseCorrupted {
+                        failure: crate::infobase::InfobaseCorruption {
+                            server: self.server.clone(),
+                            reference: reference_name(reference).unwrap_or(reference).to_owned(),
+                            operation,
+                            exit_code,
+                            diagnostic: message,
+                        },
+                    }
+                }
+                ManagedError::Rejected { ref state, .. }
+                    if operation == "infobase.restore" && state.as_deref() != Some("unchanged") =>
+                {
+                    ServerOperationError::Uncertain { message: error.to_string() }
+                }
+                ManagedError::Executor(ExecutorError::Process(ProcessError::Cancelled)) =>
+                    ServerOperationError::Cancelled,
+                ManagedError::Executor(_) | ManagedError::Receipt { .. }
+                    if operation == "infobase.restore" => ServerOperationError::Uncertain { message: error.to_string() },
+                _ => failed(error.to_string()),
+            }
+        })
+    }
+
+    async fn modern_session_count(
+        &self,
+        reference: &str,
+        cancellation: CancellationToken,
+    ) -> Result<usize, ServerOperationError> {
+        let reply = self.modern_server_command(reference, "sessions list",
+            vec!["sessions".into(), "list".into()], false, cancellation).await?;
+        reply["sessions"].as_array().map(Vec::len).ok_or_else(|| ServerOperationError::Failed {
+            message: "v8-runner returned no session list".into(),
+        })
+    }
+
+    async fn modern_session_access(
+        &self,
+        reference: &str,
+        denied: bool,
+        cancellation: CancellationToken,
+    ) -> Result<(), ServerOperationError> {
+        let (command, args) = if denied {
+            ("sessions deny", vec!["sessions".into(), "deny".into(), "--jobs".into()])
+        } else {
+            ("sessions allow", vec!["sessions".into(), "allow".into()])
+        };
+        let reply = self.modern_server_command(reference, command, args, true, cancellation).await?;
+        if reply["sessions_denied"].as_bool() == Some(denied) {
+            Ok(())
+        } else {
+            Err(ServerOperationError::Failed { message: format!("{command} did not confirm the requested state") })
+        }
+    }
+
     async fn export_configuration(
         &self,
         reference: &str,
@@ -3686,6 +4184,10 @@ impl RuntimeServerOperations<'_, '_> {
                 .map_err(|error| ServerOperationError::Failed {
                     message: error.to_string(),
                 })?;
+        if self.executor.uses_modern_runner() {
+            let kind = if extension.is_some() { "cfe" } else { "cf" };
+            return self.modern_export(reference, destination.as_str(), extension, kind, cancellation).await;
+        }
         let mut args = vec![
             "DESIGNER".into(),
             "/S".into(),
@@ -3742,6 +4244,40 @@ mod tests {
         NotificationOutcome, PublicationEvidence, ReleasePublication, ReportPublication,
     };
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn managed_runner_keeps_the_selected_designer_installation() {
+        use crate::config::{HostPolicy, LocalExecutorConfig};
+        use crate::executor::{ExecutorLayout, RunnerRequirement};
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("1C").join("8.5.1.1522").join("bin");
+        let other = root.path().join("1C").join("8.5.1.1621").join("bin");
+        for bin in [&selected, &other] {
+            std::fs::create_dir_all(bin).unwrap();
+            std::fs::write(bin.join("1cv8"), "").unwrap();
+        }
+        let process = crate::process::SystemProcessPort::new();
+        let executor = ExecutorContext::prepare_scoped(
+            ExecutorConfig::Local(LocalExecutorConfig { env: BTreeMap::new() }),
+            HostPolicy::deny_all(),
+            ExecutorLayout {
+                project_root: root.path().into(),
+                run_root: root.path().into(),
+                docker_executable: "unused".into(),
+                runner_executable: "unused".into(),
+                run_id: "platform-selection".into(),
+            },
+            &process,
+            CancellationToken::new(),
+            None,
+            RunnerRequirement::NotRequired,
+        )
+        .await
+        .unwrap();
+        let mut project = serde_json::json!({"format": "DESIGNER"});
+        apply_runner_platform(&mut project, &executor, &selected.join("1cv8")).unwrap();
+        assert_eq!(project["tools"]["platform"]["path"], serde_json::json!(selected));
+    }
 
     #[tokio::test]
     async fn migration_platform_errors_reach_stage_log_and_telegram_archive() {

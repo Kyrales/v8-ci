@@ -1815,29 +1815,21 @@ async fn runtime_validation_rejects_runner_below_minimum_version() {
     .expect_err("unsupported runner version");
     assert_eq!(
         error.to_string(),
-        "unsupported v8-runner version 0.5.5; expected at least 0.11.2"
+        format!("unsupported v8-runner version 0.5.5; supported versions: {}", v8_ci::executor::SUPPORTED_RUNNER_VERSIONS)
     );
 }
 
 #[tokio::test]
-async fn runtime_validation_accepts_newer_runner_versions() {
-    for version in [
-        Version::new(0, 11, 3),
-        Version::new(0, 12, 0),
-        Version::new(1, 0, 0),
-    ] {
-        let probe = FakeProbe {
-            version: Some(version),
-            ..Default::default()
-        };
-        validate_runtime(
-            &resolved("minimal-file.yaml"),
-            &probe,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("newer runner version");
-    }
+async fn runtime_validation_rejects_an_unrecognized_runner_contract() {
+    let version = Version::parse("0.19.14-rc.1").unwrap();
+    let probe = FakeProbe {
+        version: Some(version.clone()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        validate_runtime(&resolved("minimal-file.yaml"), &probe, CancellationToken::new()).await,
+        Err(ConfigError::UnsupportedRunnerVersion { actual, .. }) if actual == version
+    ));
 }
 
 #[tokio::test]

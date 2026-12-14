@@ -1209,6 +1209,11 @@ async fn execute_managed_prefix(
     .await
     .map_err(executor_bootstrap_error)?;
     if config.requires_runner() {
+        if continuation {
+            store.verify_resumed_runner(executor_context.identity())
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        }
+        eprintln!("v8-runner version {}", executor_context.identity().version);
         store
             .write_runner_identity(executor_context.identity())
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -1220,6 +1225,17 @@ async fn execute_managed_prefix(
     }
     if !continuation {
         freeze_release_extensions(store, config, plan, &executor_context)?;
+        if executor_context.uses_modern_runner()
+            && matches!(config.infobase, config::InfobaseConfig::File(_))
+            && plan.nodes().iter().any(|node| {
+                matches!(node.payload(), domain::StepPayload::BuiltIn { kind, .. } if kind.is_release_builder())
+            })
+        {
+            let project = runner::effective::prepared_release_project(&config.project)
+                .map_err(|error| AppError::Config(error.to_string()))?;
+            store.freeze_prepared_release_project(project)
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        }
         composition::validate_runtime(config, &executor_context, cancellation.clone())
             .await
             .map_err(config_error)?;
@@ -1631,6 +1647,9 @@ async fn continue_pipeline(
                         policy.continuation().process_lease,
                     ) {
                         execution_cancellation.cancel();
+                        // Drain the active operation before dropping its process owner.
+                        // A server restore may still be completing a critical write.
+                        let _ = execution.await;
                         return Err(AppError::Unavailable(format!(
                             "cannot renew generation process lease: {error}"
                         )));
@@ -1888,13 +1907,22 @@ async fn cleanup_local_workspace(
                 &process,
                 cancellation.clone(),
                 pinned,
-                executor::RunnerRequirement::NotRequired,
+                if store.requires_modern_runner() {
+                    executor::RunnerRequirement::Required
+                } else {
+                    executor::RunnerRequirement::NotRequired
+                },
             )
             .await
             .map_err(executor_bootstrap_error)?;
+            if store.requires_modern_runner() {
+                store.verify_resumed_runner(executor.identity())
+                    .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            }
             composition::verify_retained_server_consumers(
                 &config,
                 &executor,
+                &mut store,
                 &resources,
                 cancellation.clone(),
             )
@@ -2360,14 +2388,6 @@ async fn run_pipeline(
         .to_owned();
     let progress = ProgressReporter::stderr(config.redactions.clone());
     let started = std::time::Instant::now();
-    progress.emit(
-        ProgressLevel::Info,
-        format!(
-            "Run started: {run_id}; version={}; profile={}",
-            env!("CARGO_PKG_VERSION"),
-            config.selected_profile.as_deref().unwrap_or("default")
-        ),
-    );
     store
         .write_profile(config.selected_profile.as_deref())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -2440,10 +2460,19 @@ async fn run_pipeline(
             }
         };
         if config.requires_runner() {
+            eprintln!("v8-runner version {}", context.identity().version);
             store
                 .write_runner_identity(context.identity())
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
         }
+        progress.emit(
+            ProgressLevel::Info,
+            format!(
+                "Run started: {run_id}; version={}; profile={}",
+                env!("CARGO_PKG_VERSION"),
+                config.selected_profile.as_deref().unwrap_or("default")
+            ),
+        );
         if let Some(identity) = context.docker_identity() {
             store
                 .write_docker_identity(identity)

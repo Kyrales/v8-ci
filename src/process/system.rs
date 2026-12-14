@@ -52,6 +52,7 @@ impl ProcessPort for SystemProcessPort {
             .map(|log| log.redactions.merged(request.sensitivity.redactions()))
             .unwrap_or_else(|| request.sensitivity.redactions().clone());
         let timeout = request.timeout;
+        let interruptible = timeout != Duration::MAX;
         if let Some(log) = &request.log {
             log.stage
                 .process_started(&log.process_id, redactions.redact(&log.command), timeout)
@@ -76,6 +77,9 @@ impl ProcessPort for SystemProcessPort {
         #[cfg(unix)]
         command.wrap(ProcessGroup::leader());
 
+        if cancellation.is_cancelled() {
+            return Err(ProcessError::Cancelled);
+        }
         let child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -133,9 +137,9 @@ impl ProcessPort for SystemProcessPort {
 
         let completion = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => Completion::Cancelled,
-            _ = tokio::time::sleep(timeout) => Completion::Timeout,
-            _ = log_failure.cancelled() => Completion::LogFailed,
+            _ = cancellation.cancelled(), if interruptible => Completion::Cancelled,
+            _ = tokio::time::sleep(timeout), if interruptible => Completion::Timeout,
+            _ = log_failure.cancelled(), if interruptible => Completion::LogFailed,
             status = Box::into_pin(owner.child_mut().wait()) => Completion::Exited(status),
         };
 

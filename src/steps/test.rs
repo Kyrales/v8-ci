@@ -220,6 +220,12 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
         };
         let mut builder =
             EffectiveConfigBuilder::for_step(request.primary_config, &attempt_root, assigned);
+        let retained_yaxunit = request.step == TestStep::Yaxunit
+            && crate::executor::runner_contract(&self.executor.identity().version)
+                == Some(crate::executor::RunnerContract::Modern);
+        if retained_yaxunit {
+            builder = builder.with_retained_junit();
+        }
         if request.step == TestStep::Vanessa {
             builder = if matches!(materialized, PreparedInfobase::Server(_)) {
                 builder.with_server_va_licenses_disabled()
@@ -360,9 +366,15 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 diagnostic_artifacts
             }
             Err(message) => {
-                if outcome != TestOutcome::Cancelled {
+                if outcome != TestOutcome::Cancelled
+                    && (outcome == TestOutcome::Succeeded || !retained_yaxunit)
+                {
                     outcome = TestOutcome::InfraFailed;
                     failure = Some(FailureReason::new("test.artifact", message));
+                } else if outcome != TestOutcome::Cancelled {
+                    let _ = store.with(|store| store.record_attempt_warning(
+                        &diagnostic_step, "test.artifact", message,
+                    ));
                 }
                 diagnostic_artifacts
             }

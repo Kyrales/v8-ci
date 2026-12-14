@@ -186,19 +186,41 @@ fn exact_0112_version_and_launch_envelopes_are_strictly_classified() {
 }
 
 #[test]
-fn newer_runner_versions_keep_the_same_command_contract() {
-    for version in ["0.11.3", "0.12.0", "1.0.0"] {
-        assert_eq!(
+fn a_matching_push_envelope_does_not_authorize_an_unknown_runner_version() {
+    assert_eq!(
+        classify(
+            RunnerCommand::Push,
+            ProcessStatus::Exited(0),
+            &load("push-ok.json"),
+            &identity("0.11.3")
+        )
+        .unwrap(),
+        CommandOutcome::Succeeded
+    );
+    for version in ["0.12.0", "0.19.14", "1.0.0"] {
+        assert!(matches!(
             classify(
                 RunnerCommand::Push,
                 ProcessStatus::Exited(0),
                 &load("push-ok.json"),
-                &identity(version),
-            )
-            .expect("newer runner with compatible push response"),
-            CommandOutcome::Succeeded
-        );
+                &identity(version)
+            ),
+            Err(UnsupportedContract::Version { .. })
+        ));
     }
+}
+
+#[test]
+fn v01914_version_receipt_alone_does_not_identify_a_compatible_build() {
+    assert!(matches!(
+        classify(
+            RunnerCommand::Version,
+            ProcessStatus::Exited(0),
+            &load("version-01914.json"),
+            &identity("0.19.14")
+        ),
+        Err(UnsupportedContract::Version { .. })
+    ));
 }
 
 #[test]

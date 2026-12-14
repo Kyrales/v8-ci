@@ -54,6 +54,7 @@ pub struct ProcessRequest {
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
     pub env: BTreeMap<OsString, OsString>,
+    /// Duration::MAX defers cancellation until an already started critical process exits.
     pub timeout: Duration,
     pub sensitivity: ProcessSensitivity,
     pub log: Option<ProcessLogContext>,

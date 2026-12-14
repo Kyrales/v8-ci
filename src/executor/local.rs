@@ -54,6 +54,15 @@ impl<'a> LocalExecutor<'a> {
         let output = port.run(request, cancellation).await?;
         let envelope = parse_version(&output)?;
         let executable = layout.runner_executable.clone();
+        if runner_contract(&envelope.version) == Some(RunnerContract::Modern) {
+            let bytes = std::fs::read(&executable).map_err(|_| modern_runner_receipt())?;
+            if !MODERN_RUNNER_MARKERS
+                .iter()
+                .all(|marker| bytes.windows(marker.len()).any(|bytes| bytes == marker.as_bytes()))
+            {
+                return Err(modern_runner_receipt());
+            }
+        }
         Ok(Self {
             config,
             policy,
@@ -109,6 +118,15 @@ impl<'a> LocalExecutor<'a> {
         command: ExecutorCommand,
         cancellation: CancellationToken,
     ) -> Result<ProcessOutput, ExecutorError> {
+        self.run_with_code(command, None, cancellation).await
+    }
+
+    pub(super) async fn run_with_code(
+        &self,
+        command: ExecutorCommand,
+        code: Option<crate::config::SecretString>,
+        cancellation: CancellationToken,
+    ) -> Result<ProcessOutput, ExecutorError> {
         let log = super::actual_process_log(
             command.log.clone(),
             command.id.step().to_owned(),
@@ -121,11 +139,47 @@ impl<'a> LocalExecutor<'a> {
             &command.env,
             &self.policy,
         );
-        let env = merge_filtered_env(
+        let mut env = merge_filtered_env(
             filtered_env(&self.config.env, &self.policy),
             command.env,
             &self.policy,
         );
+        if runner_contract(&self.identity.version) == Some(RunnerContract::Modern)
+            && self.identity.executable.as_ref() == Some(&command.executable)
+        {
+            #[cfg(target_os = "linux")]
+            // A cleared environment otherwise selects the C locale. ibcmd
+            // needs UTF-8 to open the Cyrillic filenames referenced in XML.
+            env.entry("LANG".into()).or_insert_with(|| "C.UTF-8".into());
+            #[cfg(windows)]
+            {
+                // Designer needs the Windows user profile to initialize in batch mode.
+                for name in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+                    if let Some(path) =
+                        std::env::var_os(name).filter(|path| Path::new(path).is_absolute())
+                    {
+                        env.entry(name.into()).or_insert(path);
+                    }
+                }
+                // EDT and its JVM may be installed outside the runner's default search roots.
+                if let std::collections::btree_map::Entry::Vacant(path) = env.entry("PATH".into()) {
+                    let directories = ["1cedtcli.exe", "java.exe"]
+                        .into_iter()
+                        .filter_map(|tool| crate::process::resolve_executable(Path::new(tool)).ok())
+                        .filter_map(|tool| tool.parent().map(Path::to_owned))
+                        .collect::<Vec<_>>();
+                    if !directories.is_empty()
+                        && let Ok(search_path) = std::env::join_paths(directories)
+                    {
+                        path.insert(search_path);
+                    }
+                }
+            }
+        }
+        env.remove(std::ffi::OsStr::new(MAINTENANCE_CODE_ENV));
+        if let Some(code) = code {
+            env.insert(MAINTENANCE_CODE_ENV.into(), code.expose_secret().into());
+        }
         let mut request = process_request(
             command.executable,
             command.args,

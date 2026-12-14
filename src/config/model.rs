@@ -1688,7 +1688,7 @@ pub enum ConfigError {
     RuntimeProbe { message: String },
     #[error("runtime probe cleanup is uncertain: {message}")]
     CleanupUncertain { message: String },
-    #[error("unsupported v8-runner version {actual}; expected at least {expected}")]
+    #[error("unsupported v8-runner version {actual}; supported versions: {expected}")]
     UnsupportedRunnerVersion {
         expected: &'static str,
         actual: Version,

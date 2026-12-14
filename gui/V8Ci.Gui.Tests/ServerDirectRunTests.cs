@@ -73,15 +73,17 @@ public sealed class ServerDirectRunTests
         finally { directory.Delete(true); }
     }
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ManagedScannerUsesLatestOnlyForSelectedSonarAndPreservesLocalYaml(bool skipSonar)
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, "registry.example:5000/tools/custom:ci")]
+    public async Task SelectedSonarUsesConfiguredScannerOrManagedDefault(bool skipSonar, string? scannerImage)
     {
         var directory=Directory.CreateTempSubdirectory();
         try
         {
             await File.WriteAllTextAsync(Path.Combine(directory.FullName,"v8project.yaml"),"format: EDT\n");
-            const string original="version: 2\nprofiles: {file: {executor: {type: local, env: [DOCKER_CONFIG]}}}\nsonar: {server_url: 'http://sonar', scanner: {image: 'old@sha256:abc', context: wrong, timeout: 10m, transport: copy}}\npipelines: {ci: [v8.prepare, sonar.scan]}\n";
+            var imageField = scannerImage is null ? "" : $"image: '{scannerImage}', ";
+            var original="version: 2\nprofiles: {file: {executor: {type: local, env: [DOCKER_CONFIG]}}}\nsonar: {server_url: 'http://sonar', scanner: {"+imageField+"context: wrong, timeout: 10m, transport: copy}}\npipelines: {ci: [v8.prepare, sonar.scan]}\n";
             var config=Path.Combine(directory.FullName,"v8ci.yaml");await File.WriteAllTextAsync(config,original);
             var ssh=new FakeSsh();
             await new ServerDirectRun(ssh,new(){WorkingImage="ci:ready",DockerConfigPath="/srv/registry"},directory.FullName).StartAsync(new(directory.FullName,config,"ci","file",skipSonar?["v8.prepare"]:null,new Dictionary<string,string>{{"DOCKER_CONFIG","/srv/wrong"}},"ci:ready"),default);
@@ -92,9 +94,11 @@ public sealed class ServerDirectRunTests
             else
             {
                 var scanner=effective.RootElement.GetProperty("sonar").GetProperty("scanner");
-                Assert.Equal(SonarScannerDownload.Reference,scanner.GetProperty("image").GetString());
-                Assert.Equal("default",scanner.GetProperty("context").GetString());Assert.Equal("copy",scanner.GetProperty("transport").GetString());
-                Assert.Contains("--managed-sonar-scanner-image",ssh.LaunchPayload);Assert.Contains("--expected-sonar-docker-image-id",ssh.LaunchPayload);
+                Assert.Equal(scannerImage ?? SonarScannerDownload.Reference,scanner.GetProperty("image").GetString());
+                Assert.Equal(scannerImage is null ? "default" : "wrong",scanner.GetProperty("context").GetString());
+                Assert.Equal("copy",scanner.GetProperty("transport").GetString());
+                if (scannerImage is null) Assert.Contains("--managed-sonar-scanner-image",ssh.LaunchPayload);
+                else Assert.DoesNotContain("--managed-sonar-scanner-image",ssh.LaunchPayload);
             }
             Assert.Equal(original,await File.ReadAllTextAsync(config));
         }

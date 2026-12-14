@@ -25,6 +25,17 @@ internal static class RunnerReleaseDownload
     private const long MaximumArchive=64L*1024*1024,MaximumBinary=128L*1024*1024;
     internal static async Task<RunnerDownload> PrepareAsync(RemoteImageInputs inputs,CancellationToken ct,IProgress<OfflinePreparationProgress>? progress=null)
     {
+        if (inputs.RunnerFilePath is { } file)
+        {
+            var prepared = await PrepareLocalAsync(file, ct);
+            if ((inputs.RunnerSha256 is { } expectedHash && prepared.Sha256 != expectedHash) ||
+                (inputs.RunnerVersion is { } expectedVersion && prepared.Version != expectedVersion))
+            {
+                prepared.Dispose();
+                throw new IOException("Выбранный файл v8-runner изменился. Выберите его заново.");
+            }
+            return prepared;
+        }
         if (inputs.RunnerLocalPath is { } local && inputs.RunnerSha256 is { } hash && inputs.RunnerVersion is { } version && File.Exists(local))
         {
             if (!Regex.IsMatch(version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)*\z") ||
@@ -33,7 +44,17 @@ internal static class RunnerReleaseDownload
             SeedPreparation.RequireRegular(local);
             await using var stream = File.OpenRead(local);
             if (Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, ct)) == hash)
+            {
+                if (RequiresModernContract(version))
+                {
+                    if (stream.Length > MaximumBinary) throw new IOException("Слишком большой бинарник v8-runner.");
+                    stream.Position = 0;
+                    var binary = new byte[(int)stream.Length];
+                    await stream.ReadExactlyAsync(binary, ct);
+                    RequireModernContract(binary);
+                }
                 return new RunnerDownload(local, inputs.RunnerCommit ?? "", version, hash);
+            }
             throw new IOException("Сохранённый локальный v8-runner изменился. Выберите версию заново.");
         }
         var selected = inputs.RunnerCommit is {Length: >0} commit ? inputs with { RunnerRevision = commit } : inputs;
@@ -45,6 +66,129 @@ internal static class RunnerReleaseDownload
         if (inputs.RunnerSha256 is { } expected && (result.Sha256 != expected || inputs.RunnerVersion != result.Version))
         { result.Dispose(); throw new IOException("Скачанный v8-runner не соответствует сохранённому составу."); }
         return result;
+    }
+
+    internal static async Task<RunnerDownload> PrepareLocalAsync(string file, CancellationToken ct)
+    {
+        SeedPreparation.RequireRegular(file);
+        var directory = Directory.CreateTempSubdirectory("v8-ci-runner-");
+        var lease = new LocalRunnerLease(directory);
+        try
+        {
+            var destination = Path.Combine(directory.FullName, "v8-runner");
+            await using var source = File.OpenRead(file);
+            if (file.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase))
+            {
+                if (source.Length > MaximumArchive) throw new IOException("Слишком большой архив v8-runner.");
+                try { await ExtractLocalAsync(source, destination, ct); }
+                catch (InvalidDataException error) { throw new IOException("Повреждён архив v8-runner.", error); }
+            }
+            else
+            {
+                if (source.Length < 64 || source.Length > MaximumBinary)
+                    throw new IOException("Неверный размер бинарника v8-runner.");
+                await using var target = File.Create(destination);
+                await source.CopyToAsync(target, ct);
+            }
+
+            var binary = await File.ReadAllBytesAsync(destination, ct);
+            if (!binary.AsSpan(0, Math.Min(binary.Length, 7)).SequenceEqual(new byte[] { 127, 69, 76, 70, 2, 1, 1 }) ||
+                binary.Length < 64 || binary[18] != 62 || binary[19] != 0)
+                throw new IOException("Выберите Linux x64 бинарник v8-runner или архив релиза.");
+            // The Linux executable cannot run on the Windows workstation. The build
+            // also compares the version reported by the binary on the Linux target.
+            var version = ReadLocalVersion(binary);
+            if (RequiresModernContract(version)) RequireModernContract(binary);
+            return new RunnerDownload(destination, "", version,
+                Convert.ToHexStringLower(SHA256.HashData(binary)), lease);
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    private static bool RequiresModernContract(string version)
+    {
+        var core = version.Split('+', 2)[0];
+        if (core is "0.11.2" or "0.11.3") return false;
+        if (Version.TryParse(core, out var parsed) && parsed.Build >= 0 && parsed.Revision < 0 &&
+            parsed.ToString(3) == core && parsed >= new Version(0, 19, 14)) return true;
+        throw new IOException($"Версия v8-runner {version} не поддерживается. Выберите 0.11.2, 0.11.3 или стабильную версию от 0.19.14.");
+    }
+
+    private static void RequireModernContract(ReadOnlySpan<byte> binary)
+    {
+        if (binary.IndexOf("V8TR_MAINTENANCE_CODE"u8) < 0 || binary.IndexOf("restore-pending"u8) < 0 ||
+            binary.IndexOf("retain-junit"u8) < 0)
+            throw new IOException("Эта сборка v8-runner несовместима с v8-ci. Выберите сборку с поддержкой обслуживания базы и сохранения JUnit.");
+    }
+
+    private static string ReadLocalVersion(ReadOnlySpan<byte> binary)
+    {
+        string? found = null;
+        ReadOnlySpan<byte> marker = "v8-runner"u8;
+        while (binary.IndexOf(marker) is var index && index >= 0)
+        {
+            binary = binary[(index + marker.Length)..];
+            var length = 0;
+            while (length < binary.Length && (binary[length] is >= (byte)'0' and <= (byte)'9' or (byte)'.'))
+                length++;
+            if (length == 0 || length > 32 || length < binary.Length && binary[length] == (byte)'-') continue;
+            var core = System.Text.Encoding.ASCII.GetString(binary[..length]);
+            if (!Version.TryParse(core, out var version) || version.Build < 0 || version.Revision >= 0 ||
+                version.ToString(3) != core) continue;
+            if (length < binary.Length && binary[length] == (byte)'+')
+            {
+                var start = ++length;
+                while (length < binary.Length && length - start < 128 &&
+                    (char.IsAsciiLetterOrDigit((char)binary[length]) || binary[length] is (byte)'.' or (byte)'-'))
+                    length++;
+                var build = System.Text.Encoding.ASCII.GetString(binary[start..length]);
+                if (!Regex.IsMatch(build, @"\A[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\z")) continue;
+            }
+            var value = System.Text.Encoding.ASCII.GetString(binary[..length]);
+            if (found is not null && found != value)
+                throw new IOException("В выбранном бинарнике найдено несколько версий v8-runner.");
+            found = value;
+        }
+        if (found is not null)
+        {
+            _ = RequiresModernContract(found);
+            return found;
+        }
+        throw new IOException("Не удалось определить поддерживаемую версию в выбранном бинарнике v8-runner.");
+    }
+
+    private static async Task ExtractLocalAsync(Stream source, string destination, CancellationToken ct)
+    {
+        using var gzip = new GZipStream(source, CompressionMode.Decompress);
+        using var archive = new TarReader(gzip);
+        long total = 0;
+        var found = false;
+        while (await archive.GetNextEntryAsync(cancellationToken: ct) is { } entry)
+        {
+            total += entry.Length;
+            if (total > MaximumBinary) throw new IOException("Распакованный архив v8-runner слишком большой.");
+            if (entry.Name.Split('/')[^1] != "v8-runner") continue;
+            if (found || entry.Length < 64 || entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile) || entry.DataStream is null)
+                throw new IOException("В архиве должен быть один обычный файл v8-runner.");
+            found = true;
+            await using var output = File.Create(destination);
+            await entry.DataStream.CopyToAsync(output, ct);
+        }
+        if (!found) throw new IOException("В архиве отсутствует v8-runner.");
+    }
+
+    private sealed class LocalRunnerLease(DirectoryInfo directory) : IDisposable
+    {
+        public void Dispose()
+        {
+            try { directory.Delete(recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     internal static async Task<RunnerDownload> PrepareAsync(RemoteImageInputs inputs,string directory,HttpClient http,CancellationToken ct,
@@ -123,6 +267,7 @@ internal static class RunnerReleaseDownload
                     await using(var source=File.OpenRead(path))
                         if(source.Length!=binaryBytes||Convert.ToHexStringLower(await SHA256.HashDataAsync(source,ct))!=binaryHash)
                             throw new IOException("Бинарник v8-runner не соответствует manifest.");
+                    if (RequiresModernContract(version)) RequireModernContract(await File.ReadAllBytesAsync(path, ct));
                     var provenancePath=Path.Combine(lease.DirectoryPath,"provenance.json");
                     var provenanceJson=JsonSerializer.Serialize(new{Repository="https://github.com/"+slug,Revision=revision,
                         Commit=commit,Version=version,BinarySha256=binaryHash,ArchiveSha256=sha},V8Ci.Gui.Storage.SettingsJson.Options);

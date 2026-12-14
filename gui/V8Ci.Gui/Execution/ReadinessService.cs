@@ -45,7 +45,21 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
     public async Task<ReadinessResult> CheckAsync(OperationSnapshot snapshot, CancellationToken ct, Func<CliInvocation, Task>? invocationStarted = null)
     {
         string? executableHash = null;
-        ReadinessResult Failed(params string[] diagnostics) => new(snapshot, false, diagnostics, executableHash);
+        string Redact(string detail)
+        {
+            foreach (var secret in snapshot.SensitiveValues.Where(value => value.Length > 0).OrderByDescending(value => value.Length))
+                detail = detail.Replace(secret, "[скрыто]", StringComparison.Ordinal);
+            return detail;
+        }
+        ReadinessResult Failed(string diagnostic, Exception? error = null)
+        {
+            var message = Redact(diagnostic);
+            return new(snapshot, false, [message], executableHash)
+            {
+                TechnicalDiagnostics = error?.Data[DockerRuntime.ProbeDiagnosticKey] is string details
+                    ? [message, Redact(details)] : [message]
+            };
+        }
         if (!snapshot.ConfigurationReady) return Failed("Сохраните настройки, устраните ошибки и подтвердите политику хоста.");
         try
         {
@@ -73,7 +87,14 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             if (snapshot.SonarScannerImageReference is { } scannerImage)
             {
                 docker ??= dockerRuntime ?? new DockerRuntime(DockerRuntime.LocateExecutable(snapshot.Environment));
-                scannerIdentity = await docker.InspectAsync(snapshot, Argument(snapshot.Arguments, "--sonar-docker-context"), scannerImage, ct).ConfigureAwait(false);
+                try
+                {
+                    scannerIdentity = await docker.InspectAsync(snapshot, Argument(snapshot.Arguments, "--sonar-docker-context"), scannerImage, ct).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is IOException or TimeoutException)
+                {
+                    return Failed($"Ошибка проверки образа SonarScanner. {error.Message}", error);
+                }
                 if (Argument(snapshot.Arguments, "--expected-sonar-docker-endpoint") is { } scannerEndpoint && scannerIdentity.Endpoint != scannerEndpoint ||
                     Argument(snapshot.Arguments, "--expected-sonar-docker-image-id") is { } scannerId && scannerIdentity.ImageId != scannerId)
                     return Failed("Docker context или образ SonarScanner изменился. Повторите проверку.");
@@ -120,8 +141,11 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
                 if (exit != 0)
                 {
                     var details = diagnostics.Count == 0 ? [$"Проверка CLI завершилась с кодом {exit}."] : diagnostics.ToArray();
-                    var errors = details.Where(text => !text.Contains("[INFO]", StringComparison.Ordinal)).ToArray();
-                    return new(snapshot, false, (errors.Length == 0 ? details : errors).Select(LocalizeDiagnostic).Distinct().ToArray(), executableHash)
+                    var errors = details.Where(text => !text.Contains("[INFO]", StringComparison.Ordinal)
+                        && !text.StartsWith("v8-ci version ", StringComparison.Ordinal)
+                        && !text.StartsWith("v8-runner version ", StringComparison.Ordinal)).ToArray();
+                    return new(snapshot, false, (errors.Length == 0 ? [$"Проверка CLI завершилась с кодом {exit}."] :
+                        errors.Select(LocalizeDiagnostic).Distinct().ToArray()), executableHash)
                     { TechnicalDiagnostics = details };
                 }
             }
@@ -143,20 +167,23 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             }
             if (!await FilesMatchAsync(snapshot, ct).ConfigureAwait(false) || await HashAsync(snapshot.Executable, ct).ConfigureAwait(false) != executableHash)
                 return Failed("Настройки или CLI изменились во время проверки. Повторите проверку.");
-            if (docker is not null && identity is not null && !await docker.IsCurrentAsync(prepared, identity, ct).ConfigureAwait(false))
-                return Failed("Docker context или образ изменился во время проверки.");
-            if (docker is not null && scannerIdentity is not null && !await docker.IsCurrentAsync(prepared, scannerIdentity, ct).ConfigureAwait(false))
-                return Failed("Docker context или образ SonarScanner изменился во время проверки.");
+            if (docker is not null && identity is not null &&
+                await docker.InspectAsync(prepared, identity.Context, identity.ImageReference, ct).ConfigureAwait(false) != identity)
+                return Failed("Подключение Docker или образ запуска CI изменилось во время проверки.");
+            if (docker is not null && scannerIdentity is not null &&
+                await docker.InspectAsync(prepared, scannerIdentity.Context, scannerIdentity.ImageReference, ct).ConfigureAwait(false) != scannerIdentity)
+                return Failed("Подключение Docker или образ SonarScanner изменилось во время проверки.");
             return new(snapshot, true, [], executableHash, prepared, docker, identity, scannerIdentity);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException or KeyNotFoundException or TimeoutException)
-        { return Failed("Не удалось проверить проект. Проверьте файлы, CLI и выбранную политику хоста."); }
+        { return Failed(error.Message, error); }
     }
 
     private static string LocalizeDiagnostic(string text)
     {
         foreach (var (pattern, translation) in new (string, string)[] {
             (@"unsupported v8-runner version (\S+); expected at least (\S+)", "Установите v8-runner $2 или новее: обнаружена версия $1. Проверьте V8_CI_RUNNER и PATH."),
+            (@"unsupported v8-runner version (\S+); supported versions: ([^\r\n]+)", "Обнаружена версия v8-runner $1. Поддерживаемые версии — $2. Проверьте V8_CI_RUNNER и PATH."),
             (@"required environment variable (\S+) is missing", "Не задана переменная окружения $1. Заполните её в настройках проекта."),
             (@"environment variable (\S+) is not administratively allowed", "Переменная окружения $1 не разрешена политикой хоста."),
             (@"pipeline (\S+) has (\d+) VA groups but databases.va has (\d+) names", "В конвейере $1 групп VA: $2, а баз в databases.va: $3. Укажите отдельную базу для каждой группы."),
@@ -185,7 +212,8 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             return "Расположите этапы Vanessa Automation подряд в YAML.";
         if (text.Contains("all VA groups must declare the same needs", StringComparison.Ordinal))
             return "У всех групп Vanessa Automation должны быть одинаковые зависимости needs. Проверьте этапы v8.test.va в YAML.";
-        return "Проверка не пройдена. Подробности ошибки — в журнале команды CLI.";
+        var detail = text.StartsWith("v8-ci: ", StringComparison.Ordinal) ? text["v8-ci: ".Length..] : text;
+        return "Ошибка CLI. " + detail;
     }
 
     private static OperationSnapshot ValidationSnapshot(OperationSnapshot snapshot)

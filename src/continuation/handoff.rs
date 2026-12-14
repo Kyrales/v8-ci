@@ -152,6 +152,7 @@ fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
         "database_payloads",
         "publication",
         "publication_failure",
+        "prepared_release_project",
         "runner_identity",
     ] {
         object.remove(private);

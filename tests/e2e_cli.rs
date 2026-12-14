@@ -1155,6 +1155,9 @@ fn successful_run_prints_its_run_id_as_json() {
 
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut lines = stderr.lines();
+    assert!(lines.next().unwrap().starts_with("v8-ci version "));
+    assert_eq!(lines.next(), Some("v8-runner version 0.11.2"));
     assert!(stderr.contains("[v8-ci] [INFO] Run started:"));
     assert!(stderr.contains(&format!("version={};", env!("CARGO_PKG_VERSION"))));
     assert!(stderr.contains("[v8-ci] [INFO] Run completed:"));
