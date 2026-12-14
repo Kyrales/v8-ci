@@ -115,7 +115,7 @@ impl Planner {
         catalog: &SelectionCatalog,
         selected: &StageSelection,
     ) -> Result<Plan, SelectionError> {
-        catalog.validate(selected)?;
+        let included = catalog.execution_ids(selected)?;
         let scope = config
             .execution_scope
             .as_ref()
@@ -129,14 +129,6 @@ impl Planner {
         })?;
         let mut payloads = pipeline.steps.iter();
         let mut nodes = Vec::new();
-        let mut included = selected.ids.clone();
-        if catalog
-            .nodes
-            .iter()
-            .any(|node| node.va_group.is_some() && selected.ids.contains(&node.id))
-        {
-            included.insert(crate::domain::StepId::new("v8.test.va.barrier"));
-        }
         for shape in &catalog.nodes {
             if !included.contains(&shape.id) {
                 continue;

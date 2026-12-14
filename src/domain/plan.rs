@@ -696,15 +696,7 @@ impl Plan {
             .as_deref()
             .cloned()
             .unwrap_or_else(|| crate::planner::Planner::catalog_for_plan(self));
-        catalog.validate(selected)?;
-        let mut included = selected.ids.clone();
-        if catalog
-            .nodes
-            .iter()
-            .any(|node| node.va_group.is_some() && included.contains(&node.id))
-        {
-            included.insert(StepId::new("v8.test.va.barrier"));
-        }
+        let included = catalog.execution_ids(selected)?;
         let mut nodes = Vec::new();
         for node in &self.nodes {
             if !included.contains(&node.id) {
@@ -1041,6 +1033,7 @@ fn validate_semantics(
                 })?;
             if original.ordinal != node.ordinal
                 || original.pipeline_ordinal != node.pipeline_ordinal
+                || original.database_reference.as_deref() != node.database_reference()
                 || serde_json::to_value(&original.va_group).ok()
                     != serde_json::to_value(&node.va_group).ok()
             {

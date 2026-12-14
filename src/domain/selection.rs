@@ -87,10 +87,25 @@ pub enum SelectionError {
 }
 
 impl SelectionCatalog {
+    pub fn execution_ids(&self, selection: &StageSelection) -> Result<BTreeSet<StepId>, SelectionError> {
+        self.validate(selection)?;
+        let mut ids = selection.ids.clone();
+        for barrier in self.nodes.iter().filter(|node| node.step == StageDescriptor::VaBarrier) {
+            if barrier.edges.iter().any(|edge| {
+                edge.dependency.referenced_ids().iter().any(|member| selection.ids.contains(member))
+            }) {
+                ids.insert(barrier.id.clone());
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn validate(&self, selection: &StageSelection) -> Result<(), SelectionError> {
         if selection.ids.is_empty() {
             return Err(SelectionError::Empty);
         }
+        let mut report = false;
+        let mut tests = false;
         for id in &selection.ids {
             let node = self
                 .nodes
@@ -99,6 +114,10 @@ impl SelectionCatalog {
                 .ok_or_else(|| SelectionError::Unknown { id: id.clone() })?;
             if !node.selectable {
                 return Err(SelectionError::TechnicalStage { id: id.clone() });
+            }
+            if let StageDescriptor::BuiltIn { kind } = node.step {
+                report |= kind == crate::config::StepKind::ReportPublish;
+                tests |= kind.is_test();
             }
             for required in &node.required_ids {
                 if !selection.ids.contains(required) {
@@ -109,12 +128,7 @@ impl SelectionCatalog {
                 }
             }
         }
-        if selection.ids.contains(&StepId::new("report.publish"))
-            && !selection
-                .ids
-                .iter()
-                .any(|id| id.as_str() == "v8.syntax" || id.as_str().starts_with("v8.test."))
-        {
+        if report && !tests {
             return Err(SelectionError::ReportWithoutTests);
         }
         Ok(())

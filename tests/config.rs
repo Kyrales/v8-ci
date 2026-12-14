@@ -2638,3 +2638,35 @@ fn expanded_catalog_resolves_server_references() {
     assert_eq!(assigned("prep"), Some("demo_prepare"));
     assert_eq!(assigned("buy"), Some("second"));
 }
+
+#[test]
+fn expanded_selection_requires_a_test_for_report() {
+    use serde_yaml::Value;
+    use v8_ci::config::{RawConfig, validate_structure};
+    use v8_ci::domain::{SelectionError, StageSelection, StepId};
+    use v8_ci::planner::Planner;
+    let mut yaml: Value = serde_yaml::from_str(include_str!("fixtures/config/pipeline-blocks.yaml")).unwrap();
+    yaml["pipelines"]["ci"]["steps"][6].as_mapping_mut().unwrap().remove("needs");
+    let raw: RawConfig = serde_yaml::from_value(yaml).unwrap();
+    let request = Selection { pipeline: Some("ci".into()), ..Selection::default() };
+    let catalog = Planner::catalog(&validate_structure(&raw, &request).unwrap()).unwrap();
+    assert!(matches!(
+        catalog.validate(&StageSelection { ids: [StepId::new("report")].into() }),
+        Err(SelectionError::ReportWithoutTests)
+    ));
+}
+
+#[test]
+fn expanded_selection_includes_only_its_vanessa_completion() {
+    use v8_ci::config::{RawConfig, validate_structure};
+    use v8_ci::domain::{StageSelection, StepId};
+    use v8_ci::planner::Planner;
+    let yaml = include_str!("fixtures/config/pipeline-blocks.yaml");
+    let raw: RawConfig = serde_yaml::from_str(yaml).unwrap();
+    let request = Selection { pipeline: Some("ci".into()), ..Selection::default() };
+    let catalog = Planner::catalog(&validate_structure(&raw, &request).unwrap()).unwrap();
+    let subset = StageSelection { ids: ["prep", "syntax", "smoke"].into_iter().map(StepId::new).collect() };
+    let included = catalog.execution_ids(&subset).unwrap();
+    assert!(included.contains(&StepId::new("v8.test.va.barrier.basic")));
+    assert!(!included.contains(&StepId::new("v8.test.va.barrier.business")));
+}

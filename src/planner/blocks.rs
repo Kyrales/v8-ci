@@ -239,5 +239,6 @@ pub(super) fn layout<E>(
             ));
         }
     }
+    super::add_exec_barriers(&mut nodes);
     Layout::try_new(nodes, PipelineExecutionMode::Graph, max_parallel)
 }

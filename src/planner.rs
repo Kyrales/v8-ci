@@ -344,33 +344,37 @@ impl Planner {
                 }
             }
         }
-        let execs = nodes
-            .iter()
-            .filter(|node| matches!(node.payload(), ShapePayload::Exec))
-            .map(|node| (node.ordinal(), node.id().clone()))
-            .collect::<Vec<_>>();
-        for index in 0..nodes.len() {
-            if matches!(nodes[index].payload(), ShapePayload::Exec) {
-                let preceding = nodes[..index]
-                    .iter()
-                    .map(|node| node.id().clone())
-                    .collect();
-                nodes[index].add_dependency(
-                    Dependency::pipeline_terminal(preceding),
-                    DependencyOrigin::ExecBarrier,
-                );
-            } else {
-                for (ordinal, id) in &execs {
-                    if *ordinal < nodes[index].ordinal() {
-                        nodes[index].add_dependency(
-                            Dependency::pipeline_terminal(vec![id.clone()]),
-                            DependencyOrigin::ExecBarrier,
-                        );
-                    }
+        add_exec_barriers(&mut nodes);
+        Layout::try_new(nodes, pipeline.execution_mode, max_parallel)
+    }
+}
+
+fn add_exec_barriers(nodes: &mut [LayoutNode]) {
+    let execs = nodes
+        .iter()
+        .filter(|node| matches!(node.payload(), ShapePayload::Exec))
+        .map(|node| (node.ordinal(), node.id().clone()))
+        .collect::<Vec<_>>();
+    for index in 0..nodes.len() {
+        if matches!(nodes[index].payload(), ShapePayload::Exec) {
+            let preceding = nodes[..index]
+                .iter()
+                .map(|node| node.id().clone())
+                .collect();
+            nodes[index].add_dependency(
+                Dependency::pipeline_terminal(preceding),
+                DependencyOrigin::ExecBarrier,
+            );
+        } else {
+            for (ordinal, id) in &execs {
+                if *ordinal < nodes[index].ordinal() {
+                    nodes[index].add_dependency(
+                        Dependency::pipeline_terminal(vec![id.clone()]),
+                        DependencyOrigin::ExecBarrier,
+                    );
                 }
             }
         }
-        Layout::try_new(nodes, pipeline.execution_mode, max_parallel)
     }
 }
 
