@@ -345,6 +345,13 @@ public sealed class PipelineDesignerViewTests
                 Assert.Equal("syntax", new PipelineDraft(form, "ci").Predecessor(stream.Id));
                 if (Environment.GetEnvironmentVariable("V8CI_TEST_PIPELINE_RENDER") is { } output)
                 {
+                    view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                    view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                    view.Background = (Brush)view.FindResource("SurfaceBrush");
+                    view.Foreground = (Brush)view.FindResource("TextBrush");
+                    view.FontFamily = new FontFamily("Segoe UI");
+                    view.FontSize = 14;
+                    view.SelectStage(stream.Block!);
                     view.Measure(new Size(1170, 1000));
                     view.Arrange(new Rect(0, 0, 1170, 1000));
                     view.UpdateLayout();

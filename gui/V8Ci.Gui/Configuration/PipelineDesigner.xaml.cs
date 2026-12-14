@@ -112,6 +112,11 @@ public partial class PipelineDesigner : UserControl
         {
             cards = draft.Steps.GroupBy(step => step.Block ?? step.Id)
                 .Select(group => new Card(group.Key, group.First().Kind, group.First().Needs, group.ToArray())).ToArray();
+            var referenced = cards.SelectMany(card => card.Parents).ToHashSet(StringComparer.Ordinal);
+            var terminals = cards.Where(card => card.Kind != "v8.cleanup" && !referenced.Contains(card.Id))
+                .Select(card => card.Id).ToArray();
+            cards = cards.Select(card => card.Kind == "v8.cleanup" && card.Parents.Count == 0
+                ? card with { Parents = terminals } : card).ToArray();
         }
         catch (InvalidOperationException failure)
         {
@@ -121,7 +126,7 @@ public partial class PipelineDesigner : UserControl
         if (selected is null || !cards.Any(card => card.Id == selected)) selected = cards.FirstOrDefault()?.Id;
 
         var content = new Grid();
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(166) });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(184) });
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var palette = BuildPalette(cards);
         content.Children.Add(palette);
@@ -292,6 +297,12 @@ public partial class PipelineDesigner : UserControl
         for (var level = 0; level < levels.Count; level++)
             for (var index = 0; index < levels[level].Length; index++)
                 points[levels[level][index].Id] = new Point(width * (index + .5) / levels[level].Length, 16 + level * 95);
+        foreach (var level in levels.Where(level => level.Length == 1))
+        {
+            var card = level[0];
+            if (card.Parents.Count == 1 && points.TryGetValue(card.Parents[0], out var parent))
+                points[card.Id] = new Point(parent.X, points[card.Id].Y);
+        }
         foreach (var card in cards)
             foreach (var predecessor in card.Parents)
                 if (points.TryGetValue(predecessor, out var start) && points.TryGetValue(card.Id, out var end))
@@ -311,7 +322,7 @@ public partial class PipelineDesigner : UserControl
             if (kind == "v8.cleanup") label = cleanup ? "Очистка после сборки" : "Сохранить ресурсы";
             var caption = card.Kind == "v8.test.va" ? $"{card.Steps.Length} поток(а)" : TimeoutText(card.Steps[0].Id);
             var tile = Button(CardBody(icon, label ?? card.Kind, caption), () => SelectStage(card.Id));
-            tile.Width = nodeWidth;
+            tile.Width = card.Kind == "v8.cleanup" ? 198 : nodeWidth;
             tile.Height = 54;
             tile.Tag = card.Id;
             tile.HorizontalContentAlignment = HorizontalAlignment.Left;
@@ -326,7 +337,7 @@ public partial class PipelineDesigner : UserControl
                 tile.ContextMenu = menu;
             }
             SetDrop(tile, card.Id);
-            Canvas.SetLeft(tile, points[card.Id].X - nodeWidth / 2);
+            Canvas.SetLeft(tile, points[card.Id].X - tile.Width / 2);
             Canvas.SetTop(tile, points[card.Id].Y);
             drawing.Children.Add(tile);
 
@@ -373,11 +384,13 @@ public partial class PipelineDesigner : UserControl
             var after = new ComboBox { ItemsSource = cards.Where(card => card.Id != stage.Id && card.Kind != "v8.cleanup").Select(card => card.Id).ToArray(), SelectedItem = stage.Parents.Count == 1 ? stage.Parents[0] : null, Width = 165, HorizontalAlignment = HorizontalAlignment.Left };
             after.SelectionChanged += (_, _) => { if (after.SelectedItem is string id) Change(() => draft!.Move(stage.Id, id)); };
             panel.Children.Add(Field("Запускать блок после", after));
+            var streamNumber = 0;
             foreach (var stream in stage.Steps)
             {
                 var row = new Grid { Margin = new Thickness(0, 3, 0, 4) };
                 var fields = new List<FrameworkElement>
                 {
+                    new TextBlock { Text = $"VA {++streamNumber}", VerticalAlignment = VerticalAlignment.Center },
                     Field("Включить теги", Setting(stream.Id, "tag", "Включить теги")),
                     Field("Исключить теги", Setting(stream.Id, "untag", "Исключить теги")),
                 };
@@ -389,7 +402,7 @@ public partial class PipelineDesigner : UserControl
                 {
                     row.ColumnDefinitions.Add(new ColumnDefinition
                     {
-                        Width = index == fields.Count - 1 ? new GridLength(35) :
+                        Width = index == 0 ? new GridLength(48) : index == fields.Count - 1 ? new GridLength(35) :
                             index >= fields.Count - 3 ? new GridLength(68) : new GridLength(1, GridUnitType.Star),
                     });
                     Grid.SetColumn(fields[index], index);
@@ -397,7 +410,11 @@ public partial class PipelineDesigner : UserControl
                 }
                 panel.Children.Add(row);
             }
-            panel.Children.Add(Button("+ Добавить поток", () => Change(() => draft!.AddStream(stage.Id))));
+            var addStream = Button("+ Добавить поток", () => Change(() => draft!.AddStream(stage.Id)));
+            addStream.HorizontalAlignment = HorizontalAlignment.Left;
+            addStream.BorderBrush = Brushes.Transparent;
+            addStream.Background = Brushes.Transparent;
+            panel.Children.Add(addStream);
         }
         else
         {
