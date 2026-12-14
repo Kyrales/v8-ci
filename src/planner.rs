@@ -51,17 +51,19 @@ impl Planner {
                 }
             });
         }
+        let expanded = config.expanded_pipelines.get(pipeline);
         let pipeline = config
             .pipeline(pipeline)
             .ok_or_else(|| PlannerError::UnknownPipeline {
                 name: pipeline.to_owned(),
             })?;
-        Self::build_pipeline(config, pipeline)
+        Self::build_pipeline(config, pipeline, expanded)
     }
 
     fn build_pipeline(
         resolved: &ResolvedConfig,
         pipeline: &PipelineConfig,
+        expanded: Option<&crate::config::PipelineDefinition>,
     ) -> Result<Plan, PlannerError> {
         let databases = match &resolved.infobase {
             InfobaseConfig::Server(server) => Some(
@@ -74,12 +76,21 @@ impl Planner {
             ),
             InfobaseConfig::File(_) => None,
         };
-        let layout = Self::build_layout(
-            resolved.version,
-            resolved.scheduling.max_parallel,
-            pipeline,
-            databases.as_deref(),
-        )?;
+        let references = expanded
+            .map(|definition| crate::config::assignments(definition, &resolved.infobase))
+            .transpose()
+            .map_err(|_| PlannerError::InvalidExecution)?
+            .unwrap_or_default();
+        let layout = if let Some(definition) = expanded {
+            blocks::layout(resolved.scheduling.max_parallel, pipeline, definition)?
+        } else {
+            Self::build_layout(
+                resolved.version,
+                resolved.scheduling.max_parallel,
+                pipeline,
+                databases.as_deref(),
+            )?
+        };
         let nodes = layout
             .nodes
             .into_iter()
@@ -111,6 +122,7 @@ impl Planner {
                     .built_in_kind()
                     .and_then(|kind| publication_mode(resolved, kind));
                 let origins = node.edges.iter().map(|edge| edge.origin).collect();
+                let reference = references.get(node.id.as_str()).cloned();
                 PlanNode::new(
                     node.id,
                     node.ordinal,
@@ -120,6 +132,7 @@ impl Planner {
                 .with_dependency_origins(origins)
                 .with_publish_mode(publish_mode)
                 .with_extensions(extensions)
+                .with_database_reference(reference)
                 .with_group_metadata(node.pipeline_ordinal, node.va_group)
             })
             .collect();

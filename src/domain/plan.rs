@@ -282,12 +282,15 @@ pub struct Plan {
 pub struct PlanExecution {
     pub mode: PipelineExecutionMode,
     pub max_parallel: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expanded: bool,
 }
 impl Default for PlanExecution {
     fn default() -> Self {
         Self {
             mode: PipelineExecutionMode::Legacy,
             max_parallel: 1,
+            expanded: false,
         }
     }
 }
@@ -667,7 +670,11 @@ impl Plan {
         if contains_cycle(&nodes, &positions) {
             return Err(PlannerError::Cycle);
         }
-        validate_semantics(&nodes, execution.mode, source.as_deref())?;
+        if execution.expanded {
+            validate_expanded_semantics(&nodes, &execution, source.as_deref())?;
+        } else {
+            validate_semantics(&nodes, execution.mode, source.as_deref())?;
+        }
         let selection = source.as_ref().map(|catalog| super::SelectionMetadata {
             mode: super::SelectionMode::Subset,
             ids: nodes
@@ -999,6 +1006,129 @@ fn validate_group_metadata(nodes: &[PlanNode]) -> Result<(), PlannerError> {
     }
     Ok(())
 }
+
+fn validate_expanded_semantics(
+    nodes: &[PlanNode],
+    execution: &PlanExecution,
+    source: Option<&super::SelectionCatalog>,
+) -> Result<(), PlannerError> {
+    if execution.mode != PipelineExecutionMode::Graph {
+        return Err(PlannerError::InvalidExecution);
+    }
+    let kind_id = |kind| {
+        nodes.iter().find(|node| node.payload.built_in_kind() == Some(kind)).map(|node| node.id.clone())
+    };
+    let tests = nodes.iter().filter(|node| node.payload.built_in_kind().is_some_and(StepKind::is_test))
+        .map(|node| node.id.clone()).collect::<Vec<_>>();
+    let groups = nodes.iter().filter(|node| node.va_group.is_some())
+        .map(|node| node.id.clone()).collect::<BTreeSet<_>>();
+    let mut finalized = BTreeSet::new();
+    for (position, node) in nodes.iter().enumerate() {
+        let barrier = matches!(node.payload, StepPayload::VaBarrier);
+        let id = node.id.as_str();
+        let name = if barrier {
+            id.strip_prefix("v8.test.va.barrier.").ok_or(PlannerError::InvalidVaGroup)?
+        } else {
+            id
+        };
+        let mut bytes = name.bytes();
+        if id.len() > 256 || !bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(PlannerError::InvalidNodeIdentity { id: node.id.clone() });
+        }
+        let kind = node.payload.built_in_kind();
+        if node.va_group.is_some() != (kind == Some(StepKind::Va)) {
+            return Err(PlannerError::InvalidVaGroup);
+        }
+        if let Some(reference) = node.database_reference()
+            && (!matches!(kind, Some(StepKind::Prepare | StepKind::Syntax | StepKind::Yaxunit | StepKind::Va))
+                || reference.trim().is_empty() || reference.contains([';', ',']) || reference.chars().any(char::is_control))
+        {
+            return Err(PlannerError::InvalidExecution);
+        }
+        if barrier {
+            let [Dependency::AllSelectedTestsTerminal { tests }] = node.dependencies.as_slice() else {
+                return Err(PlannerError::InvalidVaGroup);
+            };
+            if tests.is_empty() || tests.iter().any(|id| !groups.contains(id) || !finalized.insert(id.clone())) {
+                return Err(PlannerError::InvalidVaGroup);
+            }
+            continue;
+        }
+        let invalid = || PlannerError::InvalidDependencies { id: node.id.clone() };
+        let mut required = match kind {
+            Some(StepKind::Syntax | StepKind::Yaxunit | StepKind::Va) => vec![Dependency::artifact(
+                kind_id(StepKind::Prepare).ok_or_else(invalid)?,
+                ArtifactKind::PreparedInfobase,
+            )],
+            Some(StepKind::ReportPublish) if !tests.is_empty() =>
+                vec![Dependency::all_selected_tests_terminal(tests.clone())],
+            Some(StepKind::ReportPublish) => return Err(PlannerError::ReportWithoutTests),
+            Some(StepKind::MakeCf | StepKind::MakeCfe) => {
+                let mut dependencies = Vec::new();
+                if let Some(prepare) = kind_id(StepKind::Prepare) {
+                    dependencies.push(Dependency::artifact(prepare, ArtifactKind::PreparedInfobase));
+                    dependencies.push(Dependency::all_selected_tests_succeeded(tests.clone()));
+                } else if !tests.is_empty() {
+                    dependencies.push(Dependency::all_selected_tests_succeeded(tests.clone()));
+                }
+                dependencies
+            }
+            Some(StepKind::ReleasePublish) => {
+                let builders = [(StepKind::MakeCf, ArtifactKind::CfArtifact), (StepKind::MakeCfe, ArtifactKind::CfeArtifacts)];
+                let dependencies = builders.into_iter().filter_map(|(kind, artifact)| {
+                    kind_id(kind).map(|id| Dependency::artifact(id, artifact))
+                }).collect::<Vec<_>>();
+                if dependencies.is_empty() { return Err(PlannerError::ReleaseWithoutArtifact); }
+                dependencies
+            }
+            Some(StepKind::Cleanup | StepKind::NotifySend) | None =>
+                vec![Dependency::pipeline_terminal(nodes[..position].iter().map(|previous| previous.id.clone()).collect())],
+            _ => Vec::new(),
+        };
+        if !matches!(node.payload, StepPayload::Exec(_)) {
+            required.extend(nodes[..position].iter().filter(|previous| matches!(previous.payload, StepPayload::Exec(_)))
+                .map(|previous| Dependency::pipeline_terminal(vec![previous.id.clone()])));
+        }
+        if required.iter().any(|dependency| !node.dependencies.contains(dependency))
+            || node.dependencies.iter().any(|dependency| !required.contains(dependency) && !matches!(dependency, Dependency::PipelineTerminal { .. }))
+        {
+            return Err(invalid());
+        }
+    }
+    if finalized != groups {
+        return Err(PlannerError::InvalidVaGroup);
+    }
+    if let Some(catalog) = source {
+        let selected = super::StageSelection {
+            ids: nodes.iter().filter(|node| !matches!(node.payload, StepPayload::VaBarrier))
+                .map(|node| node.id.clone()).collect(),
+        };
+        let included = catalog.execution_ids(&selected).map_err(|_| PlannerError::InvalidExecution)?;
+        if nodes.len() != included.len() {
+            return Err(PlannerError::InvalidExecution);
+        }
+        for node in nodes {
+            let Some(original) = catalog.nodes.iter().find(|original| original.id == node.id && included.contains(&node.id)) else {
+                return Err(PlannerError::InvalidExecution);
+            };
+            let expected_stage = match &node.payload {
+                StepPayload::BuiltIn { kind, .. } => super::StageDescriptor::BuiltIn { kind: *kind },
+                StepPayload::VaBarrier => super::StageDescriptor::VaBarrier,
+                StepPayload::Exec(_) => super::StageDescriptor::Exec,
+            };
+            if original.step != expected_stage || original.ordinal != node.ordinal
+                || original.database_reference.as_deref() != node.database_reference()
+                || original.edges.iter().map(|edge| project_dependency(&edge.dependency, &included)).collect::<Vec<_>>() != node.dependencies
+            {
+                return Err(PlannerError::InvalidExecution);
+            }
+        }
+    }
+    Ok(())
+}
+
 
 fn validate_semantics(
     nodes: &[PlanNode],

@@ -45,7 +45,7 @@ pub(super) fn assign_server(
             Presence::Missing => fallback,
         }
         .map(str::trim)
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && !name.contains([';', ',']) && !name.chars().any(char::is_control))
         .ok_or_else(|| ConfigError::StepDatabaseAssignment {
             stage: stage.to_owned(),
             reason: "database is missing for the selected profile",

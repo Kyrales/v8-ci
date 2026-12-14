@@ -139,10 +139,13 @@ pub(crate) fn server_resources(
         Sha256::digest(server_cluster_identity(&server.server).as_bytes())
     );
     let mut resources = Vec::new();
+    let prepare_reference = plan.nodes().iter()
+        .find(|node| node.payload().built_in_kind() == Some(StepKind::Prepare))
+        .and_then(PlanNode::database_reference);
     for node in plan.nodes() {
         let reference = node.database_reference().or_else(|| match node.payload().built_in_kind() {
             Some(StepKind::Prepare | StepKind::MakeCf | StepKind::MakeCfe) => {
-                Some(server.databases.prepare.as_str())
+                prepare_reference.or_else(|| (!plan.execution().expanded).then_some(server.databases.prepare.as_str()))
             }
             Some(StepKind::Syntax) => server.databases.syntax.as_deref(),
             Some(StepKind::Yaxunit) => Some(server.databases.yaxunit.as_str()),

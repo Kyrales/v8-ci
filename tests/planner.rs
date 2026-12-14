@@ -1674,3 +1674,56 @@ fn grouped_snapshot_rejects_partial_frontier_and_corrupt_group_identity() {
             .is_err()
     );
 }
+
+#[test]
+fn expanded_executable_plan_keeps_catalog_ids() {
+    use serde_yaml::{Value, to_value};
+    use v8_ci::config::{RawConfig, validate_static};
+    use v8_ci::domain::ExecutablePlanSnapshot;
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+    let seed = fixture_root.join("base.1CD");
+    let env = PlannerEnv(BTreeMap::new());
+    let base = load_config(&fixture_root.join("minimal-file.yaml"), &env).unwrap();
+    let mut source: Value = serde_yaml::from_str(include_str!("fixtures/config/pipeline-blocks.yaml")).unwrap();
+    let legacy = to_value(base).unwrap();
+    source["infobase"] = legacy["infobase"].clone();
+    source["infobase"]["seed"] = Value::String(seed.to_string_lossy().into());
+    source["infobase"].as_mapping_mut().unwrap().remove("password");
+    source["default_pipeline"] = Value::String("ci".into());
+    let raw: RawConfig = serde_yaml::from_value(source).unwrap();
+    let config = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    validate_static(&config).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(plan.node(&StepId::new("prep")).is_some());
+    assert!(plan.node(&StepId::new("v8.test.va.barrier.business")).is_some());
+    let encoded = serde_json::to_vec(&ExecutablePlanSnapshot::from_plan(&plan)).unwrap();
+    let restored = ExecutablePlanSnapshot::decode_strict(&encoded).unwrap().into_plan().unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), serde_json::to_value(plan).unwrap());
+}
+
+#[test]
+fn expanded_scoped_snapshot_keeps_its_va_barrier() {
+    use serde_yaml::{Value, to_value};
+    use v8_ci::config::{RawConfig, resolve_config_for_selection, validate_structure};
+    use v8_ci::domain::{ExecutablePlanSnapshot, StageSelection};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+    let env = PlannerEnv(BTreeMap::new());
+    let base = load_config(&root.join("minimal-file.yaml"), &env).unwrap();
+    let mut source: Value = serde_yaml::from_str(include_str!("fixtures/config/pipeline-blocks.yaml")).unwrap();
+    source["infobase"] = to_value(base).unwrap()["infobase"].clone();
+    source["infobase"]["seed"] = Value::String(root.join("base.1CD").to_string_lossy().into());
+    source["infobase"].as_mapping_mut().unwrap().remove("password");
+    source["default_pipeline"] = Value::String("ci".into());
+    let raw: RawConfig = serde_yaml::from_value(source).unwrap();
+    let request = Selection::default();
+    let structure = validate_structure(&raw, &request).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let selected = StageSelection { ids: ["prep", "syntax", "smoke"].into_iter().map(StepId::new).collect() };
+    let config = resolve_config_for_selection(raw, request, &catalog, &selected, &HostPolicy::deny_all()).unwrap();
+    let plan = Planner::build_selected(&config, &structure, &selected).unwrap();
+    assert!(plan.node(&StepId::new("v8.test.va.barrier.basic")).is_some());
+    assert!(plan.node(&StepId::new("v8.test.va.barrier.business")).is_none());
+    let encoded = serde_json::to_vec(&ExecutablePlanSnapshot::from_plan(&plan)).unwrap();
+    let restored = ExecutablePlanSnapshot::decode_strict(&encoded).unwrap().into_plan().unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), serde_json::to_value(plan).unwrap());
+}

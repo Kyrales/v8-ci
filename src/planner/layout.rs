@@ -155,7 +155,7 @@ impl Layout {
         }
         Ok(Self {
             nodes,
-            execution: PlanExecution { mode, max_parallel },
+            execution: PlanExecution { mode, max_parallel, expanded: false },
         })
     }
 

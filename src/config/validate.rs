@@ -260,21 +260,19 @@ fn resolve_config_with_scope(
         .iter()
         .filter(|(name, _)| scope.as_ref().is_none_or(|scope| *name == &scope.pipeline))
         .map(|(name, definition)| {
-            if definition.expanded {
-                return Err(ConfigError::Yaml { message: format!("pipeline {name}: expanded pipelines are not executable yet") });
-            }
             let steps = &definition.steps;
             if let Some(scope) = &scope {
                 let mut selected_steps = Vec::new();
                 for (position, step) in steps.iter().enumerate() {
                     if scope.positions.contains(&position) {
-                        selected_steps.extend(resolve_pipeline(std::slice::from_ref(step), &raw.source_dir, raw.env.as_ref(), policy, &mut redactions)?.steps);
+                        selected_steps.extend(resolve_pipeline(std::slice::from_ref(step), definition.expanded, &raw.source_dir, raw.env.as_ref(), policy, &mut redactions)?.steps);
                     }
                 }
-                return Ok((name.clone(), PipelineConfig { execution_mode: if steps.iter().any(|step| matches!(step, RawStepSpec::Extended(step) if step.needs.is_present())) { PipelineExecutionMode::Graph } else { PipelineExecutionMode::Legacy }, steps: selected_steps }));
+                return Ok((name.clone(), PipelineConfig { execution_mode: if definition.expanded || steps.iter().any(|step| matches!(step, RawStepSpec::Extended(step) if step.needs.is_present())) { PipelineExecutionMode::Graph } else { PipelineExecutionMode::Legacy }, steps: selected_steps }));
             }
             resolve_pipeline(
                 steps,
+                definition.expanded,
                 &raw.source_dir,
                 raw.env.as_ref(),
                 policy,
@@ -284,12 +282,17 @@ fn resolve_config_with_scope(
         })
         .collect::<Result<_, _>>()?;
     if let InfobaseConfig::Server(server) = &infobase {
-        server.databases.validate_names()?;
         let selected = request.pipeline.as_ref().or(raw.default_pipeline.as_ref());
         for (name, pipeline) in &pipelines {
             if selected.is_some_and(|selected| selected != name) {
                 continue;
             }
+            let definition = &raw.pipelines[name];
+            if definition.expanded {
+                super::assignments(definition, &infobase)?;
+                continue;
+            }
+            server.databases.validate_names()?;
             if pipeline.steps.iter().any(|step| {
                 matches!(
                     step,
@@ -463,6 +466,7 @@ fn resolve_config_with_scope(
         infobase,
         prepare,
         pipelines,
+        expanded_pipelines: raw.pipelines.into_iter().filter(|(_, definition)| definition.expanded).collect(),
         allure,
         gitflic,
         gitlab,
@@ -883,21 +887,15 @@ fn freeze_syntax_exceptions(
 
 fn resolve_pipeline(
     raw: &[RawStepSpec],
+    expanded: bool,
     source_dir: &Path,
     env: &dyn EnvSource,
     policy: &HostPolicy,
     redactions: &mut RedactionSet,
 ) -> Result<PipelineConfig, ConfigError> {
-    parse_pipeline(raw, |spec| {
+    parse_pipeline_form(raw, expanded, |spec| {
         resolve_exec(spec, source_dir, env, policy, redactions)
     })
-}
-
-pub(super) fn parse_pipeline<E>(
-    raw: &[RawStepSpec],
-    exec: impl FnMut(&RawExecSpec) -> Result<E, ConfigError>,
-) -> Result<PipelineConfig<E>, ConfigError> {
-    parse_pipeline_form(raw, false, exec)
 }
 
 pub(super) fn parse_pipeline_form<E>(
@@ -1585,7 +1583,9 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
         }
     }
     if let InfobaseConfig::Server(server) = &config.infobase {
-        server.databases.validate_names()?;
+        if config.expanded_pipelines.is_empty() {
+            server.databases.validate_names()?;
+        }
         validate_resolved_lock(&server.locks, &config.policy)?;
     }
     if let Some(allure) = &config.allure {
@@ -1601,8 +1601,10 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
     if let Some(telegram) = &config.telegram {
         validate_publication("telegram", &telegram.api_url)?;
     }
-    for pipeline in config.pipelines.values() {
-        validate_va_block(pipeline)?;
+    for (name, pipeline) in &config.pipelines {
+        if !config.expanded_pipelines.contains_key(name) {
+            validate_va_block(pipeline)?;
+        }
         if config.version == 2 && config.execution_scope.is_none() {
             validate_v2_pipeline(pipeline)?;
         }
@@ -1856,7 +1858,9 @@ pub async fn validate_runtime(
     }
 
     if let InfobaseConfig::Server(server) = &config.infobase {
-        server.databases.validate_names()?;
+        if config.expanded_pipelines.is_empty() {
+            server.databases.validate_names()?;
+        }
         verify_shared_lock_root_runtime(&server.locks, &config.policy)?;
     }
     if let Some(allure) = &config.allure {
@@ -1868,7 +1872,16 @@ pub async fn validate_runtime(
     }
 
     if let InfobaseConfig::Server(server) = &config.infobase {
-        let references = if let Some(scope) = &config.execution_scope {
+        let expanded = config.execution_scope.as_ref().map(|scope| scope.pipeline.as_str())
+            .or(config.default_pipeline.as_deref())
+            .filter(|name| config.expanded_pipelines.contains_key(*name));
+        let plan;
+        let references = if let Some(name) = expanded {
+            plan = crate::planner::Planner::build(config, name).map_err(|error| ConfigError::InvalidGraphInput {
+                step: name.to_owned(), required: error.to_string(),
+            })?;
+            plan.nodes().iter().filter_map(|node| node.database_reference()).collect::<Vec<_>>()
+        } else if let Some(scope) = &config.execution_scope {
             let mut references = Vec::new();
             for node in scope
                 .catalog

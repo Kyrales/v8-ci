@@ -10,6 +10,9 @@ impl Planner {
     ) -> Result<(), super::PlannerError> {
         use crate::config::{PipelineConfig, StepKind, StepSpec};
         use crate::domain::{Dependency, DependencyOrigin, StageDescriptor, StepId};
+        if execution.expanded {
+            return Self::validate_expanded_catalog(catalog, execution);
+        }
         let mut steps = Vec::new();
         let mut databases = Vec::new();
         for node in catalog.nodes.iter().filter(|node| node.selectable) {
@@ -90,6 +93,45 @@ impl Planner {
         }
         Ok(())
     }
+    fn validate_expanded_catalog(
+        catalog: &SelectionCatalog,
+        execution: &crate::domain::PlanExecution,
+    ) -> Result<(), super::PlannerError> {
+        use crate::config::ExecSpec;
+        use crate::domain::{PlanNode, StageDescriptor};
+
+        let mut shape = Vec::new();
+        let mut nodes = Vec::new();
+        for entry in &catalog.nodes {
+            let (kind, payload) = match entry.step {
+                StageDescriptor::BuiltIn { kind } => (
+                    ShapePayload::BuiltIn { kind },
+                    StepPayload::BuiltIn { kind, timeout: None, retry: 0 },
+                ),
+                StageDescriptor::VaBarrier => (ShapePayload::VaBarrier, StepPayload::VaBarrier),
+                StageDescriptor::Exec => (ShapePayload::Exec, StepPayload::Exec(ExecSpec {
+                    command: Default::default(), args: Vec::new(), cwd: Default::default(),
+                    env: Default::default(), timeout: None,
+                })),
+            };
+            let dependencies = entry.edges.iter().map(|edge| edge.dependency.clone()).collect::<Vec<_>>();
+            let mut item = LayoutNode::new(entry.id.clone(), entry.ordinal, kind, dependencies.clone());
+            item.edges = entry.edges.clone();
+            item.va_group = entry.va_group.clone();
+            item.pipeline_ordinal = entry.pipeline_ordinal;
+            item.database_reference = entry.database_reference.clone();
+            shape.push(item);
+            nodes.push(PlanNode::new(entry.id.clone(), entry.ordinal, payload, dependencies)
+                .with_group_metadata(entry.pipeline_ordinal, entry.va_group.clone())
+                .with_database_reference(entry.database_reference.clone()));
+        }
+        let expected = Layout::try_new(shape, execution.mode, execution.max_parallel)?.catalog(&[]);
+        if serde_json::to_value(expected.nodes).ok() != serde_json::to_value(&catalog.nodes).ok() {
+            return Err(super::PlannerError::InvalidExecution);
+        }
+        Plan::try_new_with_execution(nodes, execution.clone()).map(|_| ())
+    }
+
     pub fn build_selected(
         config: &crate::config::ResolvedConfig,
         structure: &crate::config::PipelineStructure,
@@ -178,6 +220,7 @@ impl Planner {
             crate::domain::PlanExecution {
                 mode: pipeline.execution_mode,
                 max_parallel: config.scheduling.max_parallel,
+                expanded: config.expanded_pipelines.contains_key(&scope.pipeline),
             },
             catalog.clone(),
         )

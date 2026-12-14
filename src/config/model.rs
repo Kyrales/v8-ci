@@ -382,6 +382,7 @@ pub enum RawInfobaseConfig {
         dbms: RawDbmsConfig,
         #[serde(default)]
         cluster_auth: Option<RawCredentials>,
+        #[serde(default)]
         databases: DatabaseAssignments,
         locks: RawLockConfig,
     },
@@ -462,8 +463,9 @@ impl Debug for RawCredentials {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct DatabaseAssignments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syntax: Option<String>,
@@ -1150,6 +1152,7 @@ pub struct ResolvedConfig {
     pub infobase: InfobaseConfig,
     pub prepare: PrepareConfig,
     pub pipelines: BTreeMap<String, PipelineConfig>,
+    pub(crate) expanded_pipelines: BTreeMap<String, super::PipelineDefinition>,
     pub allure: Option<AllureConfig>,
     pub gitflic: Option<GitFlicConfig>,
     pub gitlab: Option<GitLabConfig>,

@@ -409,6 +409,12 @@ async fn run_cli_inner(
             .or(config.default_pipeline.as_deref()),
     );
     validate_static(&config).map_err(config_error)?;
+    if matches!(&cli.command, Command::Run { .. } | Command::Validate { .. })
+        && selected_pipeline.as_ref().or(config.default_pipeline.as_ref())
+            .map_or(!config.expanded_pipelines.is_empty(), |name| config.expanded_pipelines.contains_key(name))
+    {
+        return Err(AppError::Config("expanded pipeline execution is not available yet".into()));
+    }
 
     match cli.command {
         Command::Plan { pipeline, .. } => {
