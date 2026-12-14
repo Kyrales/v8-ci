@@ -169,7 +169,7 @@ public sealed class PipelineGraphTests
             window.Show(); window.UpdateLayout();
             view.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             Assert.True(view.IsLoaded);
-            var button = Descendants(view).OfType<Button>().Single();
+            var button = Descendants(view).OfType<Button>().Single(button => button.Tag is string);
             var content = button.Content;
             var before = System.Windows.Automation.AutomationProperties.GetName(button);
             var frame = new System.Windows.Threading.DispatcherFrame();
@@ -199,7 +199,7 @@ public sealed class PipelineGraphTests
             var stages = new ObservableCollection<StageNode> { new("v8.prepare", null, "Prepare", "running", 1, 1000) };
             var view = new PipelineGraphView { Plan = plan, Stages = stages, Width = 420, Height = 240 };
             view.Measure(new(420, 240)); view.Arrange(new(0, 0, 420, 240)); view.UpdateLayout();
-            var button = Descendants(view).OfType<Button>().Single();
+            var button = Descendants(view).OfType<Button>().Single(button => button.Tag is string);
             var content = Assert.IsType<DockPanel>(button.Content);
             var labels = Assert.IsType<StackPanel>(content.Children[^1]);
             var title = labels.Children[0];
@@ -337,7 +337,22 @@ public sealed class PipelineGraphTests
                 Assert.Empty(Descendants(view).OfType<TabControl>());
                 Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), t => t.Text.Contains("Параллельно: до", StringComparison.Ordinal));
                 Assert.Equal(7, Descendants(view).OfType<Button>().Count(b => b.Tag is string));
-                Assert.Contains(Descendants(view).OfType<ScrollViewer>(), s => s.ScrollableWidth > 0);
+                var scroll = Assert.Single(Descendants(view).OfType<ScrollViewer>());
+                Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                Assert.InRange(scroll.ScrollableHeight, 0, 1);
+                void Zoom(string label)
+                {
+                    Descendants(view).OfType<Button>().Single(b => Equals(b.ToolTip, label))
+                        .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    view.UpdateLayout();
+                }
+                Zoom("Увеличить масштаб");
+                Assert.True(scroll.ScrollableWidth > 0);
+                Zoom("Уменьшить масштаб");
+                Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                Zoom("Увеличить масштаб");
+                Zoom("Вписать схему");
+                Assert.InRange(scroll.ScrollableWidth, 0, 1);
                 if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                 {
                     Directory.CreateDirectory(output);

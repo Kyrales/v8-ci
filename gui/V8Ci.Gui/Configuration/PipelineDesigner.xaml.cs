@@ -6,6 +6,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using V8Ci.Gui.Security;
+using V8Ci.Gui.Views;
 
 namespace V8Ci.Gui.Configuration;
 
@@ -37,6 +38,9 @@ public partial class PipelineDesigner : UserControl
     private string? insertion;
     private string? moving;
     private string? error;
+    private readonly GraphViewport graphViewport = new(minimumHeight: 260, reservedBelow: 155);
+    private Border? graphSurface;
+    private PipelineDraft? shownGraph;
 
     public PipelineDesigner()
     {
@@ -390,10 +394,12 @@ public partial class PipelineDesigner : UserControl
             AddTarget("+ Параллельная ветка", null, 112, Math.Max(16, height - 33));
             AddTarget("↓ После объединения", PipelineDraft.JoinTarget, width - 113, Math.Max(16, height - 33));
         }
-        var scale = new Viewbox { Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Stretch, Child = drawing };
-        var surface = Chrome(scale, "BackgroundBrush");
-        surface.Background = DotBackground();
-        return surface;
+        if (graphSurface is not null) graphSurface.Child = null;
+        graphViewport.Show(drawing, reset: !ReferenceEquals(shownGraph, draft));
+        shownGraph = draft;
+        graphSurface = Chrome(graphViewport, "BackgroundBrush");
+        graphSurface.Background = DotBackground();
+        return graphSurface;
 
         void AddTarget(string label, string? target, double x, double y)
         {

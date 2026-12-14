@@ -365,8 +365,8 @@ public sealed class PipelineDesignerViewTests
                 view.Foreground = (Brush)view.FindResource("TextBrush");
                 view.FontFamily = new FontFamily("Segoe UI");
                 view.FontSize = 14;
-                var viewbox = Descendants(view).OfType<Viewbox>().Single();
-                var drawing = Assert.IsType<Canvas>(viewbox.Child);
+                var scroll = Descendants(view).OfType<ScrollViewer>().Single();
+                var drawing = Assert.IsType<Canvas>(scroll.Content);
                 var baseline = 0d;
                 foreach (var width in new[] { 840, 1170, 1920 })
                 {
@@ -375,7 +375,9 @@ public sealed class PipelineDesignerViewTests
                     view.UpdateLayout();
                     var renderedWidth = drawing.TransformToAncestor(view).TransformBounds(new Rect(drawing.RenderSize)).Width;
                     if (width == 1170) baseline = renderedWidth;
-                    if (width == 1920) Assert.True(renderedWidth > baseline * 1.4);
+                    if (width == 1920) Assert.InRange(renderedWidth, baseline - 1, drawing.Width + 1);
+                    Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                    Assert.InRange(scroll.ScrollableHeight, 0, 1);
                     if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } folder)
                     {
                         foreach (var scale in new[] { 1d, 1.25, 1.5 })
@@ -395,13 +397,32 @@ public sealed class PipelineDesignerViewTests
                     using var file = File.Create(output);
                     encoder.Save(file);
                 }
-                var window = new Window { Content = view, Width = 1170, Height = 940,
+                var page = new ScrollViewer { Content = view, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+                var window = new Window { Content = page, Width = 1170, Height = 940,
                     Left = -10000, Top = -10000, ShowInTaskbar = false };
                 try
                 {
                     window.Show();
                     view.SelectStage(secondBlock);
                     Pump();
+                    var graph = Descendants(view).OfType<ScrollViewer>().Single();
+                    var canvas = Assert.IsType<Canvas>(graph.Content);
+                    var initialScale = ((ScaleTransform)canvas.LayoutTransform).ScaleX;
+                    Click(Descendants(view).OfType<Button>().Single(button => Equals(button.ToolTip, "Увеличить масштаб")));
+                    Pump();
+                    var zoom = ((ScaleTransform)canvas.LayoutTransform).ScaleX;
+                    Assert.True(zoom > initialScale);
+                    view.SelectStage(secondBlock);
+                    Pump();
+                    canvas = Assert.IsType<Canvas>(graph.Content);
+                    Assert.Equal(zoom, ((ScaleTransform)canvas.LayoutTransform).ScaleX, 3);
+                    Click(Descendants(view).OfType<Button>().Single(button => Equals(button.ToolTip, "Уменьшить масштаб")));
+                    Pump();
+                    Assert.Equal(initialScale, ((ScaleTransform)canvas.LayoutTransform).ScaleX, 3);
+                    Click(Descendants(view).OfType<Button>().Single(button => Equals(button.ToolTip, "Вписать схему")));
+                    Pump();
+                    Assert.InRange(graph.ScrollableWidth, 0, 1);
+                    Assert.InRange(graph.ScrollableHeight, 0, 1);
                     TextBox Input(string caption) => Descendants(view).OfType<TextBox>().Single(input =>
                         System.Windows.Automation.AutomationProperties.GetName(input) == caption);
                     var tags = Input("VA 1 · Включить теги");

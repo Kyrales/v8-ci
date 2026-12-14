@@ -53,9 +53,7 @@ public sealed class PipelineGraphView : UserControl
     public bool ExpandedVa { get; private set; }
     private const double CardHeight = 74, RowPitch = 99;
     private readonly Canvas canvas = new();
-    private readonly Viewbox fittedGraph = new() { Stretch = Stretch.Uniform, StretchDirection = StretchDirection.UpOnly };
     private readonly Dictionary<string, Point> positions = new(StringComparer.Ordinal);
-    private readonly ScrollViewer scroll;
     private readonly Dictionary<string, Button> buttons = new(StringComparer.Ordinal);
     private PipelineGraphModel model = new([], []);
     private string signature = "";
@@ -65,13 +63,9 @@ public sealed class PipelineGraphView : UserControl
     public PipelineGraphView()
     {
         Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/PipelineIcons.xaml", UriKind.Relative) });
-        fittedGraph.Child = canvas;
-        scroll = new() { Content = fittedGraph, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        scroll.ScrollChanged += (_, args) =>
-        {
-            if (args.ViewportWidthChange != 0) FitWidth();
-        };
-        Content = new Border { Child = scroll, CornerRadius = new(8), BorderThickness = new(1), Padding = new(4) };
+        var viewport = new GraphViewport(minimumHeight: 350);
+        viewport.Show(canvas);
+        Content = new Border { Child = viewport, CornerRadius = new(8), BorderThickness = new(1), Padding = new(4) };
         ((Border)Content).Background = RunAppearance.GridBackground();
         ((Border)Content).SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
         AutomationProperties.SetName(this, "Граф этапов конвейера");
@@ -79,7 +73,6 @@ public sealed class PipelineGraphView : UserControl
         Unloaded += (_, _) => { clock.Stop(); Unsubscribe(); };
         Loaded += (_, _) => { Refresh(); clock.Start(); };
     }
-    private void FitWidth() => fittedGraph.Width = Math.Max(canvas.Width, scroll.ViewportWidth);
     private static void InputsChanged(DependencyObject source, DependencyPropertyChangedEventArgs args) => ((PipelineGraphView)source).Refresh();
     private void Unsubscribe()
     {
@@ -150,7 +143,6 @@ public sealed class PipelineGraphView : UserControl
         canvas.Width = Math.Max(0, left - 20);
         canvas.Height = model.Nodes.Select(node => positions[node.Id].Y + CardHeight + 16 +
             (planned.Any(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id)) ? 20 : 0)).DefaultIfEmpty(0).Max();
-        FitWidth();
         foreach (var edge in model.Edges)
         {
             var source = positions[edge.SourceId]; var target = positions[edge.TargetId];

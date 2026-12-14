@@ -81,7 +81,7 @@ public sealed class RunDesignReviewTests
                     var renderedWidth = graphCanvas.TransformToAncestor(chart)
                         .TransformBounds(new Rect(graphCanvas.RenderSize)).Width;
                     if (available == 1120) initialWidth = renderedWidth;
-                    if (available == 1920) Assert.True(renderedWidth > initialWidth * 1.4);
+                    if (available == 1920) Assert.InRange(renderedWidth, initialWidth - 1, graphCanvas.Width + 1);
                     Toggle(chart, "Свернуть группы");
                     LayOut(view, available);
                     Assert.DoesNotContain(Visuals(chart).OfType<Button>(), b => Equals(b.Tag, "v8.test.va.2"));
@@ -92,18 +92,12 @@ public sealed class RunDesignReviewTests
                     Assert.Contains(Visuals(chart).OfType<Button>(), b => Equals(b.Tag, "v8.test.va.barrier"));
                     CaptureResize("expanded", available);
                     var scroll = Visuals(chart).OfType<ScrollViewer>().Single();
-                    if (available == 820)
-                    {
-                        Assert.True(scroll.ScrollableWidth > 0);
-                        scroll.ScrollToRightEnd();
-                        LayOut(view, available);
-                        Assert.InRange(scroll.HorizontalOffset, scroll.ScrollableWidth - 1, scroll.ScrollableWidth);
-                        var cleanup = Visuals(chart).OfType<Button>().Single(b => Equals(b.Tag, "v8.cleanup"));
-                        Assert.InRange(cleanup.TranslatePoint(new Point(cleanup.ActualWidth, 0), scroll).X, 0, scroll.ActualWidth);
-                        scroll.ScrollToLeftEnd();
-                    }
-                    else
-                        Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                    Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                    Assert.InRange(scroll.ScrollableHeight, 0, 1);
+                    var cleanup = Visuals(chart).OfType<Button>().Single(b => Equals(b.Tag, "v8.cleanup"));
+                    var bottomRight = cleanup.TranslatePoint(new Point(cleanup.ActualWidth, cleanup.ActualHeight), scroll);
+                    Assert.InRange(bottomRight.X, 0, scroll.ActualWidth);
+                    Assert.InRange(bottomRight.Y, 0, scroll.ActualHeight);
                 }
                 LayOut(view, width);
 
@@ -124,23 +118,53 @@ public sealed class RunDesignReviewTests
             if (variant == "infra")
             {
                 var chart = Visuals(view).OfType<PipelineGraphView>().Single();
-                var window = new Window { Content = view, Width = width, Height = 940,
+                var pageContent = new StackPanel();
+                pageContent.Children.Add(new Border { Height = 170 });
+                pageContent.Children.Add(view);
+                var page = new ScrollViewer { Content = pageContent, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+                var window = new Window { Content = page, Width = width, Height = 940,
                     Left = -10000, Top = -10000, ShowInTaskbar = false };
                 try
                 {
                     window.Show();
-                    foreach (var available in new[] { 820, 1120, 1920, 820 })
+                    foreach (var available in new[] { new Size(1024, 780), new Size(1440, 940), new Size(1707, 928), new Size(2560, 1360), new Size(1024, 780) })
                     {
-                        window.Width = available;
+                        window.Width = available.Width;
+                        window.Height = available.Height;
+                        toggle.IsChecked = available.Width < 1440 || available.Width == 2560;
                         Pump();
+                        var scroll = Visuals(chart).OfType<ScrollViewer>().Single();
+                        var canvas = Visuals(chart).OfType<Canvas>().Single();
                         var expanded = GroupButton("Свернуть группы");
                         Assert.True(expanded.Focus());
                         Toggle(chart, "Свернуть группы");
                         Pump();
                         Assert.True(GroupButton("Показать группы").IsKeyboardFocused);
+                        Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                        Assert.InRange(scroll.ScrollableHeight, 0, 1);
                         Toggle(chart, "Показать группы");
                         Pump();
                         Assert.True(GroupButton("Свернуть группы").IsKeyboardFocused);
+                        page.ScrollToTop();
+                        Pump();
+                        Assert.Equal(0, page.VerticalOffset);
+                        var finalCard = Visuals(chart).OfType<Button>().Single(button => Equals(button.Tag, "v8.cleanup"));
+                        Assert.InRange(finalCard.TranslatePoint(new Point(finalCard.ActualWidth, finalCard.ActualHeight), scroll).Y, 0, scroll.ViewportHeight);
+                        Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                        Assert.InRange(scroll.ScrollableHeight, 0, 1);
+                        Assert.InRange(((ScaleTransform)canvas.LayoutTransform).ScaleX, .65, 1);
+                        if (available.Width >= 1440)
+                        {
+                            var bottom = scroll.TranslatePoint(new Point(0, scroll.ActualHeight), page).Y;
+                            Assert.InRange(bottom, 0, page.ViewportHeight);
+                        }
+                        if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } folder)
+                            foreach (var scale in new[] { 1d, 1.25, 1.5 })
+                                Capture(page, folder, $"run-window-{available.Width}", (int)page.ActualWidth, scale);
+                        var fitted = ((ScaleTransform)canvas.LayoutTransform).ScaleX;
+                        page.ScrollToBottom();
+                        Pump();
+                        Assert.Equal(fitted, ((ScaleTransform)canvas.LayoutTransform).ScaleX, 3);
                     }
                 }
                 finally { window.Close(); }
