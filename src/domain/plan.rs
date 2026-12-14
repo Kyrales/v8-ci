@@ -92,6 +92,7 @@ pub struct PlanNode {
     pipeline_ordinal: Option<StepOrdinal>,
     va_group: Option<VaGroup>,
     extensions: Option<Vec<String>>,
+    database_reference: Option<String>,
     dependencies: Vec<Dependency>,
     dependency_origins: Vec<DependencyOrigin>,
 }
@@ -118,6 +119,7 @@ impl PlanNode {
             pipeline_ordinal: None,
             va_group: None,
             extensions: None,
+            database_reference: None,
             dependencies,
             dependency_origins,
         }
@@ -136,6 +138,15 @@ impl PlanNode {
         self.pipeline_ordinal = pipeline_ordinal;
         self.va_group = va_group;
         self
+    }
+
+    pub(crate) fn with_database_reference(mut self, reference: Option<String>) -> Self {
+        self.database_reference = reference;
+        self
+    }
+
+    pub fn database_reference(&self) -> Option<&str> {
+        self.database_reference.as_deref()
     }
 
     pub fn va_group(&self) -> Option<&VaGroup> {
@@ -190,7 +201,8 @@ impl Serialize for PlanNode {
             "PlanNode",
             4 + usize::from(self.pipeline_ordinal.is_some())
                 + usize::from(self.va_group.is_some())
-                + usize::from(self.extensions.is_some()),
+                + usize::from(self.extensions.is_some())
+                + usize::from(self.database_reference.is_some()),
         )?;
         if let Some(ordinal) = self.pipeline_ordinal {
             node.serialize_field("pipeline_ordinal", &ordinal)?;
@@ -200,6 +212,9 @@ impl Serialize for PlanNode {
         }
         if let Some(extensions) = &self.extensions {
             node.serialize_field("extensions", extensions)?;
+        }
+        if let Some(reference) = &self.database_reference {
+            node.serialize_field("database_reference", reference)?;
         }
         node.serialize_field("id", &self.id)?;
         node.serialize_field("ordinal", &self.ordinal)?;
@@ -308,6 +323,8 @@ struct ExecutableNodeSnapshot {
     va_group: Option<VaGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extensions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database_reference: Option<String>,
     dependencies: Vec<Dependency>,
 }
 
@@ -367,6 +384,7 @@ impl ExecutablePlanSnapshotV1 {
                 pipeline_ordinal: node.pipeline_ordinal,
                 va_group: node.va_group.clone(),
                 extensions: node.extensions.clone(),
+                database_reference: node.database_reference.clone(),
                 dependencies: node.dependencies.clone(),
             })
             .collect();
@@ -439,6 +457,7 @@ impl ExecutablePlanSnapshotV1 {
                     PlanNode::new(node.id, node.ordinal, payload, node.dependencies)
                         .with_publish_mode(node.publish_mode)
                         .with_extensions(node.extensions)
+                        .with_database_reference(node.database_reference)
                         .with_group_metadata(node.pipeline_ordinal, node.va_group),
                 )
             })
@@ -1583,5 +1602,25 @@ mod tests {
             Plan::try_new(vec![node]),
             Err(PlannerError::MissingNodeReference { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod database_reference_tests {
+    use super::*;
+
+    #[test]
+    fn database_reference_survives_plan_snapshot() {
+        let node = PlanNode::new(
+            StepId::new("v8.prepare"),
+            StepOrdinal::new(0),
+            StepPayload::BuiltIn { kind: StepKind::Prepare, timeout: None, retry: 0 },
+            vec![],
+        ).with_database_reference(Some("release_prepare".into()));
+        let plan = Plan::try_new(vec![node]).unwrap();
+        let snapshot = ExecutablePlanSnapshotV1::from_plan(&plan);
+        let encoded = serde_json::to_vec(&snapshot).unwrap();
+        let decoded = ExecutablePlanSnapshotV1::decode_strict(&encoded).unwrap();
+        assert_eq!(decoded.into_nodes().unwrap()[0].database_reference(), Some("release_prepare"));
     }
 }

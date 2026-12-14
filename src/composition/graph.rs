@@ -47,8 +47,25 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
         cancellation: CancellationToken,
     ) -> GraphWorkerResult {
         let id = stage.node.id().clone();
+        let mut stage_config;
+        let config = match stage.node.database_reference() {
+            Some(reference) => {
+                stage_config = self.config.clone();
+                if let InfobaseConfig::Server(server) = &mut stage_config.infobase {
+                    match stage.node.payload().built_in_kind() {
+                        Some(StepKind::Prepare) => server.databases.prepare = reference.to_owned(),
+                        Some(StepKind::Syntax) => server.databases.syntax = Some(reference.to_owned()),
+                        Some(StepKind::Yaxunit) => server.databases.yaxunit = reference.to_owned(),
+                        Some(StepKind::Va) => server.databases.va = reference.to_owned(),
+                        _ => {}
+                    }
+                }
+                &stage_config
+            }
+            None => self.config,
+        };
         let mut pipeline =
-            match PipelineStepExecutor::new(self.config, self.executor, self.run_id.clone()) {
+            match PipelineStepExecutor::new(config, self.executor, self.run_id.clone()) {
                 Ok(executor) => executor,
                 Err(error) => {
                     return GraphWorkerResult {

@@ -140,7 +140,7 @@ pub(crate) fn server_resources(
     );
     let mut resources = Vec::new();
     for node in plan.nodes() {
-        let reference = match node.payload().built_in_kind() {
+        let reference = node.database_reference().or_else(|| match node.payload().built_in_kind() {
             Some(StepKind::Prepare | StepKind::MakeCf | StepKind::MakeCfe) => {
                 Some(server.databases.prepare.as_str())
             }
@@ -151,7 +151,7 @@ pub(crate) fn server_resources(
                 .and_then(|group| group.database.as_deref())
                 .or(Some(server.databases.va.as_str())),
             _ => None,
-        };
+        });
         if let Some(reference) = reference {
             let resource = ReservationResource::Server {
                 cluster_id: cluster_id.clone(),
