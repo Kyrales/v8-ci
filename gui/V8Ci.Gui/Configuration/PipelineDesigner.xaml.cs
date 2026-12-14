@@ -59,6 +59,8 @@ public partial class PipelineDesigner : UserControl
 
     public void Open(ConfigurationForm configuration)
     {
+        var target = Keyboard.FocusedElement is FrameworkElement focused
+            ? System.Windows.Automation.AutomationProperties.GetAutomationId(focused) : "";
         if (form is null || !ReferenceEquals(form.Document, configuration.Document))
         {
             drafts.Clear();
@@ -73,6 +75,37 @@ public partial class PipelineDesigner : UserControl
             current = preferred is not null && names.Contains(preferred) ? preferred : names.FirstOrDefault();
         draft = current is null ? null : GetDraft(current);
         Render();
+        RestoreStreamFocusLater(target);
+    }
+
+    private void RestoreStreamFocusLater(string target)
+    {
+        if (!target.StartsWith("vanessa-", StringComparison.Ordinal)) return;
+        var current = draft;
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            if (IsLoaded && ReferenceEquals(draft, current))
+                RestoreStreamFocus(target);
+        }, System.Windows.Threading.DispatcherPriority.ContextIdle);
+    }
+
+    private void RestoreStreamFocus(string id)
+    {
+        foreach (var element in LogicalDescendants(this))
+            if (System.Windows.Automation.AutomationProperties.GetAutomationId(element) == id)
+            {
+                if (element is FrameworkElement control) control.Focus();
+                return;
+            }
+
+        static IEnumerable<DependencyObject> LogicalDescendants(DependencyObject root)
+        {
+            foreach (var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>())
+            {
+                yield return child;
+                foreach (var descendant in LogicalDescendants(child)) yield return descendant;
+            }
+        }
     }
 
     public void SelectStage(string id) { selected = id; Render(); }
@@ -197,12 +230,19 @@ public partial class PipelineDesigner : UserControl
         if (draft is null) return header;
 
         var active = form!.ReadValue(["default_pipeline"])?.ToString() == draft.Name;
-        var setDefault = Button(active ? "★ По умолчанию" : "Сделать по умолчанию",
+        var setDefault = Button("Сделать по умолчанию",
             () => Change(() => form.SetValue(["default_pipeline"], JsonValue.Create(draft.Name))));
-        setDefault.IsEnabled = !active;
-        setDefault.Margin = new Thickness(0, 0, 8, 0);
-        DockPanel.SetDock(setDefault, Dock.Left);
-        header.Children.Add(setDefault);
+        FrameworkElement defaultAction = setDefault;
+        if (active)
+        {
+            var badge = new TextBlock { Text = "★  По умолчанию", VerticalAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(8, 0, 3, 0) };
+            badge.SetResourceReference(ForegroundProperty, "AccentBrush");
+            defaultAction = badge;
+        }
+        defaultAction.Margin = new Thickness(0, 0, 8, 0);
+        DockPanel.SetDock(defaultAction, Dock.Left);
+        header.Children.Add(defaultAction);
         var description = TextEditor("Примечание", draft.Description, value => draft.SetDescription(value), true);
         description.ToolTip = "Примечание";
         if (draft.Description.Length == 0)
@@ -291,7 +331,7 @@ public partial class PipelineDesigner : UserControl
         }
         var columns = Math.Max(1, levels.Select(level => level.Length).DefaultIfEmpty().Max());
         const int nodeWidth = 176;
-        var width = Math.Max(660, columns * 220 + 38);
+        var width = Math.Max(960, columns * 220 + 38);
         var height = Math.Max(312, 28 + levels.Count * 95 + (insertion is not null || moving is not null ? 38 : 0));
         var drawing = new Canvas { Width = width, Height = height };
         var points = new Dictionary<string, Point>();
@@ -317,15 +357,14 @@ public partial class PipelineDesigner : UserControl
         var cleanup = form!.ReadValue(["cleanup", "enabled"])?.GetValue<bool>() != false;
         foreach (var card in cards)
         {
-            var (kind, label, icon, _) = Palette.FirstOrDefault(item => item.Kind == card.Kind);
-            if (card.Kind == "v8.test.va")
-                label = "Vanessa " + (Array.IndexOf(cards.Where(item => item.Kind == card.Kind).ToArray(), card) + 1);
+            var (kind, _, icon, _) = Palette.FirstOrDefault(item => item.Kind == card.Kind);
+            var label = StageLabel(card, cards);
             if (kind == "v8.cleanup") label = cleanup ? "Очистка после сборки" : "Сохранить ресурсы";
             var caption = card.Kind == "v8.test.va" ? $"{card.Steps.Length} поток(а)" : TimeoutText(card.Steps[0].Id);
-            var tile = Button(CardBody(icon, label ?? card.Kind, caption), () => SelectStage(card.Id));
-            System.Windows.Automation.AutomationProperties.SetName(tile, label ?? card.Kind);
+            var tile = Button(CardBody(icon, label, caption), () => SelectStage(card.Id));
+            System.Windows.Automation.AutomationProperties.SetName(tile, label);
             tile.Width = card.Kind == "v8.cleanup" ? 198 : nodeWidth;
-            tile.Height = 54;
+            tile.Height = card.Kind == "v8.cleanup" ? 33 : 54;
             tile.Tag = card.Id;
             tile.HorizontalContentAlignment = HorizontalAlignment.Left;
             if (card.Id == selected) tile.SetResourceReference(BorderBrushProperty, "AccentBrush");
@@ -351,7 +390,7 @@ public partial class PipelineDesigner : UserControl
             AddTarget("+ Параллельная ветка", null, 112, Math.Max(16, height - 33));
             AddTarget("↓ После объединения", PipelineDraft.JoinTarget, width - 113, Math.Max(16, height - 33));
         }
-        var scale = new Viewbox { Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Stretch, Child = drawing };
+        var scale = new Viewbox { Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Stretch, Child = drawing };
         var surface = Chrome(scale, "BackgroundBrush");
         surface.Background = DotBackground();
         return surface;
@@ -372,48 +411,90 @@ public partial class PipelineDesigner : UserControl
     private FrameworkElement StageSettings(Card stage, Card[] cards)
     {
         var panel = new StackPanel { Margin = new Thickness(12, 10, 12, 10) };
-        var (_, title, icon, _) = Palette.FirstOrDefault(item => item.Kind == stage.Kind);
+        var (_, _, icon, _) = Palette.FirstOrDefault(item => item.Kind == stage.Kind);
         var line = new DockPanel();
         var remove = Button("Удалить этап", () => Change(() => draft!.Remove(stage.Id)));
         remove.SetResourceReference(ForegroundProperty, "ErrorBrush");
         DockPanel.SetDock(remove, Dock.Right);
         line.Children.Add(remove);
-        line.Children.Add(CardBody(icon, title ?? stage.Kind, null));
+        line.Children.Add(CardBody(icon, StageLabel(stage, cards), null));
         panel.Children.Add(line);
         var server = HasServerProfile();
         if (stage.Kind == "v8.test.va")
         {
-            var after = new ComboBox { ItemsSource = cards.Where(card => card.Id != stage.Id && card.Kind != "v8.cleanup").Select(card => card.Id).ToArray(), SelectedItem = stage.Parents.Count == 1 ? stage.Parents[0] : null, Width = 165, HorizontalAlignment = HorizontalAlignment.Left };
-            after.SelectionChanged += (_, _) => { if (after.SelectedItem is string id) Change(() => draft!.Move(stage.Id, id)); };
-            panel.Children.Add(Field("Запускать блок после", after));
+            var after = new ComboBox
+            {
+                ItemsSource = cards.Where(card => card.Id != stage.Id && card.Kind != "v8.cleanup")
+                    .Select(card => new KeyValuePair<string, string>(card.Id, StageLabel(card, cards))).ToArray(),
+                DisplayMemberPath = "Value", SelectedValuePath = "Key",
+                SelectedValue = stage.Parents.Count == 1 ? stage.Parents[0] : null,
+                Width = 165, HorizontalAlignment = HorizontalAlignment.Left,
+            };
+            System.Windows.Automation.AutomationProperties.SetName(after, "Запускать блок после");
+            System.Windows.Automation.AutomationProperties.SetAutomationId(after, "vanessa-" + stage.Id + "-parent");
+            after.SelectionChanged += (_, _) => { if (after.SelectedValue is string id) Change(() => draft!.Move(stage.Id, id)); };
+            var dependency = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 9) };
+            dependency.Children.Add(new TextBlock { Text = "Запускать блок после", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 9, 0) });
+            dependency.Children.Add(after);
+            panel.Children.Add(dependency);
+            var streams = new Grid();
+            var headings = server
+                ? new[] { "Поток", "Включить теги", "Исключить теги", "Серверная база", "Мин.", "Повторы", "" }
+                : new[] { "Поток", "Включить теги", "Исключить теги", "Мин.", "Повторы", "" };
+            for (var index = 0; index < headings.Length; index++)
+                streams.ColumnDefinitions.Add(new ColumnDefinition
+                {
+                    Width = index == 0 ? new GridLength(48) : index == headings.Length - 1 ? new GridLength(35) :
+                        index >= headings.Length - 3 ? new GridLength(68) : new GridLength(1, GridUnitType.Star),
+                });
+            AddStreamRow(headings.Select(heading =>
+            {
+                var text = new TextBlock { Text = heading, FontSize = 12 };
+                text.SetResourceReference(ForegroundProperty, "MutedBrush");
+                return text;
+            }));
             var streamNumber = 0;
             foreach (var stream in stage.Steps)
             {
-                var row = new Grid { Margin = new Thickness(0, 3, 0, 4) };
                 var fields = new List<FrameworkElement>
                 {
                     new TextBlock { Text = $"VA {++streamNumber}", VerticalAlignment = VerticalAlignment.Center },
-                    Field("Включить теги", Setting(stream.Id, "tag", "Включить теги")),
-                    Field("Исключить теги", Setting(stream.Id, "untag", "Исключить теги")),
+                    Setting(stream.Id, "tag", "Включить теги"),
+                    Setting(stream.Id, "untag", "Исключить теги"),
                 };
-                if (server) fields.Add(Field("Серверная база", Database(stream)));
-                fields.Add(Field("Мин.", TimeoutEditor(stream.Id)));
-                fields.Add(Field("Повторы", RetryEditor(stream.Id)));
+                if (server) fields.Add(Database(stream));
+                fields.Add(TimeoutEditor(stream.Id));
+                fields.Add(RetryEditor(stream.Id));
+                foreach (var input in fields.OfType<TextBox>())
+                {
+                    var field = System.Windows.Automation.AutomationProperties.GetName(input);
+                    System.Windows.Automation.AutomationProperties.SetAutomationId(input, $"vanessa-{stream.Id}-{field}");
+                    System.Windows.Automation.AutomationProperties.SetName(input, $"VA {streamNumber} · {field}");
+                }
                 var removeStream = Button("×", () => Change(() => draft!.RemoveStream(stage.Id, stream.Id)));
+                removeStream.Background = Brushes.Transparent;
+                removeStream.BorderBrush = Brushes.Transparent;
+                removeStream.SetResourceReference(ForegroundProperty, "ErrorBrush");
                 System.Windows.Automation.AutomationProperties.SetName(removeStream, "Удалить поток " + stream.Id);
                 fields.Add(removeStream);
-                for (var index = 0; index < fields.Count; index++)
-                {
-                    row.ColumnDefinitions.Add(new ColumnDefinition
-                    {
-                        Width = index == 0 ? new GridLength(48) : index == fields.Count - 1 ? new GridLength(35) :
-                            index >= fields.Count - 3 ? new GridLength(68) : new GridLength(1, GridUnitType.Star),
-                    });
-                    Grid.SetColumn(fields[index], index);
-                    row.Children.Add(fields[index]);
-                }
-                panel.Children.Add(row);
+                AddStreamRow(fields);
             }
+            panel.Children.Add(streams);
+
+            void AddStreamRow(IEnumerable<FrameworkElement> fields)
+            {
+                var row = streams.RowDefinitions.Count;
+                streams.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                var column = 0;
+                foreach (var field in fields)
+                {
+                    field.Margin = new Thickness(0, 3, 7, 4);
+                    Grid.SetRow(field, row);
+                    Grid.SetColumn(field, column++);
+                    streams.Children.Add(field);
+                }
+            }
+
             var addStream = Button("+ Добавить поток", () => Change(() => draft!.AddStream(stage.Id)));
             addStream.HorizontalAlignment = HorizontalAlignment.Left;
             addStream.BorderBrush = Brushes.Transparent;
@@ -441,6 +522,10 @@ public partial class PipelineDesigner : UserControl
         }
         return Chrome(panel, "SurfaceBrush");
     }
+
+    private static string StageLabel(Card card, Card[] cards) => card.Kind == "v8.test.va"
+        ? "Vanessa " + (Array.IndexOf(cards.Where(candidate => candidate.Kind == card.Kind).ToArray(), card) + 1)
+        : Palette.FirstOrDefault(item => item.Kind == card.Kind).Label ?? card.Kind;
 
     private FrameworkElement Footer()
     {
@@ -516,10 +601,14 @@ public partial class PipelineDesigner : UserControl
     {
         var box = new TextBox { Text = value, MinHeight = 32, MinWidth = 52, AcceptsReturn = multiline, TextWrapping = multiline ? TextWrapping.Wrap : TextWrapping.NoWrap };
         System.Windows.Automation.AutomationProperties.SetName(box, label);
-        box.LostKeyboardFocus += (_, _) =>
+        box.LostKeyboardFocus += (_, args) =>
         {
-            if (!string.Equals(box.Text, value, StringComparison.Ordinal))
-                Change(() => change(box.Text));
+            if (string.Equals(box.Text, value, StringComparison.Ordinal)) return;
+            var text = box.Text;
+            var target = args.NewFocus is FrameworkElement focused
+                ? System.Windows.Automation.AutomationProperties.GetAutomationId(focused) : "";
+            Change(() => change(text));
+            RestoreStreamFocusLater(target);
         };
         return box;
     }

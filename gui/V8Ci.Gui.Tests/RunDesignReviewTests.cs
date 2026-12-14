@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using V8Ci.Gui.Execution;
@@ -69,20 +70,85 @@ public sealed class RunDesignReviewTests
             Assert.Contains(Visuals(view).OfType<Button>(), button => Equals(button.Content, "Открыть папку") && button.Visibility == Visibility.Visible);
             Assert.Contains(Visuals(view).OfType<Button>(), button => Equals(button.Content, "Свернуть группы"));
             Assert.Contains(Visuals(view).OfType<Image>(), icon => icon.Source is not null);
-            if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
+            if (variant == "infra")
             {
-                Directory.CreateDirectory(output);
-                foreach (var scale in new[] { 1d, 1.25, 1.5 })
+                var chart = Visuals(view).OfType<PipelineGraphView>().Single();
+                var initialWidth = 0d;
+                foreach (var available in new[] { 820, 1120, 1920 })
                 {
-                    var bitmap = new RenderTargetBitmap((int)(width * scale), (int)(view.DesiredSize.Height * scale),
-                        96 * scale, 96 * scale, PixelFormats.Pbgra32);
-                    bitmap.Render(view);
-                    var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                    using var file = File.Create(Path.Combine(output, $"run-{variant}-{scale * 100:0}.png"));
-                    encoder.Save(file);
+                    LayOut(view, available);
+                    var graphCanvas = Visuals(chart).OfType<Canvas>().Single();
+                    var renderedWidth = graphCanvas.TransformToAncestor(chart)
+                        .TransformBounds(new Rect(graphCanvas.RenderSize)).Width;
+                    if (available == 1120) initialWidth = renderedWidth;
+                    if (available == 1920) Assert.True(renderedWidth > initialWidth * 1.4);
+                    Toggle(chart, "Свернуть группы");
+                    LayOut(view, available);
+                    Assert.DoesNotContain(Visuals(chart).OfType<Button>(), b => Equals(b.Tag, "v8.test.va.2"));
+                    CaptureResize("collapsed", available);
+                    Toggle(chart, "Показать группы");
+                    LayOut(view, available);
+                    Assert.Contains(Visuals(chart).OfType<Button>(), b => Equals(b.Tag, "v8.test.va.2"));
+                    Assert.Contains(Visuals(chart).OfType<Button>(), b => Equals(b.Tag, "v8.test.va.barrier"));
+                    CaptureResize("expanded", available);
+                    var scroll = Visuals(chart).OfType<ScrollViewer>().Single();
+                    if (available == 820)
+                    {
+                        Assert.True(scroll.ScrollableWidth > 0);
+                        scroll.ScrollToRightEnd();
+                        LayOut(view, available);
+                        Assert.InRange(scroll.HorizontalOffset, scroll.ScrollableWidth - 1, scroll.ScrollableWidth);
+                        var cleanup = Visuals(chart).OfType<Button>().Single(b => Equals(b.Tag, "v8.cleanup"));
+                        Assert.InRange(cleanup.TranslatePoint(new Point(cleanup.ActualWidth, 0), scroll).X, 0, scroll.ActualWidth);
+                        scroll.ScrollToLeftEnd();
+                    }
+                    else
+                        Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                }
+                LayOut(view, width);
+
+                void CaptureResize(string mode, int available)
+                {
+                    if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } folder)
+                    {
+                        foreach (var scale in new[] { 1d, 1.25, 1.5 })
+                            Capture(view, folder, $"va-{mode}-{available}", available, scale);
+                    }
                 }
             }
+            if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
+            {
+                foreach (var scale in new[] { 1d, 1.25, 1.5 })
+                    Capture(view, output, $"run-{variant}", width, scale);
+            }
         });
+    }
+
+    private static void Toggle(PipelineGraphView chart, string caption) =>
+        Visuals(chart).OfType<Button>().Single(button => Equals(button.Content, caption))
+            .RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+
+    private static void LayOut(FrameworkElement view, double width)
+    {
+        view.Measure(new(width, double.PositiveInfinity));
+        view.Arrange(new(0, 0, width, view.DesiredSize.Height));
+        view.UpdateLayout();
+        view.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Loaded);
+        view.Measure(new(width, double.PositiveInfinity));
+        view.Arrange(new(0, 0, width, view.DesiredSize.Height));
+        view.UpdateLayout();
+    }
+
+    internal static void Capture(FrameworkElement view, string directory, string name, int width, double scale)
+    {
+        Directory.CreateDirectory(directory);
+        var bitmap = new RenderTargetBitmap((int)(width * scale), (int)Math.Ceiling(view.ActualHeight * scale),
+            96 * scale, 96 * scale, PixelFormats.Pbgra32);
+        bitmap.Render(view);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var file = File.Create(Path.Combine(directory, $"{name}-{scale * 100:0}.png"));
+        encoder.Save(file);
     }
 
     private static PlannedStage Stage(string id, string name, params string[] parents) =>

@@ -1,7 +1,9 @@
+using System.Windows.Documents;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Media;
 using V8Ci.Gui.Security;
 
 namespace V8Ci.Gui.Configuration;
@@ -35,15 +37,21 @@ public sealed partial class ConfigurationFormView
             editingProfile = names.FirstOrDefault();
 
         var title = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
-        var settings = new Button { Content = "✎  Файлы настроек", Margin = new Thickness(10, 0, 0, 0) };
+        var settingsLabel = new StackPanel { Orientation = Orientation.Horizontal };
+        settingsLabel.Children.Add(ProjectFieldIcon("settings"));
+        settingsLabel.Children.Add(new TextBlock { Text = "Файлы настроек", Margin = new Thickness(6, 0, 0, 0) });
+        var settings = new Button { Content = settingsLabel, Margin = new Thickness(10, 0, 0, 0) };
+        System.Windows.Automation.AutomationProperties.SetName(settings, "Файлы настроек");
         settings.Click += (sender, args) => SettingsRequested?.Invoke(sender, args);
         DockPanel.SetDock(settings, Dock.Right);
         title.Children.Add(settings);
         var selectedDefault = new TextBlock
         {
-            Text = defaultProfile is null ? "По умолчанию   Не задан" : $"По умолчанию   ★ {defaultProfile}",
             VerticalAlignment = VerticalAlignment.Center,
         };
+        selectedDefault.Inlines.Add(new Run("По умолчанию   "));
+        if (defaultProfile is not null) selectedDefault.Inlines.Add(DefaultStar());
+        selectedDefault.Inlines.Add(new Run(defaultProfile ?? "Не задан"));
         selectedDefault.SetResourceReference(ForegroundProperty, "MutedBrush");
         DockPanel.SetDock(selectedDefault, Dock.Right);
         title.Children.Add(selectedDefault);
@@ -59,13 +67,27 @@ public sealed partial class ConfigurationFormView
         foreach (var name in names)
         {
             var profile = new StackPanel();
-            profile.Children.Add(new TextBlock { Text = name + (name == defaultProfile ? " ★" : ""), FontWeight = FontWeights.SemiBold });
-            var summary = new TextBlock { Text = ProfileSummary(form, name), Margin = new Thickness(0, 4, 0, 0), FontSize = 12 };
+            var profileName = new TextBlock { FontWeight = FontWeights.SemiBold };
+            profileName.Inlines.Add(new Run(name));
+            if (name == defaultProfile)
+            {
+                profileName.Inlines.Add(new Run("  "));
+                profileName.Inlines.Add(DefaultStar());
+            }
+            profile.Children.Add(profileName);
+            var summary = new TextBlock { Text = ProfileSummary(form, name), Margin = new Thickness(0, 4, 0, 0), FontSize = 12,
+                TextWrapping = TextWrapping.Wrap };
             summary.SetResourceReference(ForegroundProperty, "MutedBrush");
             profile.Children.Add(summary);
             var row = new Button { Content = profile, HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 3, 0, 3), Padding = new Thickness(9) };
+            System.Windows.Automation.AutomationProperties.SetName(row, "Профиль " + name);
             if (name == editingProfile)
-                row.SetResourceReference(BorderBrushProperty, "AccentBrush");
+                row.BorderBrush = (Brush)new BrushConverter().ConvertFromString("#77B6E9")!;
+            else
+            {
+                row.BorderBrush = Brushes.Transparent;
+                row.Background = Brushes.Transparent;
+            }
             row.Click += (_, _) => { editingProfile = name; Rebuild(); };
             var actions = new ContextMenu();
             foreach (var (label, action) in new (string, Action)[]
@@ -101,10 +123,23 @@ public sealed partial class ConfigurationFormView
         var nameHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
         if (editingProfile is { } selected)
         {
-            var makeDefault = new Button { Content = selected == defaultProfile ? "★ По умолчанию" : "Сделать по умолчанию", IsEnabled = selected != defaultProfile };
-            makeDefault.Click += (_, _) => Apply(() => form.SetValue(["default_profile"], JsonValue.Create(selected)), true);
-            DockPanel.SetDock(makeDefault, Dock.Right);
-            nameHeader.Children.Add(makeDefault);
+            FrameworkElement defaultAction;
+            if (selected == defaultProfile)
+            {
+                var current = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
+                current.SetResourceReference(ForegroundProperty, "MutedBrush");
+                current.Inlines.Add(DefaultStar());
+                current.Inlines.Add(new Run("По умолчанию"));
+                defaultAction = current;
+            }
+            else
+            {
+                var makeDefault = new Button { Content = "Сделать по умолчанию" };
+                makeDefault.Click += (_, _) => Apply(() => form.SetValue(["default_profile"], JsonValue.Create(selected)), true);
+                defaultAction = makeDefault;
+            }
+            DockPanel.SetDock(defaultAction, Dock.Right);
+            nameHeader.Children.Add(defaultAction);
         }
         nameHeader.Children.Add(new TextBlock { Text = editingProfile is null ? "Подключение проекта" : $"Профиль {editingProfile}", FontSize = 16, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
         fields.Children.Add(nameHeader);
@@ -190,6 +225,46 @@ public sealed partial class ConfigurationFormView
         return row;
     }
 
+    private static Run DefaultStar()
+    {
+        var star = new Run("★  ");
+        star.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
+        return star;
+    }
+
+    private static FrameworkElement ProjectFieldIcon(string name)
+    {
+        var geometry = name switch
+        {
+            "chevron" => "M 3,6 L 8,11 13,6",
+            "settings" => "M 8,14 L 2,14 2,2 8,2 11,5 11,7 M 8,2 L 8,5 11,5 M 8,12 L 13,7 15,9 10,14 7,15 Z",
+            "eye-off" => "M 1,8 Q 8,1 15,8 Q 8,15 1,8 M 3,3 L 13,13",
+            _ => "M 1,8 Q 8,1 15,8 Q 8,15 1,8 M 8,5.5 A 2.5,2.5 0 1 1 7.99,5.5",
+        };
+        var icon = new System.Windows.Shapes.Path
+        {
+            Data = Geometry.Parse(geometry), Width = 16, Height = 16, Stretch = Stretch.None,
+            StrokeThickness = 1.4, StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+        };
+        icon.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, name == "chevron" ? "AccentBrush" : "MutedBrush");
+        return icon;
+    }
+
+    private static void StyleFieldEditor(Control editor)
+    {
+        editor.BorderThickness = new Thickness(0);
+        editor.Background = Brushes.Transparent;
+    }
+
+    private void StyleFieldAction(ButtonBase action)
+    {
+        action.Width = 34;
+        action.MinHeight = 34;
+        action.Padding = new Thickness(0);
+        action.SetResourceReference(TemplateProperty, "ProjectFieldActionTemplate");
+    }
+
     private FrameworkElement ProjectBoundInput(ProjectFieldBinding binding, string key, string label)
     {
         var profile = editingProfile ?? "";
@@ -208,7 +283,10 @@ public sealed partial class ConfigurationFormView
         {
             var password = new PasswordBox { Password = bound.Value ?? "", MinHeight = 34, ToolTip = bound.IsDefined ? null : "Не задан" };
             var plain = new TextBox { Visibility = Visibility.Collapsed, MinHeight = 34 };
-            var reveal = new ToggleButton { Content = "◉", Width = 32, ToolTip = "Показать пароль" };
+            StyleFieldEditor(password);
+            StyleFieldEditor(plain);
+            var reveal = new ToggleButton { Content = ProjectFieldIcon("eye"), ToolTip = "Показать пароль" };
+            StyleFieldAction(reveal);
             System.Windows.Automation.AutomationProperties.SetName(reveal, "Показать пароль");
             System.Windows.Automation.AutomationProperties.SetName(password, label);
             System.Windows.Automation.AutomationProperties.SetName(plain, label);
@@ -217,6 +295,9 @@ public sealed partial class ConfigurationFormView
                 if (revealedProjectPassword is { } revealed && !ReferenceEquals(revealed, reveal))
                     revealed.IsChecked = false;
                 revealedProjectPassword = reveal;
+                reveal.Content = ProjectFieldIcon("eye-off");
+                reveal.ToolTip = "Скрыть пароль";
+                System.Windows.Automation.AutomationProperties.SetName(reveal, "Скрыть пароль");
                 plain.Text = password.Password;
                 plain.Visibility = Visibility.Visible;
                 password.Visibility = Visibility.Collapsed;
@@ -224,6 +305,9 @@ public sealed partial class ConfigurationFormView
             reveal.Unchecked += (_, _) =>
             {
                 if (ReferenceEquals(revealedProjectPassword, reveal)) revealedProjectPassword = null;
+                reveal.Content = ProjectFieldIcon("eye");
+                reveal.ToolTip = "Показать пароль";
+                System.Windows.Automation.AutomationProperties.SetName(reveal, "Показать пароль");
                 password.Password = plain.Text;
                 plain.Text = "";
                 plain.Visibility = Visibility.Collapsed;
@@ -248,7 +332,8 @@ public sealed partial class ConfigurationFormView
         }
         else
         {
-            var choose = new Button { Content = "⌄", Width = 32, ToolTip = "Выбрать переменную" };
+            var choose = new Button { Content = ProjectFieldIcon("chevron"), ToolTip = "Выбрать переменную" };
+            StyleFieldAction(choose);
             System.Windows.Automation.AutomationProperties.SetName(choose, "Выбрать переменную");
             DockPanel.SetDock(choose, Dock.Right);
             input.Children.Insert(0, choose);
@@ -270,6 +355,7 @@ public sealed partial class ConfigurationFormView
                 if (menu.Items.Count > 0) menu.IsOpen = true;
             };
             var box = new TextBox { Text = bound.Value ?? "", MinHeight = 34, ToolTip = bound.IsDefined ? null : "Не задан" };
+            StyleFieldEditor(box);
             System.Windows.Automation.AutomationProperties.SetName(box, label);
             box.LostKeyboardFocus += (_, _) =>
             {
@@ -278,7 +364,7 @@ public sealed partial class ConfigurationFormView
             };
             input.Children.Add(box);
         }
-        body.Children.Add(input);
+        body.Children.Add(ProjectFieldChrome(input));
         AddProfileImpact(body, input, bound.Variable is { } linked ? binding.AffectedProfiles(linked) : []);
         return body;
     }
@@ -315,11 +401,12 @@ public sealed partial class ConfigurationFormView
         var enabled = (executor?["env"] as JsonArray)?.Any(value => value?.ToString() == variable) == true;
         var initial = enabled ? environment.ReadValue(variable) ?? Environment.GetEnvironmentVariable(variable) ?? "" : "";
         var row = new DockPanel();
-        var reference = new TextBlock { Text = "${ONEC_HASP_SERVER}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+        var reference = new TextBlock { Text = "${ONEC_HASP_SERVER}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 9, 0) };
         reference.SetResourceReference(ForegroundProperty, "MutedBrush");
         DockPanel.SetDock(reference, Dock.Right);
         row.Children.Add(reference);
         var input = new TextBox { Text = initial, MinHeight = 34 };
+        StyleFieldEditor(input);
         System.Windows.Automation.AutomationProperties.SetName(input, "HASP-сервер (необязательно)");
         input.LostKeyboardFocus += (_, _) =>
         {
@@ -342,7 +429,7 @@ public sealed partial class ConfigurationFormView
             }, true);
         };
         row.Children.Add(input);
-        body.Children.Add(row);
+        body.Children.Add(ProjectFieldChrome(row));
         if (Documents is { } current)
             AddProfileImpact(body, row, new ProjectFieldBinding(current, environment).AffectedProfiles(variable));
         return body;
@@ -402,5 +489,20 @@ public sealed partial class ConfigurationFormView
         return body;
     }
 
-    private static Separator ProjectDivider() => new() { Margin = new Thickness(0, 5, 0, 10) };
+    private static Border ProjectDivider()
+    {
+        var divider = new Border { Height = 1, Margin = new Thickness(0, 5, 0, 10) };
+        divider.SetResourceReference(BackgroundProperty, "BorderBrush");
+        return divider;
+    }
+
+    private static Border ProjectFieldChrome(FrameworkElement input)
+    {
+        var chrome = new Border { Child = input, CornerRadius = new CornerRadius(5), BorderThickness = new Thickness(1) };
+        chrome.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+        chrome.SetResourceReference(Border.BackgroundProperty, "RaisedBrush");
+        input.IsKeyboardFocusWithinChanged += (_, args) =>
+            chrome.SetResourceReference(Border.BorderBrushProperty, args.NewValue is true ? "AccentBrush" : "BorderBrush");
+        return chrome;
+    }
 }

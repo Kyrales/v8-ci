@@ -343,14 +343,47 @@ public sealed class PipelineDesignerViewTests
                 Assert.DoesNotContain(new PipelineDraft(form, "ci").Steps, step => step.Kind == "v8.test.va");
                 Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "↷")));
                 Assert.Equal("syntax", new PipelineDraft(form, "ci").Predecessor(stream.Id));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "v8.test.va")));
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "↓ После YAxUnit")));
+                var secondBlock = new PipelineDraft(form, "ci").Steps.Single(step => step.Kind == "v8.test.va" && step.Id != stream.Id).Block!;
+                view.SelectStage(secondBlock);
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "+ Добавить поток")));
+                var secondStreams = new PipelineDraft(form, "ci").Steps.Where(step => step.Block == secondBlock).ToArray();
+                Assert.Equal(2, secondStreams.Length);
+                var configured = new PipelineDraft(form, "ci");
+                configured.SetSetting(secondStreams[0].Id, "tag", System.Text.Json.Nodes.JsonValue.Create("Продажи"));
+                configured.SetDatabase(secondStreams[0].Id, "otus_va_sales");
+                configured.SetSetting(secondStreams[1].Id, "tag", System.Text.Json.Nodes.JsonValue.Create("Закупки"));
+                configured.SetDatabase(secondStreams[1].Id, "otus_va_buy");
+                view.SelectStage(secondBlock);
+                Assert.Contains(Descendants(view).OfType<ComboBox>(), combo => Equals(combo.SelectedValue, "unit"));
+                Assert.Contains(Descendants(view).OfType<TextBox>(), input =>
+                    System.Windows.Automation.AutomationProperties.GetName(input) == "VA 2 · Включить теги");
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                view.Background = (Brush)view.FindResource("SurfaceBrush");
+                view.Foreground = (Brush)view.FindResource("TextBrush");
+                view.FontFamily = new FontFamily("Segoe UI");
+                view.FontSize = 14;
+                var viewbox = Descendants(view).OfType<Viewbox>().Single();
+                var drawing = Assert.IsType<Canvas>(viewbox.Child);
+                var baseline = 0d;
+                foreach (var width in new[] { 840, 1170, 1920 })
+                {
+                    view.Measure(new(width, double.PositiveInfinity));
+                    view.Arrange(new(0, 0, width, view.DesiredSize.Height));
+                    view.UpdateLayout();
+                    var renderedWidth = drawing.TransformToAncestor(view).TransformBounds(new Rect(drawing.RenderSize)).Width;
+                    if (width == 1170) baseline = renderedWidth;
+                    if (width == 1920) Assert.True(renderedWidth > baseline * 1.4);
+                    if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } folder)
+                    {
+                        foreach (var scale in new[] { 1d, 1.25, 1.5 })
+                            RunDesignReviewTests.Capture(view, folder, $"pipeline-{width}", width, scale);
+                    }
+                }
                 if (Environment.GetEnvironmentVariable("V8CI_TEST_PIPELINE_RENDER") is { } output)
                 {
-                    view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
-                    view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
-                    view.Background = (Brush)view.FindResource("SurfaceBrush");
-                    view.Foreground = (Brush)view.FindResource("TextBrush");
-                    view.FontFamily = new FontFamily("Segoe UI");
-                    view.FontSize = 14;
                     view.SelectStage(stream.Block!);
                     view.Measure(new Size(1170, 1000));
                     view.Arrange(new Rect(0, 0, 1170, 1000));
@@ -362,6 +395,26 @@ public sealed class PipelineDesignerViewTests
                     using var file = File.Create(output);
                     encoder.Save(file);
                 }
+                var window = new Window { Content = view, Width = 1170, Height = 940,
+                    Left = -10000, Top = -10000, ShowInTaskbar = false };
+                try
+                {
+                    window.Show();
+                    view.SelectStage(secondBlock);
+                    Pump();
+                    TextBox Input(string caption) => Descendants(view).OfType<TextBox>().Single(input =>
+                        System.Windows.Automation.AutomationProperties.GetName(input) == caption);
+                    var tags = Input("VA 1 · Включить теги");
+                    Assert.True(tags.Focus());
+                    tags.Text = "Продажи и склад";
+                    Assert.True(tags.MoveFocus(new System.Windows.Input.TraversalRequest(System.Windows.Input.FocusNavigationDirection.Next)));
+                    Pump();
+                    Assert.Equal("Продажи и склад", new PipelineDraft(form, "ci").ReadSetting(secondStreams[0].Id, "tag")?.ToString());
+                    Assert.True(Input("VA 1 · Исключить теги").IsKeyboardFocused);
+                }
+                finally { window.Close(); }
+
+                void Pump() => view.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             });
         }
         finally { Directory.Delete(root, true); }

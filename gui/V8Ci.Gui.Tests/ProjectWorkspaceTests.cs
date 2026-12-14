@@ -3,6 +3,8 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Media;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Projects;
 using V8Ci.Gui.Security;
@@ -30,7 +32,7 @@ public sealed class ProjectWorkspaceTests
             {
                 var view = new ConfigurationFormView { Section = "Проект", EnvironmentSettings = workspace, Documents = documents };
                 var server = Descendants(view).OfType<Button>().Single(control =>
-                    control.Content is StackPanel content && content.Children.OfType<TextBlock>().Any(label => label.Text == "server"));
+                    AutomationProperties.GetName(control) == "Профиль server");
                 server.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 Assert.Equal(original, documents.Get(documents.ConfigurationPath).Draft);
                 Assert.Equal("test-server", Descendants(view).OfType<TextBox>()
@@ -48,6 +50,29 @@ public sealed class ProjectWorkspaceTests
                 var makeDefault = Descendants(view).OfType<Button>().Single(control => Equals(control.Content, "Сделать по умолчанию"));
                 makeDefault.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 Assert.Equal("server", documents.ReadYamlScalar(documents.ConfigurationPath, ["default_profile"]));
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                view.Background = (Brush)view.FindResource("SurfaceBrush");
+                view.Foreground = (Brush)view.FindResource("TextBrush");
+                view.FontFamily = new FontFamily("Segoe UI");
+                view.FontSize = 13;
+                var stars = Descendants(view).OfType<Run>().Where(run => run.Text.StartsWith("★")).ToArray();
+                Assert.Equal(3, stars.Length);
+                Assert.All(stars, star => Assert.Same(view.FindResource("AccentBrush"), star.Foreground));
+                Assert.All(Descendants(view).OfType<ButtonBase>().Where(button =>
+                    AutomationProperties.GetName(button) is "Показать пароль" or "Выбрать переменную"),
+                    button => Assert.IsType<System.Windows.Shapes.Path>(button.Content));
+                if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
+                {
+                    foreach (var width in new[] { 840, 1120, 1920 })
+                    {
+                        view.Measure(new(width, double.PositiveInfinity));
+                        view.Arrange(new(0, 0, width, view.DesiredSize.Height));
+                        view.UpdateLayout();
+                        foreach (var scale in new[] { 1d, 1.25, 1.5 })
+                            RunDesignReviewTests.Capture(view, output, $"project-{width}", width, scale);
+                    }
+                }
                 var model = new ProjectFieldBinding(documents, workspace);
                 model.Bind("server", "password", "ONEC_HASP_SERVER");
                 workspace.Set("ONEC_HASP_SERVER", EnvValueKind.Value, "hasp-secret");

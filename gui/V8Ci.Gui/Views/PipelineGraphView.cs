@@ -53,6 +53,7 @@ public sealed class PipelineGraphView : UserControl
     public bool ExpandedVa { get; private set; }
     private const double CardHeight = 74, RowPitch = 99;
     private readonly Canvas canvas = new();
+    private readonly Viewbox fittedGraph = new() { Stretch = Stretch.Uniform, StretchDirection = StretchDirection.UpOnly };
     private readonly Dictionary<string, Point> positions = new(StringComparer.Ordinal);
     private readonly ScrollViewer scroll;
     private readonly Dictionary<string, Button> buttons = new(StringComparer.Ordinal);
@@ -64,7 +65,12 @@ public sealed class PipelineGraphView : UserControl
     public PipelineGraphView()
     {
         Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/PipelineIcons.xaml", UriKind.Relative) });
-        scroll = new() { Content = canvas, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 520 };
+        fittedGraph.Child = canvas;
+        scroll = new() { Content = fittedGraph, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        scroll.ScrollChanged += (_, args) =>
+        {
+            if (args.ViewportWidthChange != 0) FitWidth();
+        };
         Content = new Border { Child = scroll, CornerRadius = new(8), BorderThickness = new(1), Padding = new(4) };
         ((Border)Content).Background = RunAppearance.GridBackground();
         ((Border)Content).SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
@@ -73,6 +79,7 @@ public sealed class PipelineGraphView : UserControl
         Unloaded += (_, _) => { clock.Stop(); Unsubscribe(); };
         Loaded += (_, _) => { Refresh(); clock.Start(); };
     }
+    private void FitWidth() => fittedGraph.Width = Math.Max(canvas.Width, scroll.ViewportWidth);
     private static void InputsChanged(DependencyObject source, DependencyPropertyChangedEventArgs args) => ((PipelineGraphView)source).Refresh();
     private void Unsubscribe()
     {
@@ -143,6 +150,7 @@ public sealed class PipelineGraphView : UserControl
         canvas.Width = Math.Max(0, left - 20);
         canvas.Height = model.Nodes.Select(node => positions[node.Id].Y + CardHeight + 16 +
             (planned.Any(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id)) ? 20 : 0)).DefaultIfEmpty(0).Max();
+        FitWidth();
         foreach (var edge in model.Edges)
         {
             var source = positions[edge.SourceId]; var target = positions[edge.TargetId];
@@ -210,11 +218,16 @@ public sealed class PipelineGraphView : UserControl
                 var expanded = expandedBarriers.Contains(barrier.Id);
                 var expand = new Button { Content = expanded ? "Свернуть группы" : "Показать группы", FontSize = 11, Padding = new(2), Height = 22, Width = CardWidth(node), Background = RunAppearance.Header, Tag = "toggle-va" };
                 AutomationProperties.SetName(expand, "Группы Vanessa Automation");
+                AutomationProperties.SetAutomationId(expand, "groups-" + barrier.Id);
                 expand.Click += (_, _) =>
                 {
+                    var restoreFocus = expand.IsKeyboardFocused;
                     if (!expandedBarriers.Add(barrier.Id)) expandedBarriers.Remove(barrier.Id);
                     ExpandedVa = expandedBarriers.Count > 0;
                     Refresh();
+                    if (restoreFocus)
+                        canvas.Children.OfType<Button>().FirstOrDefault(candidate =>
+                            AutomationProperties.GetAutomationId(candidate) == "groups-" + barrier.Id)?.Focus();
                 };
                 Canvas.SetLeft(expand, point.X); Canvas.SetTop(expand, point.Y + CardHeight - 2);
                 canvas.Children.Add(expand);
