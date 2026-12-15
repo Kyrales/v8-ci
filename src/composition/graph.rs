@@ -512,6 +512,7 @@ mod tests {
                 &context,
                 "graph".into(),
                 &mut store,
+                &resumed_plan,
             )
             .unwrap();
             serial.enable_graph();

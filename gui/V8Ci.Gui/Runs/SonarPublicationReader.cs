@@ -34,7 +34,8 @@ public sealed class SonarPublicationReader
             var value = parsed.RootElement;
             if (value.GetProperty("status").GetString() == "failed") return new(true, null, "Ошибка отправки отчёта в SonarQube");
             if (value.GetProperty("status").GetString() != "submitted") throw new JsonException();
-            var stage = run.Stages.SingleOrDefault(item => item.Id == "sonar.scan");
+            var stageId = run.Plan.SingleOrDefault(item => item.Kind == "sonar.scan")?.Id ?? "sonar.scan";
+            var stage = run.Stages.SingleOrDefault(item => item.Id == stageId);
             var attempt = value.GetProperty("attempt").GetInt32();
             if (run.IsStale || stage?.State != "succeeded" || attempt <= 0 || stage.Attempts.LastOrDefault()?.Number != attempt)
                 return new(true, null, "SonarQube: отправка не подтверждена");

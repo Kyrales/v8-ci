@@ -14,6 +14,25 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ServerDirectRunEnvFileTests
 {
+    [Fact]
+    public void ExpandedStageSelectionKeepsEnvironmentForSelectedIds()
+    {
+        var config = System.Text.Json.Nodes.JsonNode.Parse("""
+            {
+                "prepare": {"after": [{"env": ["AFTER_PREPARE"]}]},
+                "pipelines": {"ci": {"steps": [
+                    {"id": "prep", "step": "v8.prepare"},
+                    {"id": "hook", "step": "exec", "env": ["SELECTED_ENV"]},
+                    {"id": "other", "step": "exec", "env": ["UNSELECTED_ENV"]}
+                ]}}
+            }
+            """)!.AsObject();
+        var names = ServerDirectRun.CollectUsedEnvironmentNames(config, new(), "ci", ["prep", "hook"]);
+        Assert.Contains("AFTER_PREPARE", names);
+        Assert.Contains("SELECTED_ENV", names);
+        Assert.DoesNotContain("UNSELECTED_ENV", names);
+    }
+
     [Theory]
     [InlineData(false, null)]
     [InlineData(true, "")]

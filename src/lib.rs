@@ -1152,7 +1152,11 @@ pub(crate) fn resolve_release_extensions(
     plan: &domain::Plan,
     executor: Option<&ExecutorContext<'_>>,
 ) -> Result<Option<Vec<String>>, AppError> {
-    let Some(node) = plan.node(&domain::StepId::new("v8.make.cfe")) else {
+    let Some(node) = plan
+        .nodes()
+        .iter()
+        .find(|node| node.payload().built_in_kind() == Some(config::StepKind::MakeCfe))
+    else {
         return Ok(None);
     };
     let layout = match executor {
@@ -1280,6 +1284,7 @@ async fn execute_managed_prefix(
             &executor_context,
             run_id.clone(),
             store,
+            plan,
         )
     } else {
         composition::PipelineStepExecutor::new(config, &executor_context, run_id.clone())
@@ -1364,7 +1369,7 @@ async fn continue_pipeline(
         };
         progress.emit(ProgressLevel::Info, "Cleanup: managed run located");
         verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
-        let (mut store, _plan, snapshot) = RunStore::open_managed(
+        let (mut store, plan, snapshot) = RunStore::open_managed(
             policy.continuation(),
             &locator,
             &identity,
@@ -1372,6 +1377,13 @@ async fn continue_pipeline(
             config::RedactionSet::default(),
         )
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        let cleanup = plan
+            .nodes()
+            .iter()
+            .find(|node| node.payload().built_in_kind() == Some(config::StepKind::Cleanup))
+            .ok_or_else(|| AppError::Config("В сохранённом плане отсутствует этап очистки".into()))?
+            .id()
+            .clone();
         emit_selection_banner(
             snapshot.selected_profile.as_deref(),
             Some(&snapshot.selected_pipeline),
@@ -1380,6 +1392,7 @@ async fn continue_pipeline(
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         reconcile_cleanup_external_state(
             &mut store,
+            &plan,
             &snapshot,
             policy,
             &context,
@@ -1388,7 +1401,6 @@ async fn continue_pipeline(
         )
         .await?;
         progress.emit(ProgressLevel::Info, "Cleanup: external state reconciled");
-        let cleanup = domain::StepId::new(config::StepKind::Cleanup.identity());
         store
             .transition(&cleanup, domain::StepState::Ready)
             .and_then(|_| store.transition(&cleanup, domain::StepState::Running))
@@ -1604,7 +1616,7 @@ async fn continue_pipeline(
     }
 
     let states = store.state_snapshot();
-    plan.validate_continuation_delta(&prefix, &continuation_completions(&states))
+    plan.validate_continuation_delta(&prefix, &continuation_completions(&plan, &states))
         .map_err(|error| AppError::Config(error.to_string()))?;
     if matches!(
         claim.action,
@@ -1766,12 +1778,14 @@ fn adapt_segment_exit(
 }
 
 fn continuation_completions(
+    plan: &domain::Plan,
     states: &std::collections::BTreeMap<domain::StepId, domain::StepState>,
 ) -> Vec<domain::Completion> {
     states
         .iter()
         .filter_map(|(id, state)| match state {
-            domain::StepState::Succeeded if matches!(id.as_str(), "v8.make.cf" | "v8.make.cfe") => {
+            domain::StepState::Succeeded if plan.node(id).and_then(|node| node.payload().built_in_kind())
+                .is_some_and(config::StepKind::is_release_builder) => {
                 Some(domain::Completion::artifact_succeeded(id.clone()))
             }
             domain::StepState::Succeeded => Some(domain::Completion::succeeded(id.clone())),
@@ -2086,7 +2100,7 @@ async fn cleanup_managed_run(
     let (locator, identity, context) =
         RunStore::locate_manual_cleanup(policy.continuation(), run_id, root_id)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    let (mut store, _plan, snapshot) = RunStore::open_managed(
+    let (mut store, plan, snapshot) = RunStore::open_managed(
         policy.continuation(),
         &locator,
         &identity,
@@ -2099,6 +2113,7 @@ async fn cleanup_managed_run(
     reconcile_sonar_cleanup(&store).await?;
     reconcile_cleanup_external_state(
         &mut store,
+        &plan,
         &snapshot,
         policy,
         &context,
@@ -2282,6 +2297,7 @@ fn merge_clean_reports(target: &mut CleanReport, source: CleanReport) {
 
 async fn reconcile_cleanup_external_state(
     store: &mut RunStore,
+    plan: &domain::Plan,
     snapshot: &config::CanonicalConfigSnapshot,
     policy: &HostPolicy,
     context: &ci_context::CiContext,
@@ -2368,6 +2384,7 @@ async fn reconcile_cleanup_external_state(
     )
     .await
     .map_err(executor_bootstrap_error)?;
+    let config = config.for_plan(plan);
     let mut pipeline = composition::PipelineStepExecutor::new(&config, &executor, run_id)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     pipeline

@@ -151,6 +151,8 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
     {
         if (profile.Length == 0)
         {
+            if (path[0] == "infobase" && form.ReadValue(["infobase"]) is null)
+                form.SetValue(["infobase"], new JsonObject { ["type"] = "file" });
             form.SetValue(path, JsonValue.Create(value));
             return;
         }

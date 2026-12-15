@@ -817,6 +817,15 @@ impl Plan {
             .ok_or_else(|| PlannerError::UnknownTarget {
                 target: target.clone(),
             })?;
+        let boundary = if self.execution.expanded && matches!(boundary.payload(), StepPayload::VaBarrier) {
+            boundary.dependencies().iter()
+                .flat_map(Dependency::referenced_ids)
+                .filter_map(|id| self.node(id))
+                .min_by_key(|node| node.ordinal())
+                .unwrap_or(boundary)
+        } else {
+            boundary
+        };
         let nodes = self
             .nodes
             .iter()

@@ -14,6 +14,53 @@ namespace V8Ci.Gui.Tests;
 public sealed class ProjectWorkspaceTests
 {
     [Fact]
+    public async Task SharedConnectionEditsRootSettingsWhileProfilesStillInheritThem()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-project-shared-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, """
+                version: 2
+                default_profile: first
+                infobase: {type: server, server: original}
+                profiles: {first: {}, second: {}}
+                pipelines: {}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var environment = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "settings"), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var view = new ConfigurationFormView { Section = "Проект", EnvironmentSettings = environment, Documents = documents };
+                void Select(string label) => Descendants(view).OfType<Button>()
+                    .Single(button => AutomationProperties.GetName(button) == label)
+                    .RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                TextBox Server() => Descendants(view).OfType<TextBox>()
+                    .Single(box => AutomationProperties.GetName(box) == "Сервер 1С");
+
+                Assert.Equal("first", view.EditingProfile);
+                Select("Подключение проекта");
+                Assert.Null(view.EditingProfile);
+                var input = Server();
+                input.Text = "updated";
+                input.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(
+                    System.Windows.Input.Keyboard.PrimaryDevice, 0, input, null)
+                    { RoutedEvent = System.Windows.Input.Keyboard.LostKeyboardFocusEvent });
+                Assert.Null(view.EditingProfile);
+                Assert.Equal("updated", documents.ReadYamlScalar(path, ["infobase", "server"]));
+                foreach (var profile in new[] { "first", "second" })
+                {
+                    Select("Профиль " + profile);
+                    Assert.Equal("updated", Server().Text);
+                    Assert.Null(new ConfigurationForm(documents, path, "orchestrator").ReadValue(["profiles", profile, "infobase"]));
+                }
+                Assert.Equal("first", documents.ReadYamlScalar(path, ["default_profile"]));
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task ProfileSelectionUsesSeparateDefaultActionAndOnlyRevealsOnePassword()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8ci-project-" + Guid.NewGuid());

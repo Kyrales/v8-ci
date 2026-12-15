@@ -299,12 +299,15 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         executor: &'executor ExecutorContext<'context>,
         run_id: String,
         store: &mut RunStore,
+        plan: &crate::domain::Plan,
     ) -> Result<Self, CompositionError> {
         let mut value = Self::new(config, executor, run_id)?;
         value.test_artifacts = restored_store_test_artifacts(store);
-        if store.state_snapshot().get(&StepId::new("v8.make.cf"))
-            == Some(&crate::domain::StepState::Succeeded)
-        {
+        let states = store.state_snapshot();
+        if plan.nodes().iter().any(|node| {
+            node.payload().built_in_kind() == Some(StepKind::MakeCf)
+                && states.get(node.id()) == Some(&crate::domain::StepState::Succeeded)
+        }) {
             let naming = resolve_cf_naming_context(
                 store,
                 &config.project,
@@ -1739,6 +1742,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
     async fn notify(
         &mut self,
         store: &mut RunStore,
+        stage_id: &StepId,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let Some(config) = &self.config.telegram else {
@@ -1803,7 +1807,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .collect(),
             cf: self.cf_artifact.clone(),
         };
-        let logs = match store.completed_stage_logs_before(&StepId::new("notify.send")) {
+        let logs = match store.completed_stage_logs_before(stage_id) {
             Ok(logs) => logs,
             Err(error) => return infra(&self.config.redactions, "notification.logs", error),
         };
@@ -2306,7 +2310,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     .await
                 }
                 StepKind::ReleasePublish => self.release(store, node, cancellation).await,
-                StepKind::NotifySend => self.notify(store, cancellation).await,
+                StepKind::NotifySend => self.notify(store, node.id(), cancellation).await,
                 StepKind::Cleanup => self.cleanup(store).await,
             },
         };

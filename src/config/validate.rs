@@ -208,13 +208,21 @@ fn resolve_config_with_scope(
         })
     });
     let uses_executor = uses_infobase
-        || scope.as_ref().is_some_and(|scope| {
-            scope
-                .selection
-                .ids
-                .iter()
-                .any(|id| id.as_str().starts_with("exec."))
-        });
+        || scope.as_ref().map_or_else(
+            || {
+                raw.pipelines
+                    .iter()
+                    .filter(|(name, _)| selected_pipeline.is_none_or(|selected| selected == name.as_str()))
+                    .flat_map(|(_, definition)| definition.steps.iter())
+                    .any(|step| matches!(step, RawStepSpec::Extended(spec) if spec.step == "exec"))
+            },
+            |scope| {
+                scope.catalog.nodes.iter().any(|node| {
+                    node.step == crate::domain::StageDescriptor::Exec
+                        && scope.selection.ids.contains(&node.id)
+                })
+            },
+        );
 
     let mut redactions = RedactionSet::default();
     let executor = resolve_executor(

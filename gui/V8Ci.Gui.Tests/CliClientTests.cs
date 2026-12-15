@@ -142,6 +142,29 @@ public sealed class CliClientTests
         });
     }
     [Fact]
+    public async Task ExpandedServerScopeLocksSelectedExplicitBasesWithoutLegacyAssignments()
+    {
+        await WithProject((project, documents) =>
+        {
+            documents.SetDraft(documents.ConfigurationPath, """
+                version: 2
+                infobase: {type: server, server: host, dbms: {server: dbms}}
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare, database: prepare_db}
+                      - {id: check, step: v8.syntax, database: check_db}
+                      - {id: unit, step: v8.test.yaxunit, database: unit_db}
+                """);
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new(null, "ci", false), OnlyStageIds: ["prep", "check"]), new Dictionary<string, string>());
+            Assert.Equal(2, snapshot.ResourceKeys.Count(key => key.StartsWith("server-db|", StringComparison.Ordinal)));
+            Assert.Equal(2, snapshot.ResourceKeys.Count(key => key.StartsWith("dbms-db|", StringComparison.Ordinal)));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
     public async Task ExactSelectorIsCanonicalAndCatalogDoesNotResolveDockerImage()
     {
         await WithProject((project, documents) =>

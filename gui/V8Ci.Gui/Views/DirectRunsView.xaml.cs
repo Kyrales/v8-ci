@@ -326,7 +326,7 @@ public partial class DirectRunsView : UserControl
             }
             var submission=await client!.StartAsync(new(project.Project.RepositoryPath,project.ConfigurationPath,pipeline,profile,stageIds,values,image.Reference)
                 { ExpectedImageId=image.Id, ProjectKey=LocalProjectKey.From(project), ExpectedConfigurationHash=expectedHash,
-                  ResolveAllureProjectIdFallback = () => environment.ResolveAllureProjectIdFallback(values, stageIds) },
+                  ResolveAllureProjectIdFallback = () => environment.ResolveAllureProjectIdFallback(values) },
                 connected.Connection,progress,ensureAutoCleanup:true,
                 confirmSharedLockRepair:(plan,ct)=>ConfirmSharedLockRepairAsync(
                     connected,project,version,plan,ct,()=>repairCancelled=true));

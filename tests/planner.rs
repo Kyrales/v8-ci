@@ -423,6 +423,31 @@ report:
 }
 
 #[test]
+fn expanded_exec_subset_requires_its_configured_executor() {
+    let yaml = r#"
+version: 2
+default_pipeline: ci
+executor: {type: docker, image: ci:stable}
+pipelines:
+  ci:
+    steps:
+      - {id: prep, step: v8.prepare}
+      - {id: check, step: exec, command: tools/check}
+"#;
+    let structure = selection_structure(yaml).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let config = v8_ci::config::resolve_config_for_selection(
+        serde_yaml::from_str(yaml).unwrap(),
+        Selection::default(),
+        &catalog,
+        &only(&["check"]),
+        &HostPolicy::deny_all(),
+    )
+    .unwrap();
+    assert!(matches!(config.executor, v8_ci::config::ExecutorConfig::Docker(_)));
+}
+
+#[test]
 fn cleanup_only_does_not_require_infobase_or_executor_credentials() {
     let yaml = "version: 2\ndefault_pipeline: ci\nexecutor: {type: docker, image: '${UNAVAILABLE}'}\npipelines:\n  ci: [v8.prepare, v8.syntax, v8.cleanup]\n";
     let structure = selection_structure(yaml).unwrap();
@@ -1730,6 +1755,8 @@ fn expanded_executable_plan_keeps_catalog_ids() {
     assert!(plan.node(&StepId::new("v8.test.va.barrier.business")).is_some());
     assert_eq!(plan.prefix_through(&StepId::new("v8.cleanup")).unwrap().target.as_str(), "cleanup");
     assert_eq!(plan.prefix_through(&StepId::new("basic")).unwrap().target.as_str(), "v8.test.va.barrier.basic");
+    let before_basic = plan.prefix_before(&id("basic")).unwrap();
+    assert!(!before_basic.nodes.iter().any(|node| node.id() == &id("smoke")));
     assert!(matches!(plan.prefix_through(&StepId::new("v8.test.va")), Err(PlannerError::UnknownTarget { .. })));
     assert!(plan.prefix_through(&StepId::new("smoke")).is_err());
     let catalog = Planner::catalog_for_plan(&plan);

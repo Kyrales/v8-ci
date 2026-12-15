@@ -1848,10 +1848,19 @@ impl RunStore {
         }
         self.registered_artifact_path(relative)?;
         let result: crate::steps::sonar::SonarResult = read_json(&self.dir, Path::new(relative))?;
-        if result.submission().is_some()
-            && self.record.states.get("sonar.scan") != Some(&StepState::Succeeded)
-        {
-            return Ok(None);
+        if result.submission().is_some() {
+            let succeeded = if self.record.plan_written {
+                let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
+                plan.nodes.iter().any(|node| {
+                    node.step.as_ref().and_then(|step| step.kind) == Some(crate::config::StepKind::SonarScan)
+                        && self.record.states.get(node.id.as_str()) == Some(&StepState::Succeeded)
+                })
+            } else {
+                self.record.states.get("sonar.scan") == Some(&StepState::Succeeded)
+            };
+            if !succeeded {
+                return Ok(None);
+            }
         }
         Ok(Some(result))
     }

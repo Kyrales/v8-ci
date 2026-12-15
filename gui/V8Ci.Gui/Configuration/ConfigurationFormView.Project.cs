@@ -31,9 +31,10 @@ public sealed partial class ConfigurationFormView
         if (profileDocument != form.Document.Path)
         {
             profileDocument = form.Document.Path;
-            editingProfile = defaultProfile;
+            editingProfile = defaultProfile is not null && names.Contains(defaultProfile)
+                ? defaultProfile : names.FirstOrDefault();
         }
-        if (editingProfile is null || !names.Contains(editingProfile))
+        if (editingProfile is not null && !names.Contains(editingProfile))
             editingProfile = names.FirstOrDefault();
 
         var title = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
@@ -64,6 +65,22 @@ public sealed partial class ConfigurationFormView
         workspace.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var list = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
         AddHeading(list, "Профили");
+        if (names.Length != 0)
+        {
+            var common = new Button
+            {
+                Content = new TextBlock { Text = "Подключение проекта", TextWrapping = TextWrapping.Wrap },
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Margin = new Thickness(0, 3, 0, 3),
+                Padding = new Thickness(9)
+            };
+            System.Windows.Automation.AutomationProperties.SetName(common, "Подключение проекта");
+            common.BorderBrush = editingProfile is null
+                ? (Brush)new BrushConverter().ConvertFromString("#77B6E9")! : Brushes.Transparent;
+            if (editingProfile is not null) common.Background = Brushes.Transparent;
+            common.Click += (_, _) => { editingProfile = null; Rebuild(); };
+            list.Children.Add(common);
+        }
         foreach (var name in names)
         {
             var profile = new StackPanel();
@@ -92,13 +109,13 @@ public sealed partial class ConfigurationFormView
             var actions = new ContextMenu();
             foreach (var (label, action) in new (string, Action)[]
             {
-                ("Копировать…", () => ProfileNameDialog(form, true, false)),
-                ("Переименовать…", () => ProfileNameDialog(form, false, true)),
-                ("Удалить…", () => DeleteProfile(form)),
+                ("Копировать…", () => ProfileNameDialog(form, true, false, name)),
+                ("Переименовать…", () => ProfileNameDialog(form, false, true, name)),
+                ("Удалить…", () => DeleteProfile(form, name)),
             })
             {
                 var item = new MenuItem { Header = label };
-                item.Click += (_, _) => { editingProfile = name; action(); };
+                item.Click += (_, _) => action();
                 actions.Items.Add(item);
             }
             row.ContextMenu = actions;
@@ -446,7 +463,12 @@ public sealed partial class ConfigurationFormView
 
     private string[] EnsureProfileObject(ConfigurationForm form, string root)
     {
-        if (editingProfile is null) return [root];
+        if (editingProfile is null)
+        {
+            if (root == "infobase" && form.ReadValue([root]) is null)
+                form.SetValue([root], new JsonObject { ["type"] = "file" });
+            return [root];
+        }
         string[] keys = ["profiles", editingProfile, root];
         if (form.ReadValue(keys) is null && form.ReadValue([root]) is JsonObject inherited)
             form.SetValue(keys, inherited);
