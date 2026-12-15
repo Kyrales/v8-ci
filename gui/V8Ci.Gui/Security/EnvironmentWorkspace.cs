@@ -49,6 +49,8 @@ public sealed class EnvironmentWorkspace
     public EnvironmentSource Source => ReadStored().Source;
     public string? PlainPath => ReadStored().PlainPath;
     public string ProtectedPath => protectedDocument.Path;
+    internal EnvironmentWorkspace ForDraft(DocumentSet draft) =>
+        new(draft, draft.Get(ProtectedPath), defaultPlainPath is not null);
     public IReadOnlyList<string> DeclaredNames => ReadStored().DeclaredNames;
     public IReadOnlyList<string> PlaintextChangesRequiringConsent => documents.Documents.Where(file => file.Role == DocumentRole.Environment && file.IsDirty &&
         !ReadStored().PlaintextAcceptedPaths.Contains(file.Path, StringComparer.OrdinalIgnoreCase)).Select(file => file.Path).ToArray();

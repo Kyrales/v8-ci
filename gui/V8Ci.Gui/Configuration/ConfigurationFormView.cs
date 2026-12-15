@@ -83,6 +83,7 @@ public sealed partial class ConfigurationFormView : UserControl
             pipelineDesigner ??= new PipelineDesigner();
             pipelineDesigner.RunContext = RunContext;
             pipelineDesigner.PathPicker = PathPicker;
+            pipelineDesigner.EnvironmentSettings = EnvironmentSettings ?? RunContext?.EnvironmentSettings;
             if (pipelineDesigner.Parent is Panel old) old.Children.Remove(pipelineDesigner);
             pipelineDesigner.Open(new ConfigurationForm(Documents, document.Path, "orchestrator"));
             panel.Children.Add(pipelineDesigner);

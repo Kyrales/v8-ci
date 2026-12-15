@@ -9,6 +9,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     public const string JoinTarget = "@join";
     internal const string ResultStart = "@result";
     internal const string BranchBefore = "@branch:";
+    internal const string CloneRoot = "@clone";
     private readonly string[] path = ["pipelines", name];
     private readonly Stack<JsonNode?> undo = new();
     private readonly Stack<JsonNode?> redo = new();
@@ -23,7 +24,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
           {"id":"vanessa-stream","step":"v8.test.va","block":"vanessa","needs":["prepare"],"timeout":"15m"},
           {"id":"syntax","step":"v8.syntax","needs":["prepare"],"timeout":"20m"},
           {"id":"yaxunit","step":"v8.test.yaxunit","needs":["prepare"],"timeout":"4m"},
-          {"id":"report","step":"report.publish","needs":["vanessa","syntax","yaxunit"],"timeout":"5m"},
+          {"id":"report","step":"report.publish","needs":["vanessa","syntax","yaxunit"]},
           {"id":"cleanup","step":"v8.cleanup"}
         ]}
         """)!;
@@ -132,7 +133,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
 
     public void SetSetting(string id, string key, JsonNode? value) => Change(draft =>
     {
-        if (key is not ("timeout" or "retry" or "tag" or "untag" or "extensions" or "command" or "args" or "cwd"))
+        if (key is not ("timeout" or "retry" or "tag" or "untag" or "extensions" or "command" or "args" or "cwd" or "env"))
             throw new ArgumentException("Неизвестная настройка этапа.", nameof(key));
         var node = FindStep(draft, id);
         if (value is null) node.Remove(key);
@@ -202,7 +203,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
                 if (JsonNode.DeepEquals(oldNodes[index], newNodes[index])) continue;
                 var changed = copy[index] as JsonObject ?? new JsonObject { ["step"] = Text(newNodes[index], "step") };
                 if (copy[index] is not JsonObject) copy[index] = changed;
-                foreach (var key in new[] { "timeout", "retry", "tag", "untag", "extensions", "command", "args", "cwd" })
+                foreach (var key in new[] { "timeout", "retry", "tag", "untag", "extensions", "command", "args", "cwd", "env" })
                 {
                     if (JsonNode.DeepEquals(oldNodes[index][key], newNodes[index][key])) continue;
                     if (newNodes[index][key] is { } value) changed[key] = value.DeepClone();
@@ -318,9 +319,9 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             }
             return;
         }
-        if (after?.StartsWith(BranchBefore, StringComparison.Ordinal) == true)
+        if (after == CloneRoot || after?.StartsWith(BranchBefore, StringComparison.Ordinal) == true)
         {
-            var beforeId = after[BranchBefore.Length..];
+            var beforeId = after == CloneRoot ? "" : after[BranchBefore.Length..];
             var first = beforeId.Length == 0 ? nodes.FirstOrDefault(node => Phase(Text(node, "step")!) >= 2)
                 : nodes.FirstOrDefault(node => GroupId(node) == beforeId);
             var index = first is null ? steps.Count : steps.IndexOf(first);
@@ -328,7 +329,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             if (prepare is not null) index = Math.Max(index, steps.IndexOf(prepare) + 1);
             foreach (var item in items)
             {
-                item["needs"] = Names(prepare is null ? [] : [GroupId(prepare)]);
+                item["needs"] = Names(prepare is null || after == CloneRoot ? [] : [GroupId(prepare)]);
                 steps.Insert(index++, item);
             }
             var results = nodes.Where(node => Phase(Text(node, "step")!) == 2).ToArray();

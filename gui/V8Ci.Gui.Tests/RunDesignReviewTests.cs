@@ -134,7 +134,10 @@ public sealed class RunDesignReviewTests
                 pageContent.Children.Add(new Border { Height = 170 });
                 pageContent.Children.Add(view);
                 var page = new ScrollViewer { Content = pageContent, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-                var window = new Window { Content = page, Width = width, Height = 940,
+                // Size the WPF viewport independently of the CI desktop's window limits.
+                page.Width = width;
+                page.Height = 940;
+                var window = new Window { Content = new Canvas { Children = { page } }, Width = 800, Height = 600,
                     Left = -10000, Top = -10000, ShowInTaskbar = false };
                 try
                 {
@@ -148,8 +151,8 @@ public sealed class RunDesignReviewTests
                     Assert.True(chart.ExpandedVa);
                     foreach (var available in new[] { new Size(1024, 780), new Size(1440, 940), new Size(1707, 928), new Size(2560, 1360), new Size(1024, 780) })
                     {
-                        window.Width = available.Width;
-                        window.Height = available.Height;
+                        page.Width = available.Width;
+                        page.Height = available.Height;
                         toggle.IsChecked = available.Width < 1440 || available.Width == 2560;
                         Pump();
                         var scroll = Visuals(chart).OfType<ScrollViewer>().Single();
@@ -190,8 +193,8 @@ public sealed class RunDesignReviewTests
 
                     var logs = Assert.IsType<StackPanel>(view.FindName("RunLogs"));
                     foreach (var expander in logs.Children.OfType<Expander>()) expander.IsExpanded = false;
-                    window.Width = 1440;
-                    window.Height = 940;
+                    page.Width = 1440;
+                    page.Height = 940;
                     page.ScrollToTop();
                     Pump();
                     var graphTop = chart.TranslatePoint(new Point(), page).Y;
@@ -220,8 +223,8 @@ public sealed class RunDesignReviewTests
 
                     // Expand from the fitted compact view in a short window.
                     var cliLog = logs.Children.OfType<Expander>().ElementAt(1);
-                    window.Width = 1440;
-                    window.Height = 720;
+                    page.Width = 1440;
+                    page.Height = 720;
                     page.ScrollToTop();
                     Fit(chart);
                     Pump();
@@ -255,7 +258,7 @@ public sealed class RunDesignReviewTests
                     Fit(chart);
                     Pump();
                     Assert.InRange(graphScroll.ScrollableHeight, 0, 1);
-                    window.Width = 940;
+                    page.Width = 940;
                     Pump();
                     ZoomIn(chart);
                     ZoomIn(chart);
@@ -273,8 +276,8 @@ public sealed class RunDesignReviewTests
                     Fit(chart);
                     Toggle(chart, "Свернуть группы");
 
-                    window.Width = 2560;
-                    window.Height = 1360;
+                    page.Width = 2560;
+                    page.Height = 1360;
                     page.ScrollToTop();
                     Pump();
                     var pane = Visuals(page).OfType<ScrollContentPresenter>().First();

@@ -9,10 +9,12 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
 {
     private readonly ConfigurationForm form = new(documents, documents.ConfigurationPath, "orchestrator");
 
+    internal IEnumerable<string> ReferencedVariables =>
+        System.Text.RegularExpressions.Regex.Matches(form.Document.Draft, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+            .Select(match => match.Groups[1].Value);
+
     public IReadOnlyList<string> AvailableVariables => environment.Current.Entries.Select(entry => entry.Name)
-        .Concat(environment.DeclaredNames)
-        .Concat(System.Text.RegularExpressions.Regex.Matches(form.Document.Draft, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-            .Select(match => match.Groups[1].Value))
+        .Concat(environment.DeclaredNames).Concat(ReferencedVariables)
         .Distinct(StringComparer.OrdinalIgnoreCase)
         .Where(variable => !IsSecretVariable(variable))
         .OrderBy(variable => variable, StringComparer.OrdinalIgnoreCase)
@@ -189,7 +191,7 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
     private static bool IsNamedCollection(KeyValuePair<string, JsonNode?> pair) =>
         pair.Key is "profiles" or "pipelines" && pair.Value is JsonObject;
 
-    private static string? Reference(string? value)
+    internal static string? Reference(string? value)
     {
         if (value is not { Length: > 3 } || !value.StartsWith("${", StringComparison.Ordinal) || value[^1] != '}')
             return null;

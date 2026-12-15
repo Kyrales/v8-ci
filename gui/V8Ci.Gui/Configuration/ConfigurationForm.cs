@@ -9,6 +9,7 @@ namespace V8Ci.Gui.Configuration;
 public sealed class ConfigurationForm(DocumentSet documents, string documentPath, string format)
 {
     public ConfigurationDocument Document => documents.Get(documentPath);
+    internal DocumentSet Documents => documents;
     public string Format { get; } = format;
     public IReadOnlyList<FieldDescriptor> Fields => FieldCatalog.All.Where(f => f.Document == Format).ToArray();
 

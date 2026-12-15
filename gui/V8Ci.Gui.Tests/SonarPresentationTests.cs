@@ -102,6 +102,9 @@ public sealed class SonarPresentationTests
                 try
                 {
                     window.Show();
+                    var details = Visuals(view).OfType<Expander>().Single(item => Equals(item.Header, "Результаты проверок"));
+                    Assert.False(details.IsExpanded);
+                    details.IsExpanded = true;
                     foreach (var width in new[] { 1024, 1366 })
                     {
                         window.Width = width; window.UpdateLayout();

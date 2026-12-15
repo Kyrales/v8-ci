@@ -75,6 +75,7 @@ public partial class PipelineDesigner : UserControl
 
     public PipelineDesigner(ConfigurationForm configuration) : this() => Open(configuration);
     internal Func<string, string?, bool, string?>? PathPicker { get; set; }
+    internal EnvironmentWorkspace? EnvironmentSettings { get; set; }
 
     public void Open(ConfigurationForm configuration)
     {
@@ -610,7 +611,7 @@ public partial class PipelineDesigner : UserControl
                 var title = StageLabel(card, cards);
                 if (phase == 3) title = form!.ReadValue(["cleanup", "enabled"])?.GetValue<bool>() != false ? "Очистка после сборки" : "Сохранить ресурсы";
                 var count = card.Steps.Length;
-                var timeout = TimeoutText(card.Steps[0].Id);
+                var timeout = HasStepTimeout(card.Kind) ? TimeoutText(card.Steps[0].Id) : null;
                 var caption = card.Kind == "v8.test.va" ? $"{count} {(count == 1 ? "поток" : count < 5 ? "потока" : "потоков")}" :
                     phase == 3 ? null : timeout is { Length: > 1 } && timeout.EndsWith('m') && int.TryParse(timeout[..^1], out _)
                         ? timeout[..^1] + " мин" : timeout;
@@ -741,6 +742,9 @@ public partial class PipelineDesigner : UserControl
         static bool IsBuild(Card card) => card.Kind is "v8.make.cf" or "v8.make.cfe";
     }
 
+    private static bool HasStepTimeout(string kind) => kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit"
+        or "v8.test.va" or "sonar.scan" or "v8.make.cf" or "v8.make.cfe" or "exec";
+
     private FrameworkElement StageSettings(Card stage, Card[] cards)
     {
         var panel = new StackPanel { Margin = new Thickness(12, 0, 12, 10) };
@@ -774,24 +778,43 @@ public partial class PipelineDesigner : UserControl
         copy.Background = copy.BorderBrush = Brushes.Transparent;
         System.Windows.Automation.AutomationProperties.SetName(copy, "Копировать " + stage.Kind);
         identity.Children.Add(copy);
+        if (StageSettingsDraft.Supports(stage.Kind))
+        {
+            var gear = Button(new TextBlock { Text = "\uE713", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 16 },
+                () => OpenCommonSettings(stage.Kind, icon));
+            gear.ToolTip = "Общие настройки";
+            System.Windows.Automation.AutomationProperties.SetName(gear, "Общие настройки");
+            gear.Margin = new Thickness(5, 0, 0, 0);
+            identity.Children.Add(gear);
+        }
         identity.Children.Add(feedback);
         line.Children.Add(identity);
         var server = HasServerProfile();
-        if (stage.Kind == "v8.test.va")
+        if (PipelineDraft.Phase(stage.Kind) == 1)
         {
+            var choices = cards.Where(card => card.Id != stage.Id && PipelineDraft.Phase(card.Kind) <= 1)
+                .Select(card => new KeyValuePair<string, string>(card.Id, StageLabel(card, cards))).ToList();
+            var root = cards.FirstOrDefault(card => card.Kind == "v8.prepare")?.Id;
+            if (stage.Kind == "sonar.scan" || root is null)
+            {
+                root = PipelineDraft.CloneRoot;
+                choices.Insert(0, new(root, "Клонирование репозитория"));
+            }
+            var parent = stage.Parents.Count switch { 0 => root, 1 => stage.Parents[0], _ => null };
+            if (parent is null)
+                choices.Insert(0, new("", string.Join(", ", choices.Where(item => stage.Parents.Contains(item.Key)).Select(item => item.Value))));
             var after = new ComboBox
             {
-                ItemsSource = cards.Where(card => card.Id != stage.Id && PipelineDraft.Phase(card.Kind) <= 1)
-                    .Select(card => new KeyValuePair<string, string>(card.Id, StageLabel(card, cards))).ToArray(),
+                ItemsSource = choices,
                 DisplayMemberPath = "Value", SelectedValuePath = "Key",
-                SelectedValue = stage.Parents.Count == 1 ? stage.Parents[0] : null,
-                Width = 165, HorizontalAlignment = HorizontalAlignment.Left,
+                SelectedValue = parent ?? "",
+                MinWidth = 180, MaxWidth = 480, HorizontalAlignment = HorizontalAlignment.Left,
             };
             System.Windows.Automation.AutomationProperties.SetName(after, "Запускать блок после");
-            System.Windows.Automation.AutomationProperties.SetAutomationId(after, "vanessa-" + stage.Id + "-parent");
+            System.Windows.Automation.AutomationProperties.SetAutomationId(after, (stage.Kind == "v8.test.va" ? "vanessa-" : "check-") + stage.Id + "-parent");
             after.SelectionChanged += (_, _) =>
             {
-                if (after.SelectedValue is not string id) return;
+                if (after.SelectedValue is not string { Length: > 0 } id || id == parent) return;
                 var target = cards.Any(card => card.Id == id && card.Kind == "v8.prepare") ? PipelineDraft.BranchBefore : id;
                 Change(() => draft!.Move(stage.Id, target));
             };
@@ -799,6 +822,9 @@ public partial class PipelineDesigner : UserControl
             dependency.Children.Add(new TextBlock { Text = "Запускать блок после", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 9, 0) });
             dependency.Children.Add(after);
             panel.Children.Add(dependency);
+        }
+        if (stage.Kind == "v8.test.va")
+        {
             var streams = new Grid();
             var headings = server
                 ? new[] { "Поток", "Включить теги", "Исключить теги", "Серверная база", "Мин.", "Повторы", "" }
@@ -870,7 +896,7 @@ public partial class PipelineDesigner : UserControl
             var timeout = TimeoutEditor(id);
             timeout.Width = 76;
             var timeoutField = Field("Таймаут, мин", timeout);
-            DockPanel.SetDock(timeoutField, Dock.Right);
+            DockPanel.SetDock(timeoutField, Dock.Left);
             firstRow.Children.Add(timeoutField);
             firstRow.Children.Add(PathField(id, "command", "Программа", folder: false));
             panel.Children.Add(firstRow);
@@ -878,15 +904,23 @@ public partial class PipelineDesigner : UserControl
 
             var arguments = ListSetting(id, "args", "Аргументы", true);
             arguments.MinLines = 3;
+            arguments.MinHeight = 72;
             panel.Children.Add(Field("Аргументы по одному на строку", arguments));
+            var variables = ListSetting(id, "env", "Переменные окружения", true);
+            variables.MinHeight = 60;
+            panel.Children.Add(Field("Переменные окружения по одной на строку", variables));
         }
         else
         {
             var step = stage.Steps[0];
             var inputs = new WrapPanel();
-            inputs.Children.Add(Field("Таймаут, мин", TimeoutEditor(step.Id)));
+            if (HasStepTimeout(stage.Kind)) inputs.Children.Add(Field("Таймаут, мин", TimeoutEditor(step.Id)));
             if (server && stage.Kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit")
-                inputs.Children.Add(Field("Серверная база", Database(step)));
+            {
+                var database = Database(step);
+                database.MinWidth = 280;
+                inputs.Children.Add(Field("Серверная база", database));
+            }
             if (PipelineEditor.CanRetry(stage.Kind))
                 inputs.Children.Add(Field("Повторы", RetryEditor(step.Id)));
             panel.Children.Add(inputs);
@@ -999,6 +1033,8 @@ public partial class PipelineDesigner : UserControl
         return TextEditor(label, string.Join(lines ? "\n" : ", ", values), value =>
         {
             var items = value.Split(lines ? '\n' : ',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (key == "env" && items.Any(item => !EnvDocument.ValidName(item)))
+                throw new InvalidOperationException("Укажите только имена переменных, по одному на строку.");
             draft.SetSetting(id, key, items.Length == 0 ? null : new JsonArray(items.Select(item => (JsonNode?)JsonValue.Create(item)).ToArray()));
         }, lines);
     }

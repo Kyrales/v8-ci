@@ -12,7 +12,7 @@ namespace V8Ci.Gui.Tests;
 public sealed class PipelineViewTests
 {
     [Fact]
-    public async Task TypingWithAnotherDispatcherContextKeepsExpandedFormAndInput()
+    public async Task TypingWithAnotherDispatcherContextKeepsSelectedStageAndInput()
     {
         await Sta.RunAsync(async () =>
         {
@@ -23,8 +23,7 @@ public sealed class PipelineViewTests
                 File.WriteAllText(config, "version: 2\npipelines:\n  ci:\n    - step: v8.test.va\n      timeout: 6m\n");
                 var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
                 var view = new ConfigurationFormView { Documents = documents, Section = "Конвейер" };
-                foreach (var item in Descendants(view).OfType<Expander>()) item.IsExpanded = true;
-                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/pipelines/ci/0/timeout"));
+                var input = Editor(view, "VA 1 · Таймаут, мин");
                 var before = SynchronizationContext.Current;
                 try
                 {
@@ -33,15 +32,11 @@ public sealed class PipelineViewTests
                 }
                 finally { SynchronizationContext.SetSynchronizationContext(before); }
                 await view.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
-                Assert.Same(input, Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, input.Tag)));
-                Assert.All(Descendants(view).OfType<Expander>(), item => Assert.True(item.IsExpanded));
+                Assert.Same(input, Editor(view, "VA 1 · Таймаут, мин"));
                 Assert.Equal("29m3", input.Text);
-                input.Text = "29m";
+                Commit(input, "29");
                 Assert.Equal("29m", new ConfigurationForm(documents, config, "orchestrator").ReadValue(["pipelines", "ci", "0", "timeout"])!.GetValue<string>());
-                var choice = Descendants(view).OfType<ComboBox>().Single(c => ReferenceEquals(c.ItemsSource, PipelineEditor.Kinds));
-                choice.SelectedItem = "v8.test.yaxunit";
-                Assert.All(Descendants(view).OfType<Expander>(), item => Assert.True(item.IsExpanded));
-                Assert.Equal("29m", Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/pipelines/ci/0/timeout")).Text);
+                Assert.Equal("29", Editor(view, "VA 1 · Таймаут, мин").Text);
             }
             finally { Directory.Delete(root, true); }
         });
@@ -62,8 +57,7 @@ public sealed class PipelineViewTests
                 Assert.False(documents.IsDirty);
                 Assert.DoesNotContain(Descendants(view).OfType<Button>(), b => b.Content is string label &&
                     label is "Подробные настройки" or "Подробная запись" or "Краткая запись");
-                var tag = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/pipelines/ci/0/tag"));
-                tag.Text = "sales";
+                Commit(Editor(view, "VA 1 · Включить теги"), "sales");
                 var form = new ConfigurationForm(documents, config, "orchestrator");
                 Assert.Equal("v8.test.va", form.ReadValue(["pipelines", "ci", "0", "step"])!.GetValue<string>());
                 Assert.Equal("sales", form.ReadValue(["pipelines", "ci", "0", "tag"])!.GetValue<string>());
@@ -107,13 +101,13 @@ public sealed class PipelineViewTests
             var root = Path.Combine(Path.GetTempPath(), "v8-ci-live-input-" + Guid.NewGuid()); Directory.CreateDirectory(root);
             try
             {
-                var config = Path.Combine(root, "v8ci.yaml"); File.WriteAllText(config, "version: 2\ncleanup: {timeout: 30s}\n");
+                var config = Path.Combine(root, "v8ci.yaml"); File.WriteAllText(config, "version: 2\nsonar: {scanner: {timeout: 30s}}\n");
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
-                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
-                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/cleanup/timeout"));
+                var view = new ConfigurationFormView { Documents = documents, Section = "Интеграции" };
+                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/sonar/scanner/timeout"));
                 input.Text = "45s";
                 Assert.True(documents.IsDirty);
-                Assert.Equal("45s", new ConfigurationForm(documents, config, "orchestrator").ReadValue(["cleanup", "timeout"])!.GetValue<string>());
+                Assert.Equal("45s", new ConfigurationForm(documents, config, "orchestrator").ReadValue(["sonar", "scanner", "timeout"])!.GetValue<string>());
             }
             finally { Directory.Delete(root, true); }
         });
@@ -183,13 +177,13 @@ public sealed class PipelineViewTests
             {
                 var config = Path.Combine(root, "v8ci.yaml");
                 var runner = Path.Combine(root, "v8project.yaml");
-                File.WriteAllText(config, "version: 2\nprepare: {migration: {close_epf: old}}\n");
+                File.WriteAllText(config, "version: 2\nsonar: {properties_file: old}\n");
                 File.WriteAllText(runner, "workPath: old\n");
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
                 var calls = new List<(string Path, string? Value, bool Folder)>();
-                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
+                var view = new ConfigurationFormView { Documents = documents, Section = "Интеграции" };
                 view.PathPicker = (path, value, folder) => { calls.Add((path, value, folder)); return calls.Count == 1 ? null : Path.Combine(root, "Новая папка"); };
-                var browse = Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "browse:/prepare/migration/close_epf"));
+                var browse = Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "browse:/sonar/properties_file"));
                 var folderItem = Assert.IsType<MenuItem>(browse.ContextMenu.Items[1]);
                 var before = documents.Get(config).Draft;
                 folderItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
@@ -197,7 +191,7 @@ public sealed class PipelineViewTests
                 folderItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 Assert.Equal((config, "old", true), calls[1]);
                 var form = new ConfigurationForm(documents, config, "orchestrator");
-                Assert.Equal("Новая папка", form.ReadValue(["prepare", "migration", "close_epf"])!.GetValue<string>());
+                Assert.Equal("Новая папка", form.ReadValue(["sonar", "properties_file"])!.GetValue<string>());
                 Assert.Equal("workPath: old\n", File.ReadAllText(runner));
             }
             finally { Directory.Delete(root, true); }
@@ -214,12 +208,12 @@ public sealed class PipelineViewTests
             try
             {
                 var config = Path.Combine(root, "v8ci.yaml");
-                File.WriteAllText(config, "version: 2\ncleanup:\n  timeout: bad\n");
+                File.WriteAllText(config, "version: 2\nsonar:\n  scanner:\n    timeout: bad\n");
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
-                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
-                var message = Descendants(view).OfType<TextBlock>().Single(t => Equals(t.Tag, "validation:/cleanup/timeout"));
+                var view = new ConfigurationFormView { Documents = documents, Section = "Интеграции" };
+                var message = Descendants(view).OfType<TextBlock>().Single(t => Equals(t.Tag, "validation:/sonar/scanner/timeout"));
                 Assert.Equal("некорректное значение.", message.Text);
-                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/cleanup/timeout"));
+                var input = Descendants(view).OfType<TextBox>().Single(t => Equals(t.Tag, "/sonar/scanner/timeout"));
                 input.Text = "30s";
                 input.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, 0, input, null)
                     { RoutedEvent = System.Windows.Input.Keyboard.LostKeyboardFocusEvent });
@@ -241,16 +235,16 @@ public sealed class PipelineViewTests
             try
             {
                 var config = Path.Combine(root, "v8ci.yaml");
-                File.WriteAllText(config, "version: 2\ncleanup:\n  enabled: true\n  timeout: 30s\n");
+                File.WriteAllText(config, "version: 2\nrelease: {publish: {gitlab: {insecure_skip_tls_verify: true, request_timeout: 30s}}}\n");
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
-                var view = new ConfigurationFormView { Documents = documents, Section = "Проект" };
+                var view = new ConfigurationFormView { Documents = documents, Section = "Интеграции" };
                 var checkbox = Descendants(view).OfType<CheckBox>().Single();
                 checkbox.IsChecked = null;
                 checkbox.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 var form = new ConfigurationForm(documents, config, "orchestrator");
-                var cleanup = Assert.IsType<System.Text.Json.Nodes.JsonObject>(form.ReadValue(["cleanup"]));
-                Assert.False(cleanup.ContainsKey("enabled"));
-                Assert.Equal("30s", cleanup["timeout"]!.GetValue<string>());
+                var gitlab = Assert.IsType<System.Text.Json.Nodes.JsonObject>(form.ReadValue(["release", "publish", "gitlab"]));
+                Assert.False(gitlab.ContainsKey("insecure_skip_tls_verify"));
+                Assert.Equal("30s", gitlab["request_timeout"]!.GetValue<string>());
                 Assert.True(documents.Get(config).NeedsDiffApproval);
             }
             finally { Directory.Delete(root, true); }
@@ -267,16 +261,16 @@ public sealed class PipelineViewTests
             try
             {
                 var config = Path.Combine(root, "v8ci.yaml");
-                File.WriteAllText(config, "version: 2\npipelines:\n  ci:\n    - v8.test.va\n");
+                File.WriteAllText(config, "version: 2\npipelines:\n  ci:\n    - v8.prepare\n");
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), Path.Combine(root, "v8ci.yaml"), CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
                 var view = new ConfigurationFormView { Documents = documents, Section = "Конвейер" };
                 view.Measure(new Size(800, 900)); view.Arrange(new Rect(0, 0, 800, 900));
                 Assert.DoesNotContain(Descendants(view).OfType<CheckBox>(), c => Equals(c.Content, "Параллельное выполнение тестов"));
-                var choice = Descendants(view).OfType<ComboBox>().Single(c => ReferenceEquals(c.ItemsSource, PipelineEditor.Kinds));
-                choice.SelectedItem = "exec";
+                Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "exec")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "В начало результата")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 var form = new ConfigurationForm(documents, config, "orchestrator");
-                Assert.Equal("exec", form.ReadValue(["pipelines", "ci", "0", "step"])!.GetValue<string>());
-                Assert.Contains(Descendants(view).OfType<TextBlock>(), t => t.Text == "Команда");
+                Assert.Equal(new[] { "v8.prepare", "exec" }, new PipelineDraft(form, "ci").Steps.Select(step => step.Kind));
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), t => t.Text == "Программа");
                 Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), t => t.Text == "Повторы");
             }
             finally { Directory.Delete(root, true); }
@@ -294,9 +288,8 @@ public sealed class PipelineViewTests
                 File.WriteAllText(config, "version: 2\npipelines: {ci: [{step: v8.test.va}]}\n");
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), config, CancellationToken.None, preferencesRoot: Path.Combine(root, "preferences")).GetAwaiter().GetResult();
                 var view = new ConfigurationFormView {Documents = documents, Section = "Конвейер"};
-                var tag = Assert.Single(Descendants(view).OfType<TextBox>(), input => Equals(input.Tag, "/pipelines/ci/0/tag"));
-                var untag = Assert.Single(Descendants(view).OfType<TextBox>(), input => Equals(input.Tag, "/pipelines/ci/0/untag"));
-                tag.Text = "sales,stock"; untag.Text = "slow";
+                Commit(Editor(view, "VA 1 · Включить теги"), "sales,stock");
+                Commit(Editor(view, "VA 1 · Исключить теги"), "slow");
                 var form = new ConfigurationForm(documents, config, "orchestrator");
                 Assert.Equal("sales,stock", form.ReadValue(["pipelines", "ci", "0", "tag"])!.GetValue<string>());
                 Assert.Equal("slow", form.ReadValue(["pipelines", "ci", "0", "untag"])!.GetValue<string>());
@@ -304,6 +297,16 @@ public sealed class PipelineViewTests
             }
             finally {Directory.Delete(root, true);}
         });
+    }
+
+    private static TextBox Editor(DependencyObject view, string name) =>
+        Descendants(view).OfType<TextBox>().Single(input => System.Windows.Automation.AutomationProperties.GetName(input) == name);
+
+    private static void Commit(TextBox input, string value)
+    {
+        input.Text = value;
+        input.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, 0, input, null)
+            { RoutedEvent = System.Windows.Input.Keyboard.LostKeyboardFocusEvent });
     }
 
     private static IEnumerable<DependencyObject> Descendants(DependencyObject node)
@@ -731,7 +734,10 @@ public sealed class PipelineDesignerViewTests
                     encoder.Save(file);
                 }
                 var page = new ScrollViewer { Content = view, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-                var window = new Window { Content = page, Width = 1170, Height = 940,
+                // Size the WPF viewport independently of the CI desktop's window limits.
+                page.Width = 1170;
+                page.Height = 940;
+                var window = new Window { Content = new Canvas { Children = { page } }, Width = 800, Height = 600,
                     Left = -10000, Top = -10000, ShowInTaskbar = false };
                 try
                 {
@@ -741,7 +747,7 @@ public sealed class PipelineDesignerViewTests
                     var graph = Descendants(view).OfType<ScrollViewer>().Single(candidate => candidate.Content is Canvas);
                     var footer = Descendants(view).OfType<CheckBox>().Single();
                     var shortTop = footer.TranslatePoint(new Point(), page).Y;
-                    window.Height = 1250;
+                    page.Height = 1250;
                     Pump();
                     Assert.True(footer.TranslatePoint(new Point(), page).Y > shortTop + 220);
                     Assert.InRange(footer.TranslatePoint(new Point(0, footer.ActualHeight), page).Y, 0, page.ViewportHeight);
@@ -776,7 +782,7 @@ public sealed class PipelineDesignerViewTests
 
                     for (var index = 0; index < 7; index++)
                         Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "+ Добавить поток")));
-                    window.Height = 720;
+                    page.Height = 720;
                     Pump();
                     var properties = PropertiesScroll();
                     Assert.Equal(Visibility.Visible, properties.ComputedVerticalScrollBarVisibility);

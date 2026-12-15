@@ -73,6 +73,16 @@ public sealed class DocumentSet
         formatPreferences = new FormatPreferences(project.Id, preferencesRoot);
     }
 
+    // Validate a modal edit against a detached copy, including environment changes.
+    internal DocumentSet StageSettingsCopy()
+    {
+        var copy = new DocumentSet(Project, ConfigurationPath, null);
+        foreach (var source in Documents.Where(d => d.IsEnvironment ||
+            d.Role is DocumentRole.Orchestrator or DocumentRole.Runner or DocumentRole.RunnerLocal))
+            copy.documents.Add(source.Path, new ConfigurationDocument(source.Path, source.Role, null) { Draft = source.Draft });
+        return copy;
+    }
+
     // A copy builds permissions from its exact prepared bytes before publishing anything.
     internal static DocumentSet ForPolicy(ProjectIdentity project,string configurationPath,byte[] bytes)
     {
@@ -282,6 +292,104 @@ public sealed class DocumentSet
     public string? ReadYamlScalar(string documentPath, IReadOnlyList<string> keys) =>
         FindYaml(Get(documentPath).YamlRoot, keys) is YamlScalarNode scalar &&
         FieldValidation.ToJson(scalar) is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    // Keep an unrelated pipeline and its comments intact when adding a common setting.
+    internal void SetStageValue(string path, string[] keys, JsonNode? value)
+    {
+        var document = Get(path);
+        RequireEditableSyntax(document);
+        var text = document.Draft;
+        var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        var parent = document.YamlRoot as YamlMappingNode;
+        for (var i = 0; i < keys.Length && parent is not null; i++)
+        {
+            if (!parent.Anchor.IsEmpty || !parent.Tag.IsEmpty)
+                throw new InvalidOperationException("Измените YAML с якорями в редакторе файлов.");
+            var pair = parent.Children.FirstOrDefault(p => p.Key is YamlScalarNode key && key.Value == keys[i]);
+            if (pair.Key is null)
+            {
+                if (value is null) return;
+                var json = JsonSerializer.Serialize(value, JsonOptions);
+                if (parent.Style == MappingStyle.Flow)
+                {
+                    for (int j = keys.Length - 1; j > i; j--) json = "{" + keys[j] + ": " + json + "}";
+                    ApplyPatch(path, new TextPatch((int)parent.Start.Index + 1, 0,
+                        keys[i] + ": " + json + (parent.Children.Count == 0 ? "" : ", ")));
+                    return;
+                }
+                if (parent.Children.Count == 0) break;
+                var first = parent.Children.Keys.First();
+                var column = (int)first.Start.Column - 1;
+                var start = (int)first.Start.Index - column;
+                if (!text.AsSpan(start, column).Trim().IsEmpty) break;
+                var entry = string.Join(newline, keys.Skip(i).Select((key, level) =>
+                    new string(' ', column + 2 * level) + key + ":")) + " " + json + newline;
+                ApplyPatch(path, new TextPatch(start, 0, entry));
+                return;
+            }
+            if (!pair.Value.Anchor.IsEmpty || !pair.Value.Tag.IsEmpty)
+                throw new InvalidOperationException("Измените YAML с якорями в редакторе файлов.");
+            if (i == keys.Length - 1)
+            {
+                if (pair.Value is YamlSequenceNode { Style: SequenceStyle.Block } sequence &&
+                    value is JsonArray list && sequence.Children.Count != 0 && list.Count != 0)
+                {
+                    // A YAML block end may include comments belonging to the next section.
+                    // Only touch the actual lines of removed flags and append new ones.
+                    var desired = list.Select(item => item!.GetValue<string>()).ToList();
+                    var patches = new List<TextPatch>();
+                    foreach (var item in sequence.Children)
+                    {
+                        if (item is not YamlScalarNode scalar || scalar.Value is null || !scalar.Anchor.IsEmpty ||
+                            !scalar.Tag.IsEmpty || scalar.Start.Line != scalar.End.Line)
+                            throw new InvalidOperationException("Проверьте список режимов в редакторе YAML.");
+                        if (desired.Remove(scalar.Value)) continue;
+                        var line = text.LastIndexOf('\n', (int)item.Start.Index) + 1;
+                        var end = text.IndexOf('\n', (int)item.End.Index);
+                        patches.Add(new TextPatch(line, (end < 0 ? text.Length : end + 1) - line, ""));
+                    }
+                    var updated = text;
+                    if (desired.Count != 0)
+                    {
+                        var last = sequence.Children.Last();
+                        var end = text.IndexOf('\n', (int)last.End.Index);
+                        var indent = new string(' ', (int)sequence.Start.Column - 1);
+                        var lines = string.Join(newline, desired.Select(mode => indent + "- " + mode));
+                        if (end < 0)
+                        {
+                            updated += newline + lines;
+                            if (patches.LastOrDefault() is { } removal && removal.Start + removal.Length == text.Length)
+                                updated = text + lines;
+                        }
+                        else updated = updated.Insert(end + 1, lines + newline);
+                    }
+                    foreach (var change in patches.AsEnumerable().Reverse()) updated = change.Apply(updated);
+                    document.Draft = updated;
+                    return;
+                }
+                if (value is not null) break;
+                if (parent.Children.Count == 1 && pair.Value is YamlScalarNode only && only.Start.Line == only.End.Line)
+                {
+                    var left = (int)pair.Key.Start.Index;
+                    var right = (int)only.End.Index;
+                    ApplyPatch(path, new TextPatch(left, right - left, parent.Style == MappingStyle.Flow ? "" : "{}"));
+                    return;
+                }
+                if (parent.Style == MappingStyle.Block && parent.Children.Count > 1 &&
+                    pair.Value is YamlScalarNode scalarValue && scalarValue.Start.Line == scalarValue.End.Line)
+                {
+                    var start = (int)pair.Key.Start.Index - (int)pair.Key.Start.Column + 1;
+                    var end = text.IndexOf('\n', (int)pair.Value.End.Index);
+                    ApplyPatch(path, new TextPatch(start, (end < 0 ? text.Length : end + 1) - start, ""));
+                    return;
+                }
+                new ConfigurationForm(this, path, GetFormat(document)!).Remove(keys);
+                return;
+            }
+            parent = pair.Value as YamlMappingNode;
+        }
+        SetYamlValue(path, keys, value);
+    }
 
     public void SetYamlValue(string documentPath, IReadOnlyList<string> keys, object? value)
     {

@@ -232,7 +232,7 @@ public sealed partial class ConfigurationFormView
         return star;
     }
 
-    private static FrameworkElement ProjectFieldIcon(string name)
+    internal static FrameworkElement ProjectFieldIcon(string name)
     {
         var geometry = name switch
         {
@@ -251,13 +251,13 @@ public sealed partial class ConfigurationFormView
         return icon;
     }
 
-    private static void StyleFieldEditor(Control editor)
+    internal static void StyleFieldEditor(Control editor)
     {
         editor.BorderThickness = new Thickness(0);
         editor.Background = Brushes.Transparent;
     }
 
-    private void StyleFieldAction(ButtonBase action)
+    internal static void StyleFieldAction(ButtonBase action)
     {
         action.Width = 34;
         action.MinHeight = 34;
@@ -348,7 +348,7 @@ public sealed partial class ConfigurationFormView
                 }
                 foreach (var name in binding.AvailableVariables)
                 {
-                    var item = new MenuItem { Header = "${" + name + "}", IsChecked = name == bound.Variable };
+                    var item = new MenuItem { Header = new TextBlock { Text = "${" + name + "}" }, IsChecked = name == bound.Variable };
                     item.Click += (_, _) => Apply(() => binding.Bind(profile, key, name), true);
                     menu.Items.Add(item);
                 }
@@ -496,7 +496,7 @@ public sealed partial class ConfigurationFormView
         return divider;
     }
 
-    private static Border ProjectFieldChrome(FrameworkElement input)
+    internal static Border ProjectFieldChrome(FrameworkElement input)
     {
         var chrome = new Border { Child = input, CornerRadius = new CornerRadius(5), BorderThickness = new Thickness(1) };
         chrome.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
