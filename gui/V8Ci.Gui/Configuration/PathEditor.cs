@@ -9,12 +9,16 @@ public static class PathEditor
 {
     public static void ApplySelection(ConfigurationForm form, string[] keys, string selectedPath)
     {
-        if (!Path.IsPathFullyQualified(selectedPath)) throw new ArgumentException("Выберите абсолютный путь.");
-        var owner = Path.GetDirectoryName(form.Document.Path)!;
         var current = form.ReadValue(keys) is JsonValue scalar && scalar.TryGetValue<string>(out var text) ? text : "";
+        form.SetValue(keys, JsonValue.Create(SelectedValue(form.Document.Path, current, selectedPath)));
+    }
+
+    internal static string SelectedValue(string documentPath, string current, string selectedPath)
+    {
+        if (!Path.IsPathFullyQualified(selectedPath)) throw new ArgumentException("Выберите абсолютный путь.");
+        var owner = Path.GetDirectoryName(documentPath)!;
         var selected = Path.GetFullPath(selectedPath);
-        var value = Path.IsPathFullyQualified(current) ? selected : Path.GetRelativePath(owner, selected);
-        form.SetValue(keys, JsonValue.Create(value));
+        return Path.IsPathFullyQualified(current) ? selected : Path.GetRelativePath(owner, selected);
     }
 
     public static string? Pick(Window? window, string documentPath, string? currentValue, bool folder)

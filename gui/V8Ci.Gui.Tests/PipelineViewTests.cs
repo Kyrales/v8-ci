@@ -392,6 +392,54 @@ public sealed class PipelineDesignerViewTests
     }
 
     [Fact]
+    public async Task ExternalCommandCanPickProgramAndWorkingDirectory()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-designer-exec-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            const string yaml = """
+                version: 2
+                default_pipeline: ci
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: script, step: exec, command: old.exe}
+                """;
+            await File.WriteAllTextAsync(path, yaml);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var calls = new List<(string? Value, bool Folder)>();
+                var view = new PipelineDesigner(form)
+                {
+                    PathPicker = (document, current, folder) =>
+                    {
+                        Assert.Equal(path, document);
+                        calls.Add((current, folder));
+                        return calls.Count == 1 ? null : Path.Combine(root, folder ? "data" : "tool.exe");
+                    }
+                };
+                Button Browse(string caption) => Descendants(view).OfType<Button>().Single(button => Equals(button.ToolTip, caption));
+                Click(Browse("Выбрать программу"));
+                Assert.False(documents.IsDirty);
+                Click(Browse("Выбрать программу"));
+                Click(Browse("Выбрать рабочую папку"));
+                var draft = new PipelineDraft(form, "ci");
+                Assert.Equal(new (string?, bool)[] { ("old.exe", false), ("old.exe", false), ("", true) }, calls);
+                Assert.Equal("tool.exe", draft.ReadSetting("script", "command")?.ToString());
+                Assert.Equal("data", draft.ReadSetting("script", "cwd")?.ToString());
+                var arguments = Descendants(view).OfType<TextBox>().Single(box =>
+                    System.Windows.Automation.AutomationProperties.GetName(box) == "Аргументы");
+                Assert.Equal(3, arguments.MinLines);
+                Assert.Equal(yaml, File.ReadAllText(path));
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task LegacyParallelPipelineDrawsChecksAndFollowUpStagesBelowPreparation()
     {
         var root = Directory.CreateTempSubdirectory("v8ci-designer-layout-").FullName;
@@ -410,6 +458,9 @@ public sealed class PipelineDesignerViewTests
                     - {step: v8.test.va, needs: [v8.test.yaxunit], tag: Поступление2}
                     - sonar.scan
                     - report.publish
+                    - v8.make.cf
+                    - v8.make.cfe
+                    - release.publish
                     - notify.send
                     - v8.cleanup
                   sonar-first:
@@ -437,10 +488,15 @@ public sealed class PipelineDesignerViewTests
                 var vanessa = Position("Vanessa 1");
                 var sonar = Position("SonarQube");
                 var report = Position("Отчеты Allure");
+                var cf = Position("Сборка CF");
+                var cfe = Position("Сборка CFE");
+                var publication = Position("Публикация");
                 var notification = Position("Уведомление");
                 var cleanup = Position("Очистка после сборки");
                 Assert.True(start.Y < syntax.Y && syntax.Y == unit.Y && sonar.Y == unit.Y);
-                Assert.True(unit.Y < vanessa.Y && vanessa.Y < report.Y && report.Y < notification.Y && notification.Y < cleanup.Y);
+                Assert.True(unit.Y < vanessa.Y && vanessa.Y < report.Y && report.Y < cf.Y && cf.Y < cfe.Y &&
+                    cfe.Y < publication.Y && publication.Y < notification.Y && notification.Y < cleanup.Y);
+                Assert.All(new[] { cf, cfe, publication, notification }, position => Assert.Equal(report.X, position.X));
                 Assert.Equal(start.X, report.X);
                 Assert.Equal(new[] { "Подготовка", "Проверки", "Результат", "Завершение" },
                     canvas.Children.OfType<TextBlock>().Where(text => text.Text != "Нет блоков").Select(text => text.Text));
@@ -449,6 +505,16 @@ public sealed class PipelineDesignerViewTests
                     line => line.Points.Any(point => point.Y > cleanup.Y + 54));
                 Assert.False(documents.IsDirty);
                 Assert.Equal(yaml, File.ReadAllText(path));
+
+                form.SetValue(["scheduling", "max_parallel"], System.Text.Json.Nodes.JsonValue.Create(1));
+                view.Open(form);
+                canvas = Assert.IsType<Canvas>(Descendants(view).OfType<ScrollViewer>().Single(scroll => scroll.Content is Canvas).Content);
+                Assert.True(Position("Синтаксис").Y < Position("YAxUnit").Y);
+                Assert.True(Position("YAxUnit").Y < Position("Vanessa 1").Y);
+                Assert.True(Position("Vanessa 1").Y < Position("SonarQube").Y);
+                form.Remove(["scheduling"]);
+                view.Open(form);
+                canvas = Assert.IsType<Canvas>(Descendants(view).OfType<ScrollViewer>().Single(scroll => scroll.Content is Canvas).Content);
 
                 if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
                 {

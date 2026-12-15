@@ -74,6 +74,7 @@ public partial class PipelineDesigner : UserControl
     }
 
     public PipelineDesigner(ConfigurationForm configuration) : this() => Open(configuration);
+    internal Func<string, string?, bool, string?>? PathPicker { get; set; }
 
     public void Open(ConfigurationForm configuration)
     {
@@ -503,6 +504,9 @@ public partial class PipelineDesigner : UserControl
         }).ToArray();
         var activeKind = insertion ?? cards.FirstOrDefault(card => card.Id == moving)?.Kind;
         var activePhase = activeKind is not null && CanPlace(activeKind, cards) ? PipelineDraft.Phase(activeKind) : -1;
+        var singleWorker = form!.ReadValue(["scheduling", "max_parallel"])?.ToString() == "1";
+        // The CLI runs result stages one at a time, picking the earliest ready stage.
+        bool IsSequential(int phase) => phase == 2 || phase == 1 && singleWorker;
         const double nodeWidth = 176, nodeHeight = 54, phaseLeft = 32, phaseGap = 18;
         var zones = PhaseNames.Select((_, phase) =>
         {
@@ -514,6 +518,7 @@ public partial class PipelineDesigner : UserControl
             {
                 var ready = remaining.Where(card => card.Parents.All(parent => !ids.Contains(parent) || drawn.Contains(parent))).ToArray();
                 if (ready.Length == 0) ready = remaining.ToArray();
+                if (IsSequential(phase)) ready = [ready[0]];
                 foreach (var card in ready) { drawn.Add(card.Id); remaining.Remove(card); }
                 rows.Add(ready);
             }
@@ -560,6 +565,7 @@ public partial class PipelineDesigner : UserControl
 
             var points = new Dictionary<string, Point>(StringComparer.Ordinal);
             var zoneIds = zoneCards.Select(card => card.Id).ToHashSet(StringComparer.Ordinal);
+            var localLinks = new Dictionary<string, string[]>(StringComparer.Ordinal);
             var zoneWidth = width - phaseLeft * 2;
             for (var rowIndex = 0; rowIndex < rows.Count; rowIndex++)
             {
@@ -568,7 +574,10 @@ public partial class PipelineDesigner : UserControl
                 {
                     var card = row[i];
                     var x = phaseLeft + zoneWidth * (i + .5) / row.Length;
-                    var localParents = card.Parents.Where(zoneIds.Contains).ToArray();
+                    var localParents = IsSequential(phase)
+                        ? rowIndex == 0 ? [] : new[] { rows[rowIndex - 1][0].Id }
+                        : card.Parents.Where(zoneIds.Contains).ToArray();
+                    localLinks[card.Id] = localParents;
                     var parent = localParents.Length == 1 ? points.GetValueOrDefault(localParents[0]) : default;
                     if (row.Length == 1 && parent != default) x = parent.X;
                     points[card.Id] = new Point(x, y + 18 + headSlot + rowIndex * pitch);
@@ -583,11 +592,11 @@ public partial class PipelineDesigner : UserControl
                 if (phase < zones.Length - 1)
                     Line(new Point(width / 2, tailY), new Point(width / 2, y + height));
             }
-            var internalParents = zoneCards.SelectMany(card => card.Parents).Where(zoneIds.Contains).ToHashSet(StringComparer.Ordinal);
+            var internalParents = localLinks.Values.SelectMany(parents => parents).ToHashSet(StringComparer.Ordinal);
             foreach (var card in zoneCards)
             {
                 var end = points[card.Id];
-                var parents = card.Parents.Where(zoneIds.Contains).Select(id => points[id]).Where(parent => parent.Y < end.Y).ToArray();
+                var parents = localLinks[card.Id].Select(id => points[id]).Where(parent => parent.Y < end.Y).ToArray();
                 if (parents.Length == 0) Line(new Point(width / 2, rootY), new Point(end.X, rootY), end);
                 foreach (var parent in parents)
                     Line(new Point(parent.X, parent.Y + nodeHeight), new Point(parent.X, end.Y - 10), new Point(end.X, end.Y - 10), end);
@@ -854,6 +863,23 @@ public partial class PipelineDesigner : UserControl
             addStream.Background = Brushes.Transparent;
             panel.Children.Add(addStream);
         }
+        else if (stage.Kind == "exec")
+        {
+            var id = stage.Steps[0].Id;
+            var firstRow = new DockPanel();
+            var timeout = TimeoutEditor(id);
+            timeout.Width = 76;
+            var timeoutField = Field("Таймаут, мин", timeout);
+            DockPanel.SetDock(timeoutField, Dock.Right);
+            firstRow.Children.Add(timeoutField);
+            firstRow.Children.Add(PathField(id, "command", "Программа", folder: false));
+            panel.Children.Add(firstRow);
+            panel.Children.Add(PathField(id, "cwd", "Рабочая папка", folder: true));
+
+            var arguments = ListSetting(id, "args", "Аргументы", true);
+            arguments.MinLines = 3;
+            panel.Children.Add(Field("Аргументы по одному на строку", arguments));
+        }
         else
         {
             var step = stage.Steps[0];
@@ -863,15 +889,9 @@ public partial class PipelineDesigner : UserControl
                 inputs.Children.Add(Field("Серверная база", Database(step)));
             if (PipelineEditor.CanRetry(stage.Kind))
                 inputs.Children.Add(Field("Повторы", RetryEditor(step.Id)));
-            if (stage.Kind == "v8.make.cfe")
-                inputs.Children.Add(Field("Расширения через запятую", ListSetting(step.Id, "extensions", "Расширения")));
-            if (stage.Kind == "exec")
-            {
-                inputs.Children.Add(Field("Программа", Setting(step.Id, "command", "Программа")));
-                inputs.Children.Add(Field("Аргументы по одному на строку", ListSetting(step.Id, "args", "Аргументы", true)));
-                inputs.Children.Add(Field("Рабочая папка", Setting(step.Id, "cwd", "Рабочая папка")));
-            }
             panel.Children.Add(inputs);
+            if (stage.Kind == "v8.make.cfe")
+                panel.Children.Add(Field("Расширения через запятую", ListSetting(step.Id, "extensions", "Расширения")));
         }
         var scroll = new ScrollViewer
         {
@@ -949,6 +969,29 @@ public partial class PipelineDesigner : UserControl
     }
     private TextBox Setting(string id, string key, string label) =>
         TextEditor(label, draft!.ReadSetting(id, key)?.ToString() ?? "", value => draft!.SetSetting(id, key, value.Length == 0 ? null : JsonValue.Create(value)));
+
+    private FrameworkElement PathField(string id, string key, string label, bool folder)
+    {
+        var input = Setting(id, key, label);
+        var caption = folder ? "Выбрать рабочую папку" : "Выбрать программу";
+        var browse = Button("…", () =>
+        {
+            var documentPath = form!.Document.Path;
+            var selectedPath = PathPicker is { } picker
+                ? picker(documentPath, input.Text, folder)
+                : PathEditor.Pick(Window.GetWindow(this), documentPath, input.Text, folder);
+            if (selectedPath is not null)
+                Change(() => draft!.SetSetting(id, key, JsonValue.Create(PathEditor.SelectedValue(documentPath, input.Text, selectedPath))));
+        });
+        browse.ToolTip = caption;
+        browse.Margin = new Thickness(6, 0, 0, 0);
+        System.Windows.Automation.AutomationProperties.SetName(browse, caption);
+        var row = new DockPanel();
+        DockPanel.SetDock(browse, Dock.Right);
+        row.Children.Add(browse);
+        row.Children.Add(input);
+        return Field(label, row);
+    }
 
     private TextBox ListSetting(string id, string key, string label, bool lines = false)
     {
