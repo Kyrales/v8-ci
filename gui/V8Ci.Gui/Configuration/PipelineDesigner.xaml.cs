@@ -177,7 +177,10 @@ public partial class PipelineDesigner : UserControl
         Card[] cards;
         try
         {
-            cards = draft.Steps.GroupBy(step => step.Block ?? step.Id)
+            var steps = draft.Steps;
+            if (steps.Any(step => string.IsNullOrWhiteSpace(step.Id)))
+                throw new InvalidOperationException("У каждого этапа конвейера должен быть указан идентификатор id. Исправьте YAML в файлах настроек.");
+            cards = steps.GroupBy(step => step.Block ?? step.Id)
                 .Select(group => new Card(group.Key, group.First().Kind, group.First().Needs, group.ToArray())).ToArray();
             var referenced = cards.SelectMany(card => card.Parents).ToHashSet(StringComparer.Ordinal);
             var terminals = cards.Where(card => card.Kind != "v8.cleanup" && !referenced.Contains(card.Id))

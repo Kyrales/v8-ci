@@ -319,6 +319,28 @@ public sealed class PipelineViewTests
 
 public sealed class PipelineDesignerViewTests
 {
+    [Theory]
+    [InlineData("{step: v8.prepare}")]
+    [InlineData("{id: '', step: v8.prepare}")]
+    public async Task ExpandedPipelineWithMissingStageIdShowsDiagnostic(string step)
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-designer-invalid-id-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, $"version: 2\npipelines:\n  ci:\n    steps: [{step}]\n");
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var view = new PipelineDesigner(new ConfigurationForm(documents, path, "orchestrator"));
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), text =>
+                    text.Text.Contains("должен быть указан идентификатор id", StringComparison.Ordinal));
+                Assert.False(documents.IsDirty);
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     [Trait("Category", "Packaging")]
     public async Task SchemeCheckUsesTheDraftAndResetsAfterAnEdit()
