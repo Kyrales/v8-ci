@@ -97,21 +97,23 @@ public partial class PipelineDesigner : UserControl
             current = preferred is not null && names.Contains(preferred) ? preferred : names.FirstOrDefault();
         draft = current is null ? null : GetDraft(current);
         Render();
-        RestoreStreamFocusLater(target);
+        RestoreEditorFocusLater(target);
     }
 
-    private void RestoreStreamFocusLater(string target)
+    private void RestoreEditorFocusLater(string target)
     {
-        if (!target.StartsWith("vanessa-", StringComparison.Ordinal)) return;
+        if (!(target.StartsWith("vanessa-", StringComparison.Ordinal) ||
+            target.StartsWith("exec-", StringComparison.Ordinal) ||
+            target.StartsWith("check-", StringComparison.Ordinal))) return;
         var current = draft;
         _ = Dispatcher.BeginInvoke(() =>
         {
             if (IsLoaded && ReferenceEquals(draft, current))
-                RestoreStreamFocus(target);
+                RestoreEditorFocus(target);
         }, System.Windows.Threading.DispatcherPriority.ContextIdle);
     }
 
-    private void RestoreStreamFocus(string id)
+    private void RestoreEditorFocus(string id)
     {
         foreach (var element in LogicalDescendants(this))
             if (System.Windows.Automation.AutomationProperties.GetAutomationId(element) == id)
@@ -895,6 +897,7 @@ public partial class PipelineDesigner : UserControl
             var id = stage.Steps[0].Id;
             var firstRow = new DockPanel();
             var timeout = TimeoutEditor(id);
+            SetExecEditorId(timeout, id, "timeout");
             timeout.Width = 76;
             var timeoutField = Field("Таймаут, мин", timeout);
             DockPanel.SetDock(timeoutField, Dock.Left);
@@ -904,10 +907,12 @@ public partial class PipelineDesigner : UserControl
             panel.Children.Add(PathField(id, "cwd", "Рабочая папка", folder: true));
 
             var arguments = ListSetting(id, "args", "Аргументы", true);
+            SetExecEditorId(arguments, id, "args");
             arguments.MinLines = 3;
             arguments.MinHeight = 72;
             panel.Children.Add(Field("Аргументы по одному на строку", arguments));
             var variables = ListSetting(id, "env", "Переменные окружения", true);
+            SetExecEditorId(variables, id, "env");
             variables.MinHeight = 60;
             panel.Children.Add(Field("Переменные окружения по одной на строку", variables));
         }
@@ -1008,6 +1013,7 @@ public partial class PipelineDesigner : UserControl
     private FrameworkElement PathField(string id, string key, string label, bool folder)
     {
         var input = Setting(id, key, label);
+        SetExecEditorId(input, id, key);
         var caption = folder ? "Выбрать рабочую папку" : "Выбрать программу";
         var browse = Button("…", () =>
         {
@@ -1021,12 +1027,16 @@ public partial class PipelineDesigner : UserControl
         browse.ToolTip = caption;
         browse.Margin = new Thickness(6, 0, 0, 0);
         System.Windows.Automation.AutomationProperties.SetName(browse, caption);
+        SetExecEditorId(browse, id, key + "-browse");
         var row = new DockPanel();
         DockPanel.SetDock(browse, Dock.Right);
         row.Children.Add(browse);
         row.Children.Add(input);
         return Field(label, row);
     }
+
+    private static void SetExecEditorId(FrameworkElement element, string step, string field) =>
+        System.Windows.Automation.AutomationProperties.SetAutomationId(element, $"exec-{step}-{field}");
 
     private TextBox ListSetting(string id, string key, string label, bool lines = false)
     {
@@ -1053,7 +1063,7 @@ public partial class PipelineDesigner : UserControl
             var target = args.NewFocus is FrameworkElement focused
                 ? System.Windows.Automation.AutomationProperties.GetAutomationId(focused) : "";
             Change(() => change(text));
-            RestoreStreamFocusLater(target);
+            RestoreEditorFocusLater(target);
         };
         return box;
     }

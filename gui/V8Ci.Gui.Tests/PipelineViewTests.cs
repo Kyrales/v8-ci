@@ -443,6 +443,24 @@ public sealed class PipelineDesignerViewTests
                 Assert.Equal(new[] { "  padded  ", "", "last", "" },
                     Assert.IsType<System.Text.Json.Nodes.JsonArray>(draft.ReadSetting("script", "args"))
                         .Select(value => value!.GetValue<string>()));
+                TextBox Input(string field) => Descendants(view).OfType<TextBox>().Single(box =>
+                    System.Windows.Automation.AutomationProperties.GetAutomationId(box) == $"exec-script-{field}");
+                var window = new Window { Content = view, Width = 900, Height = 750, ShowInTaskbar = false };
+                try
+                {
+                    window.Show();
+                    var command = Input("command");
+                    var oldFolder = Input("cwd");
+                    command.Text = "changed.exe";
+                    command.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(
+                        System.Windows.Input.Keyboard.PrimaryDevice, 0, command, oldFolder)
+                        { RoutedEvent = System.Windows.Input.Keyboard.LostKeyboardFocusEvent });
+                    view.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                    Assert.NotSame(oldFolder, Input("cwd"));
+                    Assert.True(Input("cwd").IsFocused);
+                    Assert.Equal("changed.exe", draft.ReadSetting("script", "command")?.ToString());
+                }
+                finally { window.Close(); }
                 Assert.Equal(yaml, File.ReadAllText(path));
             });
         }
