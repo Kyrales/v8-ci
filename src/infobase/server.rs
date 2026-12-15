@@ -317,11 +317,7 @@ impl<'operations> ServerProvider<'operations> {
         lease_operations: Option<Arc<dyn ServerOperations>>,
         assignments_from_plan: bool,
     ) -> Result<Self, ServerProviderError> {
-        validate(&config, assignments_from_plan)?;
-        config.cluster_endpoint =
-            DatabaseLockKey::new(&config.cluster_endpoint, &config.assignments.prepare)?
-                .normalized_endpoint()
-                .to_owned();
+        config.cluster_endpoint = validate(&config, assignments_from_plan)?;
         config.assignments.prepare = config.assignments.prepare.trim().to_owned();
         config.assignments.yaxunit = config.assignments.yaxunit.trim().to_owned();
         config.assignments.va = config.assignments.va.trim().to_owned();
@@ -334,7 +330,7 @@ impl<'operations> ServerProvider<'operations> {
     }
 
     pub fn validate(&self) -> Result<(), ServerProviderError> {
-        validate(&self.config, self.assignments_from_plan)
+        validate(&self.config, self.assignments_from_plan).map(|_| ())
     }
 
     pub async fn restore_prepare(
@@ -1123,27 +1119,22 @@ fn combine_session_barrier(
     }
 }
 
-fn validate(config: &ServerProviderConfig, assignments_from_plan: bool) -> Result<(), ServerProviderError> {
-    let names = [
-        config.assignments.prepare.trim(),
-        config.assignments.yaxunit.trim(),
-    ]
-    .into_iter()
-    .chain(config.assignments.va_names())
-    .collect::<Vec<_>>();
-    if assignments_from_plan {
-        if config.assignments.prepare.trim().is_empty() {
-            return Err(ServerProviderError::InvalidAssignment);
-        }
-    } else {
-        if names.iter().any(|name| name.is_empty()) {
+fn validate(
+    config: &ServerProviderConfig,
+    assignments_from_plan: bool,
+) -> Result<String, ServerProviderError> {
+    if !assignments_from_plan {
+        let names = [config.assignments.prepare.trim(), config.assignments.yaxunit.trim()]
+            .into_iter()
+            .chain(config.assignments.va_names());
+        if names.into_iter().any(str::is_empty) {
             return Err(ServerProviderError::InvalidAssignment);
         }
         if config.assignments.validate_names().is_err() {
             return Err(ServerProviderError::AssignmentCollision);
         }
     }
-    DatabaseLockKey::new(&config.cluster_endpoint, &config.assignments.prepare)?;
+    let endpoint = DatabaseLockKey::normalize_endpoint(&config.cluster_endpoint)?;
     if config.locks.timeout.is_zero() {
         return Err(ServerProviderError::InvalidLockTimeout);
     }
@@ -1190,7 +1181,7 @@ fn validate(config: &ServerProviderConfig, assignments_from_plan: bool) -> Resul
         lock::inspect_shared_protocol_files(&root)?;
         lock::verify_exclusive_semantics_with_mode(&root, LockAccessMode::Shared)?;
     }
-    Ok(())
+    Ok(endpoint)
 }
 
 fn ensure_active(cancellation: &CancellationToken) -> Result<(), ServerProviderError> {
