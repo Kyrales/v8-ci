@@ -1694,23 +1694,28 @@ public sealed class RunViewModelTests
     [InlineData(true)]
     public async Task ArtifactsIdentifyVanessaGroupsAndKeepLegacyFilesSeparate(bool useRunnerDirectories)
     {
-        await WithRun((model, _, _) =>
+        await WithRun(async (model, _, root) =>
         {
             var plan = new[]
             {
-                new PlannedStage("v8.test.va.sales", 0, "Vanessa · Продажи", "") { Kind = "v8.test.va", VaGroupIndex = 0, IncludeTags = ["Продажи"] },
+                new PlannedStage("smoke", 0, "Vanessa · Продажи", "") { Kind = "v8.test.va", VaGroupIndex = 0, IncludeTags = ["Продажи"] },
                 new PlannedStage("v8.test.va.procurement", 1, "Vanessa · Закупки", "") { Kind = "v8.test.va", VaGroupIndex = 1 },
                 new PlannedStage("report.publish", 2, "Отчеты Allure", "")
             };
             var salesFolder = useRunnerDirectories ? "v8.test.va.1" : plan[0].Id;
             var purchasesFolder = useRunnerDirectories ? "v8.test.va.2" : plan[1].Id;
-            string[] paths = [$"results/tests/va/{salesFolder}/attempt-1/result.json",
+            var detailPath = $"results/tests/va/{salesFolder}/attempt-1/smoke-result.json";
+            string[] paths = [detailPath,
                 $"results/diagnostics/va/{salesFolder}/attempt-1/log.txt",
                 $"results/tests/va/{purchasesFolder}/attempt-1/result.json",
                 "results/tests/va/attempt-1/legacy.json", "results/publications/report.publish/report.html",
                 "results/sonar/sonar.scan/result.json", "prepared/prepared.dt", "steps/one/log.txt"];
-            var observation = new RunObservation("run", Path.GetTempPath(), "terminal", false, [], plan)
-                { Artifacts = paths.Select(path => new ObservedArtifact(path, path, 0, "")).ToArray() };
+            var detail = Path.Combine(root, detailPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(detail)!);
+            await File.WriteAllTextAsync(detail, """{"status":"failed","name":"Smoke test"}""");
+            var observation = new RunObservation("run", root, "terminal", false,
+                [new ObservedStage("smoke", "test-failed", [new StageAttempt(1, "test-failed", null)], null)], plan)
+                { Artifacts = paths.Select(path => new ObservedArtifact(path, path, path == detailPath ? new FileInfo(detail).Length : 0, "")).ToArray() };
             typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model, observation);
 
             var sections = model.ResultArtifactSections;
@@ -1726,7 +1731,7 @@ public sealed class RunViewModelTests
             Assert.Contains(sections, section => section.Name == "SonarQube");
             Assert.Equal("Служебные файлы", sections[^1].Name);
             Assert.Equal(2, sections[^1].Folders.Count);
-            return Task.CompletedTask;
+            Assert.Equal(new[] { "Smoke test" }, await model.ReadStageDetailAsync("smoke", "failed", default));
         });
     }
 

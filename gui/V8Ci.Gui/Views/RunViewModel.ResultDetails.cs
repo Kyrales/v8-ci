@@ -34,7 +34,6 @@ public sealed partial class RunViewModel
                 file.RelativePath.EndsWith("-result.json", StringComparison.Ordinal))).ToArray();
         var files = FindDetails(directory);
         if (files.Length == 0 && kind == "v8.test.va" && stage.VaGroupIndex is not null &&
-            stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal) &&
             VanessaArtifactStage(run, stage.Id)?.Id == stage.Id)
         {
             directory = $"results/tests/va/{stage.Id}/attempt-{attempt}";
