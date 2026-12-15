@@ -387,6 +387,39 @@ public sealed class RunObservationTests
 public sealed class RunSummaryTableTests
 {
     [Fact]
+    public void SyntaxStatusUsesTheTestStatusColumnAboveTheTestHeader()
+    {
+        Sta.Run(() =>
+        {
+            var table = new V8Ci.Gui.Views.RunSummaryTable
+            {
+                Rows =
+                [
+                    new("syntax", "Синтаксическая проверка", "", "Успешно", "succeeded", null, null, null, 482, 0, true),
+                    new("unit", "YAxUnit", "", "В работе", "running", null, null, null, null, null, false),
+                ],
+            };
+            var grid = Assert.IsType<System.Windows.Controls.Grid>(table.Content);
+            var texts = Children(table).OfType<System.Windows.Controls.TextBlock>().ToArray();
+            var syntaxStatus = Assert.Single(texts, text => text.Text == "✓  Успешно");
+            var testStatus = Assert.Single(texts, text => text.Text == "▶  В работе");
+            var testHeader = Assert.Single(texts, text => text.Text == "Тесты");
+            Assert.Equal(1, System.Windows.Controls.Grid.GetColumn(syntaxStatus));
+            Assert.Equal(System.Windows.Controls.Grid.GetColumn(testStatus), System.Windows.Controls.Grid.GetColumn(syntaxStatus));
+            Assert.True(System.Windows.Controls.Grid.GetRow(syntaxStatus) < System.Windows.Controls.Grid.GetRow(testHeader));
+            Assert.True(System.Windows.Controls.Grid.GetRow(testHeader) < System.Windows.Controls.Grid.GetRow(testStatus));
+            Assert.DoesNotContain(texts, text => text.Text == "Статус");
+            foreach (var width in new[] { 820d, 1920d })
+            {
+                table.Measure(new System.Windows.Size(width, double.PositiveInfinity));
+                table.Arrange(new System.Windows.Rect(0, 0, width, table.DesiredSize.Height));
+                var origin = new System.Windows.Point();
+                Assert.Equal(syntaxStatus.TranslatePoint(origin, grid).X, testStatus.TranslatePoint(origin, grid).X, 2);
+            }
+        });
+    }
+
+    [Fact]
     public void RunSummaryOnlyLinksPositiveFailuresErrorsAndInfrastructure()
     {
         Sta.Run(() =>

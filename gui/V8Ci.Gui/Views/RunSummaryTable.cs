@@ -29,32 +29,27 @@ public sealed class RunSummaryTable : UserControl
     private void Render()
     {
         var focused = IsKeyboardFocusWithin ? (KeyboardFocus() as FrameworkElement)?.Tag : null;
-        var list = new StackPanel();
-        Content = list;
+        var grid = new Grid();
+        foreach (var width in new[] { new GridLength(3, GridUnitType.Star), new(1, GridUnitType.Star), new(57), new(60), new(57), new(85), new(69) })
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = width });
+        Content = grid;
         var rows = Rows ?? [];
         foreach (var syntax in rows.Where(row => row.IsSyntax))
         {
             var line = new WrapPanel { Margin = new Thickness(12, 6, 12, 6), VerticalAlignment = VerticalAlignment.Center };
             line.Children.Add(RunAppearance.Icon(this, "v8.syntax"));
             line.Children.Add(Text(syntax.Name, true));
-            if (syntax.State == "infra-failed")
-                line.Children.Add(Link(syntax, syntax.Status, "infrastructure", focused));
             line.Children.Add(Text("Ошибок", ink: RunAppearance.Muted));
             line.Children.Add(Count(syntax, syntax.Errors, "errors", focused));
             line.Children.Add(Text("Пропущено", ink: RunAppearance.Muted));
             line.Children.Add(Text(Label(syntax.Skipped), true));
-            list.Children.Add(new Border { Background = RunAppearance.Panel, BorderBrush = RunAppearance.Line,
-                BorderThickness = new Thickness(0, 1, 0, 0), Child = line });
+            AddRow(grid, [line, Status(syntax, focused)]);
         }
         var tests = rows.Where(row => !row.IsSyntax).ToArray();
         if (tests.Length == 0) return;
-        var grid = new Grid();
-        foreach (var width in new[] { new GridLength(3, GridUnitType.Star), new(1, GridUnitType.Star), new(57), new(60), new(57), new(85), new(69) })
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = width });
-        AddRow(grid, ["Тесты", "Статус", "Всего", "Прошли", "Упали", "Пропущены", "Ошибки"], 0);
-        for (var index = 0; index < tests.Length; index++)
+        AddRow(grid, ["Тесты", "", "Всего", "Прошли", "Упали", "Пропущены", "Ошибки"], header: true);
+        foreach (var row in tests)
         {
-            var row = tests[index];
             var name = new DockPanel { Margin = new Thickness(12, 0, 4, 0) };
             name.Children.Add(RunAppearance.Icon(this, row.Name.Contains("YAxUnit", StringComparison.OrdinalIgnoreCase) ? "v8.test.yaxunit" : "v8.test.va"));
             var caption = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
@@ -69,20 +64,27 @@ public sealed class RunSummaryTable : UserControl
                     caption.Children.Add(label);
             }
             name.Children.Add(caption);
-            var (ink, mark) = RunAppearance.Status(row.State);
-            FrameworkElement status = row.State == "infra-failed" ? Link(row, mark + "  " + row.Status, "infrastructure", focused) : Text(mark + "  " + row.Status, ink: ink);
-            AddRow(grid, [name, status, Text(Label(row.Total), true), Text(Label(row.Passed), row.Passed > 0, row.Passed > 0 ? RunAppearance.Good : RunAppearance.Muted),
+            AddRow(grid, [name, Status(row, focused), Text(Label(row.Total), true), Text(Label(row.Passed), row.Passed > 0, row.Passed > 0 ? RunAppearance.Good : RunAppearance.Muted),
                 Count(row, row.Failed, "failed", focused), Text(Label(row.Skipped), row.Skipped > 0, row.Skipped > 0 ? RunAppearance.Amber : RunAppearance.Muted),
-                Count(row, row.Errors, "errors", focused)], index + 1, row.State);
+                Count(row, row.Errors, "errors", focused)], row.State);
         }
-        list.Children.Add(grid);
+    }
+
+    private FrameworkElement Status(RunTestRow row, object? focused)
+    {
+        var (ink, mark) = RunAppearance.Status(row.State);
+        var caption = mark + "  " + row.Status;
+        return row.State == "infra-failed"
+            ? Link(row, caption, "infrastructure", focused)
+            : Text(caption, ink: ink);
     }
 
     private static IInputElement? KeyboardFocus() => System.Windows.Input.Keyboard.FocusedElement;
 
-    private static void AddRow(Grid grid, IEnumerable<object> cells, int index, string? state = null)
+    private static void AddRow(Grid grid, IEnumerable<object> cells, string? state = null, bool header = false)
     {
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto, MinHeight = index == 0 ? 32 : 41 });
+        var index = grid.RowDefinitions.Count;
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto, MinHeight = header ? 32 : 41 });
         var failed = state is "test-failed" or "infra-failed";
         var background = new Border
         {
@@ -102,9 +104,10 @@ public sealed class RunSummaryTable : UserControl
         foreach (var cell in cells)
         {
             var element = cell as FrameworkElement ?? Text(cell.ToString() ?? "", ink: RunAppearance.Muted);
-            if (index == 0 && column == 0) element.Margin = new Thickness(16, 3, 5, 3);
+            if (header && column == 0) element.Margin = new Thickness(16, 3, 5, 3);
             element.VerticalAlignment = VerticalAlignment.Center;
-            if (column > 0) element.HorizontalAlignment = HorizontalAlignment.Center;
+            if (column == 1) element.HorizontalAlignment = HorizontalAlignment.Left;
+            else if (column > 1) element.HorizontalAlignment = HorizontalAlignment.Center;
             Grid.SetRow(element, index);
             Grid.SetColumn(element, column++);
             grid.Children.Add(element);
