@@ -26,8 +26,6 @@ public sealed class ConfigurationDocument : INotifyPropertyChanged
     public DocumentRole Role { get; }
     public bool IsEnvironment => Role is DocumentRole.Environment or DocumentRole.ProtectedEnvironment;
     internal bool HideReviewValues { get; set; }
-    internal string DiffText(string text) => !HideReviewValues && !IsEnvironment &&
-        System.IO.Path.GetExtension(Path).ToLowerInvariant() is ".yaml" or ".yml" ? text : ReviewText(text);
     internal string ReviewText(string text) => HideReviewValues ? "Неизвестные значения скрыты. Проверьте список документов и изменения путей." : IsEnvironment ? "Настройки окружения: значения скрыты." :
         SecretReviewText.Mask(text, System.IO.Path.GetExtension(Path).Equals(".json", StringComparison.OrdinalIgnoreCase));
     public string OriginalText { get; private set; }

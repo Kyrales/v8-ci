@@ -55,6 +55,8 @@ public sealed class RemoteSnapshotTests
                 sourceLabel: "Источник: рабочая копия из ветки feature/saved");
             Assert.Equal("Источник: рабочая копия из ветки feature/saved", display.ResultBranchLabel);
             Assert.Single(display.ResultIssues);
+            Assert.Equal(new[] { "Failed test · Expected failure" },
+                await display.ReadStageDetailAsync("v8.test.yaxunit", "failed", default));
             Assert.True(display.HasAllureReport);
             Assert.Equal("https://reports.example.test/53",display.AllureReport!.AbsoluteUri);
             Assert.Equal(remote.Plan.Select(stage=>stage.Id),display.Stages.Select(stage=>stage.SourceId));
@@ -131,6 +133,8 @@ public sealed class RemoteSnapshotTests
 
     internal sealed class Fixture : IServerSsh
     {
+        private static readonly byte[] junit = Encoding.UTF8.GetBytes(
+            """<testsuite><testcase name="Failed test"><failure message="Expected failure"/></testcase></testsuite>""");
         private readonly string[] ids;
         internal Fixture(int count=5) => ids=new[]{"v8.prepare","v8.test.yaxunit","v8.make.cf","release.publish","v8.cleanup"}
             .Concat(Enumerable.Range(0,Math.Max(0,count-5)).Select(i=>"extra."+i)).ToArray();
@@ -143,6 +147,8 @@ public sealed class RemoteSnapshotTests
             var logs=ids.ToDictionary(id=>id,id=>id.Replace('.','_')+".log");
             var plan=JsonSerializer.Serialize(new {nodes=ids.Select((id,ordinal)=>new {id,ordinal,step=new {type="built-in",kind=id},dependencies=Array.Empty<object>()})});
             var artifacts=new Dictionary<string,object>{{"report",new{relative_path="results/publications/report.publish/result.json",size=report.Length,sha256=Convert.ToHexStringLower(SHA256.HashData(report))}}};
+            artifacts.Add("junit", new { relative_path = "results/tests/yaxunit/attempt-1/junit.xml", size = junit.Length,
+                sha256 = Convert.ToHexStringLower(SHA256.HashData(junit)) });
             if(IncludeCf)
             {
                 var cf=Encoding.UTF8.GetBytes("cf contents");
@@ -165,7 +171,16 @@ public sealed class RemoteSnapshotTests
             var prefix=Convert.ToHexStringLower(SHA256.HashData(bytes.Take(offset).ToArray()));
             return Task.FromResult(new ServerCommandResult(0,bytes.Length+"\n"+prefix+"\n"+(InvalidBase64?"!bad!":Convert.ToBase64String(bytes.Skip(offset).Take(131072).ToArray())),""));
         }
-        public Task DownloadAsync(string path,Stream target,CancellationToken ct)=>target.WriteAsync(path.EndsWith("release.cf",StringComparison.Ordinal)?Encoding.UTF8.GetBytes("cf contents"):report,ct).AsTask();
+        public Task DownloadAsync(string path, Stream target, CancellationToken ct)
+        {
+            var bytes = Path.GetFileName(path) switch
+            {
+                "release.cf" => Encoding.UTF8.GetBytes("cf contents"),
+                "junit.xml" => junit,
+                _ => report
+            };
+            return target.WriteAsync(bytes, ct).AsTask();
+        }
         public Task UploadAsync(Stream source,string path,CancellationToken ct)=>throw new NotSupportedException();
     }
 }

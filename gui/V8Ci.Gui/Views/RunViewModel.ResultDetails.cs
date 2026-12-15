@@ -23,25 +23,37 @@ public sealed partial class RunViewModel
             "v8.syntax" => $"results/tests/syntax/attempt-{attempt}",
             "v8.test.yaxunit" => $"results/tests/yaxunit/attempt-{attempt}",
             "v8.test.va" when stage.VaGroupIndex is { } index =>
-                $"results/tests/va/{(stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal) ? stage.Id : $"v8.test.va.{index + 1}")}/attempt-{attempt}",
+                $"results/tests/va/v8.test.va.{index + 1}/attempt-{attempt}",
             "v8.test.va" => $"results/tests/va/attempt-{attempt}",
             _ => null,
         };
         if (directory is null) return [];
-        var files = run.Artifacts.Where(file => file.RelativePath.StartsWith(directory + "/", StringComparison.Ordinal) &&
+        ObservedArtifact[] FindDetails(string folder) => run.Artifacts.Where(file => file.RelativePath.StartsWith(folder + "/", StringComparison.Ordinal) &&
             file.Size is >= 0 and <= 2 * 1024 * 1024 &&
             (file.RelativePath.EndsWith("/junit.xml", StringComparison.Ordinal) ||
                 file.RelativePath.EndsWith("-result.json", StringComparison.Ordinal))).ToArray();
+        var files = FindDetails(directory);
+        if (files.Length == 0 && kind == "v8.test.va" && stage.VaGroupIndex is not null &&
+            stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal) &&
+            VanessaArtifactStage(run, stage.Id)?.Id == stage.Id)
+        {
+            directory = $"results/tests/va/{stage.Id}/attempt-{attempt}";
+            files = FindDetails(directory);
+        }
         if (files.Length == 0) return [];
         string? remote = null;
+        var artifactFolder = ArtifactFolder(run, files[0].RelativePath);
         if (IsRemoteMode)
-            remote = await GetArtifactFolderAsync(new ResultArtifact("", directory, files.Length, true, ""), ct);
+        {
+            remote = await GetArtifactFolderAsync(new ResultArtifact("", artifactFolder, files.Length, true, ""), ct);
+            if (remote is null) return [];
+        }
         var results = new List<string>();
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
             var root = remote ?? run.Root;
-            var relative = remote is null ? file.RelativePath : file.RelativePath[(directory.Length + 1)..];
+            var relative = remote is null ? file.RelativePath : file.RelativePath[(artifactFolder.Length + 1)..];
             var path = new ResultLinks().ResolveArtifact(root, relative);
             if (path is null || new FileInfo(path).Length != file.Size) continue;
             try

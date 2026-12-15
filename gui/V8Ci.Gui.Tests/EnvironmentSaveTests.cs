@@ -21,6 +21,8 @@ public sealed class EnvironmentSaveTests
             var comparison = await documents.ReadExternalComparisonAsync(config, CancellationToken.None);
             Assert.DoesNotContain("canary", comparison.DiskText); Assert.DoesNotContain("canary", comparison.DraftText);
             Assert.Contains("${PASSWORD}", comparison.DiskText);
+            Assert.DoesNotContain("canary", comparison.DiskDiffText);
+            Assert.Contains("${PASSWORD}", comparison.DiskDiffText);
             var json = Path.Combine(root, "params.json"); await File.WriteAllTextAsync(json, "{\"Пароль\":\"json-canary\",\"token\":\"${TOKEN}\"}");
             await documents.AddDocumentAsync(json, DocumentRole.TestSettings, CancellationToken.None);
             comparison = await documents.ReadExternalComparisonAsync(json, CancellationToken.None);

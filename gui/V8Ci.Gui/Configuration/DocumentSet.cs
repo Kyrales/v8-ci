@@ -29,8 +29,8 @@ public sealed class ExternalComparison
         var disk = new ConfigurationDocument(document.Path, document.Role, bytes, document.ProtectionAlias).OriginalText;
         DiskText = document.ReviewText(disk);
         DraftText = document.ReviewText(document.Draft); DraftHash = document.DraftHash;
-        DiskDiffText = document.DiffText(disk);
-        DraftDiffText = document.DiffText(document.Draft);
+        DiskDiffText = document.ReviewText(disk);
+        DraftDiffText = document.ReviewText(document.Draft);
     }
 }
 

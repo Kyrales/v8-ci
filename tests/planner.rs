@@ -1676,6 +1676,38 @@ fn grouped_snapshot_rejects_partial_frontier_and_corrupt_group_identity() {
 }
 
 #[test]
+fn expanded_exec_orders_va_streams_without_changing_their_barrier() {
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/base.1CD");
+    let yaml = r#"
+version: 2
+default_pipeline: ci
+infobase: {type: file, seed: base.1CD}
+pipelines:
+  ci:
+    steps:
+      - {id: prep, step: v8.prepare}
+      - {id: precheck, step: exec, command: tools/check}
+      - {id: smoke, step: v8.test.va, block: checks, needs: [prep]}
+      - {id: report, step: report.publish, needs: [checks]}
+"#;
+    let runtime_yaml = yaml.replace("base.1CD", &seed.to_string_lossy().replace('\\', "/"));
+    let raw = serde_yaml::from_str(&runtime_yaml).unwrap();
+    let config = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    let smoke = plan.node(&id("smoke")).unwrap();
+    assert!(
+        smoke
+            .dependencies()
+            .contains(&Dependency::pipeline_terminal(vec![id("precheck")]))
+    );
+    let barrier = plan.node(&id("v8.test.va.barrier.checks")).unwrap();
+    assert_eq!(
+        barrier.dependencies(),
+        &[Dependency::all_selected_tests_terminal(vec![id("smoke")])]
+    );
+}
+
+#[test]
 fn expanded_executable_plan_keeps_catalog_ids() {
     use serde_yaml::{Value, to_value};
     use v8_ci::config::{RawConfig, validate_static};

@@ -33,8 +33,8 @@ internal static class UnifiedDiffView
     }
 
     internal static FrameworkElement Create(ConfigurationDocument document)
-        => Create(document.DiffText(document.OriginalText), document.DiffText(document.Draft),
-            document.IsEnvironment || document.HideReviewValues ? document.DiffText(document.Draft) : null);
+        => Create(document.ReviewText(document.OriginalText), document.ReviewText(document.Draft),
+            document.IsEnvironment || document.HideReviewValues ? document.ReviewText(document.Draft) : null);
 
     private static FrameworkElement Create(string before, string after, string? noChanges = null)
     {

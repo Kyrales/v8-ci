@@ -49,7 +49,9 @@ internal sealed class GraphViewport : DockPanel
         scroll.PreviewMouseWheel += PassWheelAtEdge;
         scroll.PreviewMouseLeftButtonDown += (_, args) =>
         {
-            if (args.OriginalSource is DependencyObject source && BeginPan(source, args.GetPosition(scroll))) args.Handled = true;
+            if (args.OriginalSource is not DependencyObject source || !BeginPan(source, args.GetPosition(scroll))) return;
+            if (scroll.CaptureMouse()) args.Handled = true;
+            else EndPan();
         };
         scroll.PreviewMouseMove += (_, args) =>
         {
@@ -158,7 +160,6 @@ internal sealed class GraphViewport : DockPanel
         {
             if (element is ButtonBase or ScrollBar) return false;
             if (element != scroll) continue;
-            if (!scroll.CaptureMouse()) return false;
             pan = (origin, scroll.HorizontalOffset, scroll.VerticalOffset);
             scroll.Cursor = Cursors.SizeAll;
             return true;

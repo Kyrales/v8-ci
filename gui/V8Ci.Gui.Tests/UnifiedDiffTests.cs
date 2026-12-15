@@ -70,7 +70,7 @@ public sealed class UnifiedDiffTests
     }
 
     [Fact]
-    public void ViewShowsRawYamlAndOmitsEnvironmentValues()
+    public void ViewPreservesYamlLinesAndMasksLiteralSecrets()
     {
         Sta.Run(() =>
         {
@@ -81,9 +81,12 @@ public sealed class UnifiedDiffTests
                   max_parallel: 4
                 sonar:
                   token: ${SONAR_TOKEN_OLD}
+                infobase:
+                  password: legacy-canary
                 """));
             file.Draft = file.OriginalText.Replace("max_parallel: 4", "max_parallel: 6")
-                .Replace("SONAR_TOKEN_OLD", "SONAR_TOKEN_NEW");
+                .Replace("SONAR_TOKEN_OLD", "SONAR_TOKEN_NEW")
+                .Replace("legacy-canary", "${IB_PASSWORD}");
             var env = new ConfigurationDocument(".env", DocumentRole.Environment, Encoding.UTF8.GetBytes("APP_TOKEN=original"));
             env.Draft = "APP_TOKEN=changed";
             var tabs = UnifiedDiffView.CreateTabs([file, env], ["server"]);
@@ -96,6 +99,8 @@ public sealed class UnifiedDiffTests
             Assert.Contains("+   max_parallel: 6", text);
             Assert.Contains("${SONAR_TOKEN_OLD}", text);
             Assert.Contains("${SONAR_TOKEN_NEW}", text);
+            Assert.Contains("${IB_PASSWORD}", text);
+            Assert.DoesNotContain("legacy-canary", text);
             Assert.True(reader.IsReadOnly);
 
             var window = new Window { Content = tabs, Width = 1040, Height = 580, ShowInTaskbar = false };

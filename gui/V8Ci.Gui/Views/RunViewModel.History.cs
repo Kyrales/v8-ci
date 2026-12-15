@@ -85,13 +85,13 @@ public sealed partial class RunViewModel
         { Step = issue.Step is { } step ? MaskResult(step) : null, Code = MaskResult(issue.Code), Message = MaskResult(issue.Message) }).ToArray() ?? [];
     public IReadOnlyList<ResultArtifact> ResultArtifacts => CurrentRun is not { } run ? [] : run.Artifacts
         .GroupBy(artifact => ArtifactFolder(run, artifact.RelativePath), StringComparer.OrdinalIgnoreCase)
-        .OrderBy(group => ArtifactStageOrder(run, group.Key == "prepared" ? "v8.prepare" : ArtifactStage(group.Key)))
+        .OrderBy(group => ArtifactStageOrder(run, group.Key == "prepared" ? "v8.prepare" : ArtifactStage(run, group.Key)))
         .ThenBy(group => group.Key.StartsWith("results/tests/", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
         .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group =>
         {
             var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null ||
                 IsRemoteMode && RemoteArtifactLoader is not null && artifact.RelativePath.StartsWith("results/",StringComparison.Ordinal) && artifact.Sha256.Length == 64 && artifact.Size <= 64 * 1024 * 1024);
-            var stage = ArtifactStage(group.Key);
+            var stage = ArtifactStage(run, group.Key);
             var name = group.Key switch
             {
                 "results/publications/report.publish" => "Файлы отчёта",
@@ -104,7 +104,7 @@ public sealed partial class RunViewModel
             return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? IsRemoteMode ? "Получить и открыть" : "Открыть папку" : "Недоступно");
         }).ToArray();
     public IReadOnlyList<ResultArtifactSection> ResultArtifactSections => CurrentRun is not { } run ? [] : ResultArtifacts
-        .GroupBy(folder => ArtifactStage(folder.RelativePath))
+        .GroupBy(folder => ArtifactStage(run, folder.RelativePath))
         .Select(group =>
         {
             var stage = run.Plan.FirstOrDefault(stage => stage.Id == group.Key);
@@ -124,9 +124,10 @@ public sealed partial class RunViewModel
             return new ResultArtifactSection(MaskResult(name), kind, MaskResult(stage?.GroupDetails ?? ""), group.ToArray());
         }).OrderBy(section => section.Kind.Length == 0).ToArray();
 
-    private static string ArtifactStage(string folder) => folder switch
+    private static string ArtifactStage(RunObservation run, string folder) => folder switch
     {
-            _ when IsVanessaFolder(folder) && folder.Count(ch => ch == '/') == 3 => folder[(folder.LastIndexOf('/') + 1)..],
+            _ when IsVanessaFolder(folder) && folder.Count(ch => ch == '/') == 3 =>
+                VanessaArtifactStage(run, folder[(folder.LastIndexOf('/') + 1)..])?.Id ?? "",
             "results/tests/syntax" or "results/diagnostics/syntax" => "v8.syntax",
             "results/tests/yaxunit" or "results/diagnostics/yaxunit" => "v8.test.yaxunit",
             "results/tests/va" or "results/diagnostics/va" => "v8.test.va",
@@ -144,6 +145,14 @@ public sealed partial class RunViewModel
     private static bool IsVanessaFolder(string path) => path.StartsWith("results/tests/va/", StringComparison.Ordinal) ||
         path.StartsWith("results/diagnostics/va/", StringComparison.Ordinal);
 
+    private static PlannedStage? VanessaArtifactStage(RunObservation run, string folder)
+    {
+        var groups = run.Plan.Where(stage => !stage.IsVaBarrier &&
+            (stage.VaGroupIndex is not null || stage.Kind == "v8.test.va" || stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal)));
+        return groups.FirstOrDefault(stage => stage.VaGroupIndex is { } index && folder == $"v8.test.va.{index + 1}") ??
+            groups.FirstOrDefault(stage => stage.Id == folder);
+    }
+
     internal static string ArtifactFolder(RunObservation run, string path)
     {
         path = path.Replace('\\', '/');
@@ -151,8 +160,7 @@ public sealed partial class RunViewModel
         if (parts.Length == 1) return ".";
         var depth = parts[0] == "results" && parts.Length >= 3 ? 2 : 1;
         if (parts.Length >= 4 && parts[0] == "results" && parts[1] is "tests" or "diagnostics" or "publications") depth = 3;
-        if (parts.Length >= 5 && IsVanessaFolder(path) && run.Plan.Any(stage => stage.Id == parts[3] && !stage.IsVaBarrier &&
-            (stage.VaGroupIndex is not null || stage.Kind == "v8.test.va" || stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal))))
+        if (parts.Length >= 5 && IsVanessaFolder(path) && VanessaArtifactStage(run, parts[3]) is not null)
             depth = 4;
         return string.Join('/', parts.Take(depth));
     }

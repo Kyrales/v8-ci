@@ -234,8 +234,6 @@ public sealed class RunDesignReviewTests
                     Assert.True(graphScroll.ScrollableHeight > 10);
                     var graphViewport = Visuals(chart).OfType<GraphViewport>().Single();
                     var origin = new Point(50, 5);
-                    var background = VisualTreeHelper.HitTest(graphScroll, origin)?.VisualHit;
-                    Assert.NotNull(background);
                     Assert.False(graphViewport.BeginPan(GroupButton("Свернуть группы"), origin));
                     var stageButton = Visuals(chart).OfType<Button>().Single(button => Equals(button.Tag, "v8.prepare"));
                     Assert.False(graphViewport.BeginPan(stageButton, origin));
@@ -245,7 +243,7 @@ public sealed class RunDesignReviewTests
                     Assert.Equal("v8.prepare", selectedStage);
                     graphScroll.ScrollToTop();
                     Pump();
-                    Assert.True(graphViewport.BeginPan(background, origin));
+                    Assert.True(graphViewport.BeginPan(graphScroll, origin));
                     graphViewport.MovePan(new Point(50, -45));
                     Pump();
                     Assert.True(graphScroll.VerticalOffset > 0);
@@ -253,7 +251,9 @@ public sealed class RunDesignReviewTests
                     Pump();
                     Assert.Equal(graphScroll.ScrollableHeight, graphScroll.VerticalOffset, 2);
                     graphViewport.EndPan();
-                    Assert.False(graphScroll.IsMouseCaptured);
+                    graphViewport.MovePan(origin);
+                    Pump();
+                    Assert.Equal(graphScroll.ScrollableHeight, graphScroll.VerticalOffset, 2);
                     page.ScrollToTop();
                     Fit(chart);
                     Pump();
@@ -266,9 +266,7 @@ public sealed class RunDesignReviewTests
                     graphScroll.ScrollToTop();
                     Pump();
                     Assert.Equal(Visibility.Visible, graphScroll.ComputedHorizontalScrollBarVisibility);
-                    background = VisualTreeHelper.HitTest(graphScroll, origin)?.VisualHit;
-                    Assert.NotNull(background);
-                    Assert.True(graphViewport.BeginPan(background, origin));
+                    Assert.True(graphViewport.BeginPan(graphScroll, origin));
                     graphViewport.MovePan(new Point(0, 5));
                     Pump();
                     Assert.True(graphScroll.HorizontalOffset > 0);

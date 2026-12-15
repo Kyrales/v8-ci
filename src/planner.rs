@@ -378,7 +378,7 @@ fn add_exec_barriers(nodes: &mut [LayoutNode]) {
                 Dependency::pipeline_terminal(preceding),
                 DependencyOrigin::ExecBarrier,
             );
-        } else {
+        } else if !matches!(nodes[index].payload(), ShapePayload::VaBarrier) {
             for (ordinal, id) in &execs {
                 if *ordinal < nodes[index].ordinal() {
                     nodes[index].add_dependency(
