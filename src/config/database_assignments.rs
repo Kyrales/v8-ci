@@ -68,37 +68,49 @@ mod selected_assignment_tests {
     use super::*;
     use crate::domain::{Plan, PlanExecution, PlanNode, StepId, StepOrdinal, StepPayload};
 
-    #[test]
-    fn expanded_plan_uses_only_bound_database_references() {
-        let prepare = PlanNode::new(
-            StepId::new("prep"),
+    fn expanded_single_step(kind: StepKind, database: Option<&str>) -> Plan {
+        let node = PlanNode::new(
+            StepId::new("stage"),
             StepOrdinal::new(0),
             StepPayload::BuiltIn {
-                kind: StepKind::Prepare,
+                kind,
                 timeout: None,
                 retry: 0,
             },
             vec![],
         )
-        .with_database_reference(Some("release_db".into()));
-        let plan = Plan::try_new_with_execution(
-            vec![prepare],
+        .with_database_reference(database.map(str::to_owned));
+        Plan::try_new_with_execution(
+            vec![node],
             PlanExecution {
                 mode: super::super::PipelineExecutionMode::Graph,
                 max_parallel: 1,
                 expanded: true,
             },
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn expanded_plan_uses_only_bound_database_references() {
+        let plan = expanded_single_step(StepKind::Prepare, Some("release_db"));
         let assigned = databases_for_plan(&plan).unwrap();
         assert_eq!(assigned.prepare, "release_db");
         assert!(assigned.yaxunit.is_empty());
         assert!(assigned.va.is_empty());
     }
+
+    #[test]
+    fn expanded_sonar_plan_leaves_profile_assignments_in_place() {
+        let plan = expanded_single_step(StepKind::SonarScan, None);
+        assert!(databases_for_plan(&plan).is_none());
+    }
 }
 
 pub(crate) fn databases_for_plan(plan: &crate::domain::Plan) -> Option<super::DatabaseAssignments> {
-    if !plan.execution().expanded {
+    if !plan.execution().expanded
+        || !plan.nodes().iter().any(|node| node.database_reference().is_some())
+    {
         return None;
     }
     let mut assignments = super::DatabaseAssignments::default();
