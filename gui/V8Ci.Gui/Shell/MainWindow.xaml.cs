@@ -120,6 +120,7 @@ public partial class MainWindow : Window
 
     private bool ReviewChanges(DocumentSet documents)
     {
+        documents.PrepareSchemaVersionForSave();
         var proposals = documents.Documents.Where(d => d.NeedsDiffApproval).Select(d => (Document: d, Hash: d.DraftHash, Text: d.Draft)).ToArray();
         foreach (var proposal in proposals)
         {

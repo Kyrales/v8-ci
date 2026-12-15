@@ -2,6 +2,8 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
 
@@ -15,7 +17,7 @@ public sealed class SourceEditorWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         SetResourceReference(BackgroundProperty, "BackgroundBrush"); SetResourceReference(ForegroundProperty, "TextBrush");
         var grid = new Grid { Margin = new Thickness(12) };
-        for (var i = 0; i < 5; i++) grid.RowDefinitions.Add(new RowDefinition { Height = i == 2 ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
+        for (var i = 0; i < 6; i++) grid.RowDefinitions.Add(new RowDefinition { Height = i == 3 ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
         var toolbar = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
         var select = new ComboBox { DisplayMemberPath = "Path", MinWidth = 240 };
         System.Windows.Automation.AutomationProperties.SetName(select, "Файл YAML или JSON");
@@ -40,15 +42,19 @@ public sealed class SourceEditorWindow : Window
         Grid.SetRow(path, 1); grid.Children.Add(path);
         var text = new TextBox { AcceptsReturn = true, AcceptsTab = true, FontFamily = new FontFamily("Consolas"), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
         System.Windows.Automation.AutomationProperties.SetName(text, "Исходный текст настроек");
-        Grid.SetRow(text, 2); grid.Children.Add(text);
+        text.IsInactiveSelectionHighlightEnabled = true;
+        var editor = new AdornerDecorator { Child = text };
+        var search = AddSearch(text, editor.AdornerLayer);
+        Grid.SetRow(search, 2); grid.Children.Add(search);
+        Grid.SetRow(editor, 3); grid.Children.Add(editor);
         var diagnostics = new ItemsControl { DisplayMemberPath = "DisplayMessage", Margin = new Thickness(0, 6, 0, 6), MaxHeight = 80 };
-        diagnostics.SetResourceReference(ForegroundProperty, "ErrorBrush"); Grid.SetRow(diagnostics, 3); grid.Children.Add(diagnostics);
+        diagnostics.SetResourceReference(ForegroundProperty, "ErrorBrush"); Grid.SetRow(diagnostics, 4); grid.Children.Add(diagnostics);
         var footer = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
         var status = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
         var saveButton = new Button { Content = "Сохранить", Margin = new Thickness(8, 0, 0, 0) };
         var close = new Button { Content = "Закрыть", Margin = new Thickness(8, 0, 0, 0) }; close.Click += (_, _) => Close();
         DockPanel.SetDock(close, Dock.Right); DockPanel.SetDock(saveButton, Dock.Right); footer.Children.Add(close); footer.Children.Add(saveButton); footer.Children.Add(status);
-        Grid.SetRow(footer, 4); grid.Children.Add(footer); Content = grid;
+        Grid.SetRow(footer, 5); grid.Children.Add(footer); Content = grid;
         void RefreshStatus()
         { var count = documents.Documents.Count(file => file.IsDirty); status.Text = count == 0 ? "Изменения сохранены" : $"Изменено файлов: {count}"; saveButton.IsEnabled = count > 0 && documents.Documents.Where(file => file.IsDirty).All(file => file.IsSyntaxValid && !file.IsReadOnly); }
         void Files(ConfigurationDocument? current)
@@ -85,5 +91,137 @@ public sealed class SourceEditorWindow : Window
         EventHandler changed = (_, _) => { if (Dispatcher.CheckAccess()) RefreshStatus(); else Dispatcher.BeginInvoke(RefreshStatus); };
         documents.Changed += changed; Closed += (_, _) => documents.Changed -= changed;
         Files(null); RefreshStatus();
+    }
+
+    private DockPanel AddSearch(TextBox source, AdornerLayer adorners)
+    {
+        var bar = new DockPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 8) };
+        var label = new TextBlock { Text = "Найти", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+        label.SetResourceReference(ForegroundProperty, "TextBrush");
+        bar.Children.Add(label);
+        var query = new TextBox { MinWidth = 100, VerticalContentAlignment = VerticalAlignment.Center };
+        System.Windows.Automation.AutomationProperties.SetName(query, "Найти в текущем файле");
+        var status = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+        status.SetResourceReference(ForegroundProperty, "MutedBrush");
+        var highlight = new SearchHighlight(source) { IsHitTestVisible = false };
+        adorners.Add(highlight);
+        source.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, _) => highlight.InvalidateVisual()));
+        void Button(string caption, string label, Action click)
+        {
+            var button = new Button { Content = caption, ToolTip = label, Margin = new Thickness(6, 0, 0, 0), MinWidth = 32 };
+            System.Windows.Automation.AutomationProperties.SetName(button, label);
+            button.Click += (_, _) => click();
+            DockPanel.SetDock(button, Dock.Right);
+            bar.Children.Add(button);
+        }
+
+        void CloseSearch()
+        {
+            bar.Visibility = Visibility.Collapsed;
+            highlight.SetMatch(-1, 0);
+            source.Focus();
+        }
+
+        void Find(bool reverse = false, bool includeSelection = false)
+        {
+            var needle = query.Text;
+            var content = source.Text;
+            status.Text = "";
+            highlight.SetMatch(-1, 0);
+            if (needle.Length == 0) { source.Select(source.SelectionStart, 0); return; }
+            var start = source.SelectionStart;
+            int match;
+            if (reverse)
+            {
+                match = start < needle.Length ? -1 : content.LastIndexOf(needle, start - 1, StringComparison.OrdinalIgnoreCase);
+                if (match < 0) match = content.LastIndexOf(needle, StringComparison.OrdinalIgnoreCase);
+            }
+            else
+            {
+                if (!includeSelection) start += source.SelectionLength;
+                match = content.IndexOf(needle, start, StringComparison.OrdinalIgnoreCase);
+                if (match < 0) match = content.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+            }
+            if (match < 0)
+            {
+                source.Select(source.SelectionStart, 0);
+                status.Text = "Нет совпадений";
+                return;
+            }
+            source.Select(match, needle.Length);
+            highlight.SetMatch(match, needle.Length);
+            var line = source.GetLineIndexFromCharacterIndex(match);
+            if (line < 0) return;
+            source.ScrollToLine(line);
+            var bounds = source.GetRectFromCharacterIndex(match);
+            if (bounds.IsEmpty) return;
+            if (bounds.Left < 0) source.ScrollToHorizontalOffset(Math.Max(0, source.HorizontalOffset + bounds.Left));
+            else if (bounds.Right > source.ViewportWidth)
+                source.ScrollToHorizontalOffset(source.HorizontalOffset + bounds.Left);
+        }
+
+        Button("×", "Закрыть поиск (Esc)", CloseSearch);
+        Button("↓", "Следующее совпадение (Enter, F3)", () => Find());
+        Button("↑", "Предыдущее совпадение (Shift+Enter, Shift+F3)", () => Find(reverse: true));
+        DockPanel.SetDock(status, Dock.Right);
+        bar.Children.Add(status);
+        bar.Children.Add(query);
+        query.TextChanged += (_, _) => Find(includeSelection: true);
+        source.TextChanged += (_, _) =>
+        {
+            if (bar.Visibility != Visibility.Visible) return;
+            if (source.IsKeyboardFocused) highlight.SetMatch(-1, 0);
+            else Find(includeSelection: true);
+        };
+        CommandBindings.Add(new CommandBinding(ApplicationCommands.Find, (_, _) =>
+        {
+            var selection = source.SelectedText;
+            bar.Visibility = Visibility.Visible;
+            if (selection.Length > 0 && !selection.Contains('\n') && !selection.Contains('\r')) query.Text = selection;
+            query.Focus();
+            query.SelectAll();
+        }));
+        InputBindings.Add(new KeyBinding(ApplicationCommands.Find, Key.F, ModifierKeys.Control));
+        PreviewKeyDown += (_, args) =>
+        {
+            if (bar.Visibility != Visibility.Visible) return;
+            if (args.Key == Key.Escape) CloseSearch();
+            else if (args.Key == Key.F3 || args.Key == Key.Enter && query.IsKeyboardFocused)
+                Find(reverse: Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
+            else return;
+            args.Handled = true;
+        };
+        return bar;
+    }
+
+    private sealed class SearchHighlight(TextBox source) : Adorner(source)
+    {
+        private static readonly Brush Fill = CreateFill();
+        private int index = -1;
+        private int length;
+
+        internal void SetMatch(int matchIndex, int matchLength)
+        {
+            index = matchIndex;
+            length = matchLength;
+            InvalidateVisual();
+        }
+
+        protected override void OnRender(DrawingContext drawingContext)
+        {
+            if (index < 0 || index + length > source.Text.Length) return;
+            var start = source.GetRectFromCharacterIndex(index);
+            var end = source.GetRectFromCharacterIndex(index + length - 1, trailingEdge: true);
+            if (start.IsEmpty || end.IsEmpty) return;
+            var area = Rect.Intersect(new Rect(start.TopLeft, end.BottomRight), new Rect(source.RenderSize));
+            if (!area.IsEmpty) drawingContext.DrawRectangle(Fill, null, area);
+        }
+
+        private static Brush CreateFill()
+        {
+            var fill = new SolidColorBrush(Color.FromArgb(95, 242, 197, 91));
+            fill.Freeze();
+            return fill;
+        }
     }
 }

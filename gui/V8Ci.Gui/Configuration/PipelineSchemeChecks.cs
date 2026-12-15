@@ -69,6 +69,10 @@ internal static class PipelineSchemeChecks
         }
         if (diagnostic == "pipeline graph contains a cycle")
             return new(false, new("В схеме есть замкнутая цепочка зависимостей."));
+        if (diagnostic == "invalid YAML configuration: missing field `version`")
+            return new(false, new("В разделе «Проект» откройте «Файлы настроек» и добавьте version: 2 в начало v8ci.yaml."));
+        if (diagnostic == "configuration requires an infobase")
+            return new(false, new("Настройте подключение к информационной базе в разделе «Проект», затем проверьте схему ещё раз."));
         if (diagnostic == "schema v2 release.publish must follow all declared release builders")
             return ForKind("release.publish", "Публикация должна выполняться после всех этапов сборки CF и CFE.");
         if (diagnostic == "schema v2 cleanup must be the terminal step after prepare")

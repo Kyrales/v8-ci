@@ -14,6 +14,10 @@ internal sealed partial class StageSettingsWindow
         bool secret = field.Input == StageInput.Secret;
         bool nameOnly = field.Input == StageInput.TokenName;
         var row = new DockPanel();
+        var suggested = SuggestionMarker();
+        suggested.Margin = new Thickness(8, 0, 0, 0);
+        DockPanel.SetDock(suggested, Dock.Left);
+        row.Children.Add(suggested);
         var reference = LabelText("");
         reference.MaxWidth = 265;
         reference.Margin = new Thickness(5, 0, 5, 0);
@@ -28,7 +32,10 @@ internal sealed partial class StageSettingsWindow
         {
             if (changing) return;
             if (nameOnly || field.Input == StageInput.File || !secret && reference.Visibility != Visibility.Visible)
+            {
                 field.Text = text;
+                field.SuggestedText = null;
+            }
             else
             {
                 if (field.Variable is null)
@@ -39,8 +46,12 @@ internal sealed partial class StageSettingsWindow
                 }
                 settings.EditVariable(field, text);
             }
+            UpdateSuggestion();
             UpdateMigration();
         }
+
+        void UpdateSuggestion() => suggested.Visibility = settings.ShowsSuggestedValue(field)
+            ? Visibility.Visible : Visibility.Collapsed;
 
         void ShowReference()
         {
@@ -61,6 +72,7 @@ internal sealed partial class StageSettingsWindow
             }
             else plain.Text = value;
             plain.IsReadOnly = !nameOnly && (secret || field.Variable is not null) && !settings.CanEditVariables;
+            UpdateSuggestion();
             changing = false;
             UpdateMigration();
         }
@@ -105,7 +117,7 @@ internal sealed partial class StageSettingsWindow
                     Select(enter.Text.Trim());
                 };
                 menu.Items.Add(new MenuItem { Header = "Указать имя переменной", Items = { new MenuItem { Header = enter, StaysOpenOnClick = true } } });
-                foreach (var name in settings.Variables(secret || nameOnly))
+                foreach (var name in settings.Variables(field))
                 {
                     var label = nameOnly ? name : "${" + name + "}";
                     var item = new MenuItem { Header = new TextBlock { Text = label }, IsChecked = name == field.Variable };
@@ -124,6 +136,30 @@ internal sealed partial class StageSettingsWindow
                 var chosen = picker is null ? PathEditor.Pick(this, field.Path, plain.Text, false) : picker(field.Path, plain.Text, false);
                 if (chosen is not null) plain.Text = PathEditor.SelectedValue(field.Path, plain.Text, chosen).Replace('\\', '/');
             });
+            var paths = PathEditor.StandardPaths(field.Key);
+            if (paths.Count > 0)
+            {
+                var choosePath = new Button { Content = ProjectFieldIcon("chevron") };
+                ActionButton(choosePath, "Стандартные пути: " + field.Label);
+                choosePath.Click += (_, _) =>
+                {
+                    var menu = new ContextMenu { PlacementTarget = choosePath, Placement = PlacementMode.Bottom };
+                    foreach (var path in paths)
+                    {
+                        var item = new MenuItem { Header = new TextBlock { Text = path }, IsChecked = field.Text == path };
+                        item.Click += (_, _) => Attempt(() =>
+                        {
+                            if (field.Variable is not null) settings.Bind(field, null);
+                            field.Text = path;
+                            field.SuggestedText = null;
+                            foreach (var refresh in refreshBindings) refresh();
+                        });
+                        menu.Items.Add(item);
+                    }
+                    choosePath.ContextMenu = menu;
+                    menu.IsOpen = true;
+                };
+            }
         }
         if (secret)
         {

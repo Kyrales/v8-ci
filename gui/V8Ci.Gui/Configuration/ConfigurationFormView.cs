@@ -349,7 +349,25 @@ public sealed partial class ConfigurationFormView : UserControl
                 menu.Items.Add(item);
             }
             browse.Click += (_, _) => { menu.PlacementTarget = browse; menu.IsOpen = true; };
-            DockPanel.SetDock(browse, Dock.Right); group.Children.Add(browse); group.Children.Add(pathInput);
+            DockPanel.SetDock(browse, Dock.Right); group.Children.Add(browse);
+            var paths = PathEditor.StandardPaths(field?.JsonPath ?? string.Join('.', keys));
+            if (paths.Count != 0)
+            {
+                var choose = new Button { Content = ProjectFieldIcon("chevron"), ToolTip = "Стандартные пути" };
+                System.Windows.Automation.AutomationProperties.SetName(choose, "Стандартные пути: " + Label(keys[^1]));
+                DockPanel.SetDock(choose, Dock.Right);
+                group.Children.Add(choose);
+                var choices = new ContextMenu { PlacementTarget = choose };
+                foreach (var path in paths)
+                {
+                    var option = new MenuItem { Header = new TextBlock { Text = path } };
+                    option.Click += (_, _) => Apply(() => form.SetValue(keys, JsonValue.Create(path)), true);
+                    choices.Items.Add(option);
+                }
+                choose.ContextMenu = choices;
+                choose.Click += (_, _) => choices.IsOpen = true;
+            }
+            group.Children.Add(pathInput);
             input = group;
         }
         Grid.SetColumn(input, 1); grid.Children.Add(input);

@@ -187,7 +187,7 @@ public sealed class DocumentSet
     {
         try { return await RefreshRunnerReferencesCoreAsync(ct, retainDetachedDrafts).ConfigureAwait(false); }
         catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
-        { ReferenceDiagnostics = ["Некорректный путь файла проекта runner."]; Notify(); return false; }
+        { ReferenceDiagnostics = ["Некорректный путь к файлу настроек проекта."]; Notify(); return false; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { ReferenceDiagnostics = ["Не удалось прочитать связанный файл настроек."]; Notify(); return false; }
     }
@@ -208,7 +208,7 @@ public sealed class DocumentSet
             if (File.Exists(local)) required.TryAdd(local, DocumentRole.RunnerLocal);
             ReferenceDiagnostics = [];
         }
-        else ReferenceDiagnostics = ["Путь проекта runner требует выбранного источника переменных окружения."];
+        else ReferenceDiagnostics = ["Для пути к файлу настроек проекта выберите источник переменных окружения."];
         var diagnostics = ReferenceDiagnostics.ToList();
         if (required.Any(entry => documents.TryGetValue(entry.Key, out var existing) && existing.Role != entry.Value))
         {
@@ -292,6 +292,55 @@ public sealed class DocumentSet
     public string? ReadYamlScalar(string documentPath, IReadOnlyList<string> keys) =>
         FindYaml(Get(documentPath).YamlRoot, keys) is YamlScalarNode scalar &&
         FieldValidation.ToJson(scalar) is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    internal void PutSchemaVersionFirst()
+    {
+        var document = Get(ConfigurationPath);
+        if (document.YamlRoot is not YamlMappingNode { Anchor.IsEmpty: true, Tag.IsEmpty: true } root ||
+            root.Children.Count == 0) return;
+        var entries = root.Children.ToArray();
+        var index = Array.FindIndex(entries, entry => entry.Key is YamlScalarNode { Value: "version" });
+        if (index < 0)
+        {
+            SetStageValue(document.Path, ["version"], JsonValue.Create(2));
+            return;
+        }
+        if (index == 0 || entries[index].Value is not YamlScalarNode value) return;
+        var key = entries[index].Key;
+        var text = document.Draft;
+        var first = entries[0].Key;
+        if (root.Style == MappingStyle.Flow)
+        {
+            int start = (int)key.Start.Index, end = (int)value.End.Index;
+            var comma = text.IndexOf(',', (int)entries[index - 1].Value.End.Index, start - (int)entries[index - 1].Value.End.Index);
+            if (comma < 0 || !text.AsSpan(comma + 1, start - comma - 1).Trim().IsEmpty) return;
+            document.Draft = text.Remove(comma, end - comma).Insert((int)first.Start.Index, text[start..end] + ", ");
+            return;
+        }
+        if (key.Start.Line != value.End.Line || key.Start.Column != first.Start.Column) return;
+        var lineStart = (int)key.Start.Index - (int)key.Start.Column + 1;
+        var lineEnd = text.IndexOf('\n', (int)value.End.Index);
+        var firstLineStart = (int)first.Start.Index - (int)first.Start.Column + 1;
+        if (!text.AsSpan(lineStart, (int)key.Start.Index - lineStart).Trim().IsEmpty ||
+            !text.AsSpan(firstLineStart, (int)first.Start.Index - firstLineStart).Trim().IsEmpty) return;
+        if (lineEnd >= 0)
+            document.Draft = text.Remove(lineStart, lineEnd + 1 - lineStart).Insert(firstLineStart, text[lineStart..(lineEnd + 1)]);
+        else
+        {
+            var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            document.Draft = text[..lineStart].Insert(firstLineStart, text[lineStart..] + newline);
+        }
+    }
+
+    internal void PrepareSchemaVersionForSave()
+    {
+        var config = Get(ConfigurationPath);
+        if (Recovery is not null || !config.IsDirty || !config.IsSyntaxValid || config.IsReadOnly ||
+            config.YamlRoot is not YamlMappingNode { Anchor.IsEmpty: true, Tag.IsEmpty: true } root) return;
+        if (config.SchemaVersion == 2 || !root.Children.ContainsKey(new YamlScalarNode("version")) &&
+            root.Children.TryGetValue(new YamlScalarNode("pipelines"), out var pipelines) && pipelines is YamlMappingNode)
+            PutSchemaVersionFirst();
+    }
 
     // Keep an unrelated pipeline and its comments intact when adding a common setting.
     internal void SetStageValue(string path, string[] keys, JsonNode? value)

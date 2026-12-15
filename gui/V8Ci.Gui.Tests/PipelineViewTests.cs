@@ -144,6 +144,51 @@ public sealed class PipelineViewTests
     }
 
     [Fact]
+    public void SourceEditorFindsMatchesInBothDirectionsAndWraps()
+    {
+        Sta.Run(() =>
+        {
+            var root = Directory.CreateTempSubdirectory("v8-ci-source-search-").FullName;
+            SourceEditorWindow? window = null;
+            try
+            {
+                const string yaml = "version: 2\nfirst: PIPELINE\nsecond: pipeline\n";
+                File.WriteAllText(Path.Combine(root, "v8ci.yaml"), yaml);
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
+                window = new SourceEditorWindow(documents, () => Task.FromResult(false));
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                window.Show();
+                var source = Descendants(window).OfType<TextBox>().Single(input => input.AcceptsReturn);
+                var query = Descendants(window).OfType<TextBox>().Single(input => System.Windows.Automation.AutomationProperties.GetName(input) == "Найти в текущем файле");
+                Assert.False(query.IsVisible);
+                System.Windows.Input.ApplicationCommands.Find.Execute(null, source);
+                Assert.True(query.IsVisible);
+                query.Text = "pipeline";
+                Assert.Equal("PIPELINE", source.SelectedText);
+                if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
+                {
+                    window.UpdateLayout();
+                    var content = (FrameworkElement)window.Content;
+                    RunDesignReviewTests.Capture(content, output, "source-editor-find", (int)content.ActualWidth, 1);
+                }
+                var next = Descendants(window).OfType<Button>().Single(button => Equals(button.Content, "↓"));
+                var previous = Descendants(window).OfType<Button>().Single(button => Equals(button.Content, "↑"));
+                next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal("pipeline", source.SelectedText);
+                next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal("PIPELINE", source.SelectedText);
+                previous.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal("pipeline", source.SelectedText);
+                query.Text = "missing";
+                Assert.Contains(Descendants(window).OfType<TextBlock>(), text => text.Text == "Нет совпадений");
+                Assert.False(documents.IsDirty);
+            }
+            finally { window?.Close(); Directory.Delete(root, true); }
+        });
+    }
+
+    [Fact]
     public void UnknownTestFormatStillOffersSourceWithoutChangingJson()
     {
         Sta.Run(() =>
@@ -393,6 +438,16 @@ public sealed class PipelineDesignerViewTests
                     Assert.True(FindButton("Проверить схему").IsVisible);
                     FindButton("Закрыть результаты проверки").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     Assert.False(HasText("Схема требует исправлений"));
+
+                    documents.SetDraft(path, yaml.Replace("version: 2", ""));
+                    await Check("добавьте version: 2 в начало v8ci.yaml");
+
+                    documents.SetDraft(path, yaml.Replace("infobase: {type: file}", ""));
+                    await Check("Настройте подключение к информационной базе в разделе «Проект»");
+                    Assert.False(HasText("configuration requires an infobase"));
+                    if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } profileOutput)
+                        RunDesignReviewTests.Capture(view, profileOutput, "scheme-check-missing-infobase", (int)view.ActualWidth, 1);
+
                     Assert.Equal(yaml, File.ReadAllText(path));
                 }
                 finally { window.Close(); }
@@ -606,21 +661,34 @@ public sealed class PipelineDesignerViewTests
         finally { Directory.Delete(root, true); }
     }
 
-    [Fact]
-    public async Task TemplateAndRemovalKeepDefaultAndAllowAnEmptyList()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("pipelines: {}\n")]
+    [InlineData("syntax: {}\n")]
+    [InlineData("version: 2\npipelines: {}\n")]
+    public async Task TemplateAndRemovalKeepDefaultAndAllowAnEmptyList(string? initialConfig)
     {
         var root = Directory.CreateTempSubdirectory("v8ci-designer-template-").FullName;
         try
         {
             var path = Path.Combine(root, "v8ci.yaml");
-            await File.WriteAllTextAsync(path, "version: 2\npipelines: {}\n");
+            if (initialConfig is not null) await File.WriteAllTextAsync(path, initialConfig);
             var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
             Sta.Run(() =>
             {
                 var form = new ConfigurationForm(documents, path, "orchestrator");
                 var view = new PipelineDesigner(form);
                 view.CreatePipelineFromTemplate("ci-template");
+                Assert.Equal(2, form.Document.SchemaVersion);
+                Assert.StartsWith("version: 2", form.Document.Draft);
+                if (initialConfig is null) Assert.False(File.Exists(path));
                 view.CreatePipelineFromTemplate("another");
+                view.CopyPipeline("ci-template", "copy");
+                Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(
+                    form.ReadValue(["pipelines", "ci-template"]), form.ReadValue(["pipelines", "copy"])));
+                form.SetValue(["pipelines", "copy", "description"], System.Text.Json.Nodes.JsonValue.Create("Независимая копия"));
+                Assert.NotEqual("Независимая копия", form.ReadValue(["pipelines", "ci-template", "description"])?.ToString());
+                view.RemovePipeline("copy");
                 view.ChoosePipeline("ci-template");
                 Assert.Equal("ci-template", form.ReadValue(["default_pipeline"])?.ToString());
                 var template = new PipelineDraft(form, "ci-template");

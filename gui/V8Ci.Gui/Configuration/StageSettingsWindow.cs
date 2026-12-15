@@ -213,6 +213,15 @@ internal sealed partial class StageSettingsWindow : Window
         return grid;
     }
 
+    private static TextBlock SuggestionMarker()
+    {
+        var marker = LabelText("*", 16, "AccentBrush", true);
+        marker.VerticalAlignment = VerticalAlignment.Center;
+        marker.ToolTip = "Подставлено автоматически";
+        AutomationProperties.SetName(marker, "Подставлено автоматически");
+        return marker;
+    }
+
     private FrameworkElement Editor(StageField field)
     {
         switch (field.Input)
@@ -224,16 +233,35 @@ internal sealed partial class StageSettingsWindow : Window
                 return flag;
             case StageInput.Choice:
                 var choice = new ComboBox { ItemsSource = field.Options, SelectedItem = field.Text, MinHeight = 35 };
-                choice.SelectionChanged += (_, _) => field.Text = choice.SelectedItem?.ToString() ?? "";
-                return choice;
+                var marker = field.IsSuggested ? SuggestionMarker() : null;
+                choice.SelectionChanged += (_, _) =>
+                {
+                    field.Text = choice.SelectedItem?.ToString() ?? "";
+                    if (marker is not null) marker.Visibility = Visibility.Collapsed;
+                    if (field.Key == "report.publish.allure.locks.mode")
+                        foreach (var refresh in refreshBindings) refresh();
+                };
+                if (marker is null) return choice;
+                return WithSuggestionMarker(choice, marker);
             case StageInput.Modes: return Modes(field);
             case StageInput.Variable or StageInput.VariableFile or StageInput.Secret or StageInput.TokenName or StageInput.File:
                 return BoundEditor(field);
             default:
                 var input = new TextBox { Text = field.Text, VerticalContentAlignment = VerticalAlignment.Center, MinHeight = 35 };
-                input.TextChanged += (_, _) => field.Text = input.Text;
-                return input;
+                var suggestion = field.IsSuggested ? SuggestionMarker() : null;
+                input.TextChanged += (_, _) =>
+                {
+                    field.Text = input.Text;
+                    if (suggestion is not null) suggestion.Visibility = Visibility.Collapsed;
+                };
+                return suggestion is null ? input : WithSuggestionMarker(input, suggestion);
         }
+    }
+
+    private static DockPanel WithSuggestionMarker(FrameworkElement editor, TextBlock marker)
+    {
+        marker.Margin = new Thickness(0, 0, 6, 0);
+        return new DockPanel { Children = { marker, editor } };
     }
 
     private static FrameworkElement Modes(StageField field)
@@ -264,8 +292,19 @@ internal sealed partial class StageSettingsWindow : Window
                 "config-log-integrity" => "Логическая целостность конфигурации", "incorrect-references" => "Некорректные ссылки",
                 _ => mode
             };
-            var box = new CheckBox { Content = LabelText(label, 13, "TextBrush"), IsChecked = selected.Contains(mode),
+            var caption = LabelText(label, 13, "TextBrush");
+            var marker = field.IsSuggested && selected.Contains(mode) ? SuggestionMarker() : null;
+            var box = new CheckBox { IsChecked = selected.Contains(mode),
                 ToolTip = mode, Margin = new Thickness(0, 5, 9, 5), VerticalContentAlignment = VerticalAlignment.Center };
+            if (marker is not null)
+            {
+                var captionRow = new StackPanel { Orientation = Orientation.Horizontal };
+                marker.Margin = new Thickness(0, 0, 4, 0);
+                captionRow.Children.Add(marker);
+                captionRow.Children.Add(caption);
+                box.Content = captionRow;
+            }
+            else box.Content = caption;
             AutomationProperties.SetName(box, label);
             if (grid.Children.Count % 2 == 0) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             Grid.SetRow(box, grid.Children.Count / 2);
@@ -275,6 +314,7 @@ internal sealed partial class StageSettingsWindow : Window
                 if (box.IsChecked == true) selected.Add(mode);
                 else selected.Remove(mode);
                 field.Text = string.Join(",", selected);
+                if (marker is not null) marker.Visibility = Visibility.Collapsed;
             };
             grid.Children.Add(box);
         }

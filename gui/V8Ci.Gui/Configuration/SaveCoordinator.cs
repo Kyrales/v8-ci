@@ -70,6 +70,7 @@ public sealed class SaveCoordinator
                 return Failure(documents, written, "Не определён целевой документ профиля.");
             if (selected is not null && documents.Recovery is { } prior && prior.Files.Any(file => !selected.Contains(file.Path)))
                 return Failure(documents, written, "Пакет восстановления относится к другой операции.");
+            if (selected is null || selected.Contains(documents.ConfigurationPath)) documents.PrepareSchemaVersionForSave();
             var dirty = documents.Documents.Where(d => d.IsDirty && (selected is null || selected.Contains(d.Path))).OrderBy(d => d.Role)
                 .ThenBy(d => d.Path, StringComparer.OrdinalIgnoreCase).ToArray();
             if (documents.HasUnresolvedWrites && dirty.Length == 0)

@@ -208,6 +208,11 @@ public sealed class EnvironmentWorkspace
     public string? ResolveAllureProjectIdFallback(IReadOnlyDictionary<string, string> snapshot, IReadOnlyList<string>? onlyStageIds = null)
     {
         if (!RequiresAllureFor(onlyStageIds) || !string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_PROJECT_ID"))) return null;
+        return AllureProjectIdFromBranch() ?? throw new InvalidOperationException("Название Git-ветки не позволяет вычислить ALLURE_PROJECT_ID. Задайте его в переменных проекта.");
+    }
+
+    internal string? AllureProjectIdFromBranch()
+    {
         var gitPath = Path.Combine(documents.Project.RepositoryPath, ".git");
         // Linked worktrees and submodules store a pointer instead of a .git directory.
         if (File.Exists(gitPath))
@@ -221,8 +226,7 @@ public sealed class EnvironmentWorkspace
         const string prefix = "ref: refs/heads/";
         var branch = head.StartsWith(prefix, StringComparison.Ordinal) ? head[prefix.Length..] : "local";
         var projectId = Regex.Replace(branch.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
-        if (projectId.Length == 0) throw new InvalidOperationException("Название Git-ветки не позволяет вычислить ALLURE_PROJECT_ID. Задайте его в переменных проекта.");
-        return projectId;
+        return projectId.Length == 0 ? null : projectId;
     }
 
     public bool RequiresAllureProjectId => documents.Get(documents.ConfigurationPath).Draft.Contains("${ALLURE_PROJECT_ID}", StringComparison.Ordinal);

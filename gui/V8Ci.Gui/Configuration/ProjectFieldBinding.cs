@@ -20,6 +20,26 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
         .OrderBy(variable => variable, StringComparer.OrdinalIgnoreCase)
         .ToArray();
 
+    internal IEnumerable<string> VariablesFor(string key)
+    {
+        var standard = key switch
+        {
+            "server" => "Server1C",
+            "user" => "ServerUser1C",
+            "password" => "ServerPassword1C",
+            "dbms.server" => "ServerPG",
+            "dbms.user" => "ServerUserPG",
+            "dbms.password" => "ServerPasswordPG",
+            _ => null
+        };
+        var secret = FieldCatalog.IsSecret(key);
+        var known = environment.Current.Entries.Select(entry => entry.Name)
+            .Concat(environment.DeclaredNames).Concat(ReferencedVariables)
+            .Where(name => IsSecretVariable(name) == secret).Order(StringComparer.OrdinalIgnoreCase);
+        return (standard is not null && (secret || !IsSecretVariable(standard)) ? known.Prepend(standard) : known)
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+    }
+
     public IReadOnlyList<string> AffectedProfiles(string variable)
     {
         if (form.ReadValue([]) is not JsonObject root) return [];

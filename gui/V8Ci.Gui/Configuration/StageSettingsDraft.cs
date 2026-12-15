@@ -18,6 +18,8 @@ internal sealed class StageField(string path, string group, string key, string l
     internal string[] Options => options;
     internal string? Hint => hint;
     internal string Text { get; set; } = initial;
+    internal string? SuggestedText { get; set; }
+    internal bool IsSuggested => SuggestedText is not null && Text == SuggestedText;
     private string Initial { get; } = initial;
     internal bool Changed => Text != Initial;
     internal void Reset() => Text = Initial;
@@ -88,9 +90,16 @@ internal sealed class StageField(string path, string group, string key, string l
 
 internal sealed class StageSettingsDraft
 {
+    private const string AllureLockRoot = "ALLURE_LOCK_ROOT";
+    private const string AllureProjectId = "ALLURE_PROJECT_ID";
+    private const string AllureGroup = "report.publish.allure";
+    private const string AllureLockModeKey = "report.publish.allure.locks.mode";
+    private const string LocalAllureLockRoot = ".v8-ci/locks";
     private readonly DocumentSet documents;
     private readonly EnvironmentWorkspace? environment;
     private readonly ProjectFieldBinding? bindings;
+    private readonly bool newAllureSettings;
+    private readonly Lazy<string?> branchAllureProjectId;
     private readonly Dictionary<string, string> originals;
     private readonly Dictionary<string, string> pending = new(StringComparer.OrdinalIgnoreCase);
     internal List<StageField> Fields { get; } = [];
@@ -103,6 +112,7 @@ internal sealed class StageSettingsDraft
     {
         this.documents = documents;
         this.environment = environment;
+        branchAllureProjectId = new Lazy<string?>(SuggestedAllureProjectId);
         bindings = environment is null ? null : new ProjectFieldBinding(documents, environment);
         originals = documents.Documents.Where(d => d.IsEnvironment || d.Role is DocumentRole.Orchestrator or DocumentRole.Runner or DocumentRole.RunnerLocal)
             .ToDictionary(d => d.Path, d => d.Draft, StringComparer.OrdinalIgnoreCase);
@@ -127,7 +137,15 @@ internal sealed class StageSettingsDraft
                 var unit = input == StageInput.Minutes ? 60000 : 1000;
                 if (ms % unit == 0) text = (ms / unit).ToString(CultureInfo.InvariantCulture);
             }
-            Fields.Add(new StageField(path, group, key, label, input, text, required, options ?? [], hint));
+            var savedDefault = raw is null && (input == StageInput.Modes || required && name == "request_timeout" && group == AllureGroup);
+            var field = new StageField(path, group, key, label, input,
+                savedDefault ? "" : text, required, options ?? [], hint) { Text = text };
+            if (!overridden && string.IsNullOrWhiteSpace(raw?.ToString()) && (input is StageInput.File or StageInput.VariableFile))
+                field.Text = PathEditor.ExistingStandardFile(key, path) ?? text;
+            if (environment is not null && string.IsNullOrWhiteSpace(text) && AllureVariable(key) is { } variable && !IsPrivate(variable))
+                field.Text = "${" + variable + "}";
+            if (field.Changed) field.SuggestedText = field.Text;
+            Fields.Add(field);
         }
         void Publication()
         {
@@ -142,11 +160,13 @@ internal sealed class StageSettingsDraft
                 Title = va ? "Vanessa Automation" : "YAxUnit";
                 group = va ? "tests.va" : "tests.yaxunit";
                 var reference = documents.ReadYamlScalar(documents.ConfigurationPath, ["project"]) ?? "v8project.yaml";
+                if (reference.Contains("${", StringComparison.Ordinal))
+                    throw new InvalidOperationException("Укажите путь к файлу настроек проекта в поле project.");
                 var canonical = DocumentPaths.Canonical(Path.GetFullPath(reference, documents.ConfigurationRoot));
                 var primary = documents.Documents.FirstOrDefault(d => d.Role == DocumentRole.Runner &&
                     d.Path.Equals(canonical, StringComparison.OrdinalIgnoreCase));
-                if (primary is null || string.IsNullOrWhiteSpace(primary.Draft))
-                    throw new InvalidOperationException("Нет файла проекта runner. Проверьте путь project в файлах настроек.");
+                if (primary is null)
+                    throw new InvalidOperationException("Не удалось открыть файл настроек проекта. Проверьте путь project в файлах настроек.");
                 source = new ConfigurationForm(documents, primary.Path, "runner");
                 var localPath = DocumentPaths.Canonical(Path.Combine(Path.GetDirectoryName(primary.Path)!, "v8project.local.yaml"));
                 if (documents.Documents.Any(d => d.Role == DocumentRole.RunnerLocal && d.Path.Equals(localPath, StringComparison.OrdinalIgnoreCase)))
@@ -163,7 +183,7 @@ internal sealed class StageSettingsDraft
                 var usesPrimary = local?.ReadValue([..group.Split('.'), "timeouts"]) is JsonObject limits && limits.ContainsKey("total_ms") && primaryLimit is not null;
                 var reset = usesPrimary ? primaryLimit!.ToString() : fallback.ToString(CultureInfo.InvariantCulture);
                 var inheritedFrom = usesPrimary ? Path.GetFileName(primary.Path)
-                    : inherited is null ? "стандартное значение runner" : "tests.execution_timeout_seconds";
+                    : inherited is null ? "значение по умолчанию" : "tests.execution_timeout_seconds";
                 Add("timeouts.total_ms", "Общий таймаут, мс", StageInput.Milliseconds,
                     hint: $"Если поле пустое, действует {reset} мс ({inheritedFrom}). Таймаут этапа может завершить запуск раньше.");
                 if (va)
@@ -192,19 +212,28 @@ internal sealed class StageSettingsDraft
                 group = "sonar";
                 Add("server_url", "Адрес сервера", StageInput.Variable, required: true);
                 Add("token_env", "Имя переменной с токеном", StageInput.TokenName, "SONAR_TOKEN");
-                Add("properties_file", "Файл настроек", StageInput.File, "sonar-project.properties");
+                Add("properties_file", "Файл настроек", StageInput.File);
                 Add("scanner.image", "Образ сканера", StageInput.Variable, required: true);
                 Add("scanner.transport", "Передача файлов", StageInput.Choice, "auto", options: ["auto", "mount", "copy"]);
                 break;
             case "report.publish":
                 Title = "Публикация в Allure";
-                group = "report.publish.allure";
+                group = AllureGroup;
+                newAllureSettings = main.ReadValue(group.Split('.')) is null;
                 Publication();
                 Add("service_url", "Адрес сервиса", StageInput.Variable, required: true);
                 Add("project_id", "Идентификатор проекта", StageInput.Variable, required: true);
                 Add("locks.mode", "Режим блокировок", StageInput.Choice, "shared", options: ["local", "shared"]);
+                var lockRoot = ConfiguredValue(AllureLockRoot)?.Trim();
+                if (environment is not null && newAllureSettings && !IsPrivate(AllureLockRoot) &&
+                    (string.IsNullOrEmpty(lockRoot) || !lockRoot.StartsWith('/') && !Path.IsPathFullyQualified(lockRoot)))
+                {
+                    Fields[^1].Text = "local";
+                    Fields[^1].SuggestedText = "local";
+                }
                 Add("locks.timeout", "Таймаут ожидания, с", StageInput.Seconds, "30");
-                Add("locks.root", "Каталог блокировок", StageInput.Variable, required: true);
+                Add("locks.root", "Каталог блокировок", StageInput.Variable, required: true,
+                    hint: "Для общего режима (shared) укажите каталог, доступный всем запускам CI.");
                 break;
             case "release.publish":
                 var flic = main.ReadValue(["release", "publish", "gitflic"]) is not null;
@@ -241,35 +270,71 @@ internal sealed class StageSettingsDraft
         Fields.Any(field => field.Input is StageInput.Secret or StageInput.TokenName &&
             string.Equals(field.Variable, name, StringComparison.OrdinalIgnoreCase));
 
-    internal IEnumerable<string> Variables(bool secret)
+    internal IEnumerable<string> Variables(StageField field)
     {
         var names = Fields.Select(f => f.Variable).OfType<string>();
         if (environment is not null)
             names = names.Concat(environment.Current.Entries.Select(e => e.Name)).Concat(environment.DeclaredNames);
         if (bindings is not null) names = names.Concat(bindings.ReferencedVariables);
-        return names.Distinct(StringComparer.OrdinalIgnoreCase).Where(name => IsPrivate(name) == secret)
-            .Order(StringComparer.OrdinalIgnoreCase);
+        var suggested = field.Key switch
+        {
+            "sonar.server_url" => new[] { "SONAR_HOST_URL" },
+            "sonar.token_env" => ["SONAR_TOKEN"],
+            "sonar.scanner.image" => ["SONAR_SCANNER_IMAGE"],
+            "release.publish.gitlab.api_url" => ["CI_API_V4_URL"],
+            "release.publish.gitlab.project" => ["CI_PROJECT_PATH"],
+            "release.publish.gitlab.token" => ["GITLAB_API_TOKEN"],
+            "release.publish.gitlab.registry_token" => ["CI_JOB_TOKEN"],
+            "release.publish.gitflic.token" => ["V8_CI_GITFLIC_TOKEN"],
+            "notify.send.telegram.chat_id" => ["TELEGRAM_CHAT_ID"],
+            "notify.send.telegram.token" => ["TELEGRAM_BOT_TOKEN"],
+            _ => AllureVariable(field.Key) is { } variable ? [variable] : Array.Empty<string>()
+        };
+        var secret = field.Input is StageInput.Secret or StageInput.TokenName;
+        return suggested.Where(name => secret || !IsPrivate(name))
+            .Concat(names.Where(name => IsPrivate(name) == secret).Order(StringComparer.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
     }
 
-    private string? OriginalValue(string name)
+    private static string? AllureVariable(string key) => key switch
     {
-        var value = environment?.ReadValue(name) ?? Environment.GetEnvironmentVariable(name);
-        if (environment is not null && name == "ALLURE_PROJECT_ID" && string.IsNullOrWhiteSpace(value))
-            return environment.ResolveAllureProjectIdFallback(new Dictionary<string, string>()) ?? value;
-        return value;
+        "report.publish.allure.service_url" => "ALLURE_SERVICE_URL",
+        "report.publish.allure.project_id" => AllureProjectId,
+        "report.publish.allure.locks.root" => AllureLockRoot,
+        _ => null
+    };
+
+    private string? ConfiguredValue(string name) => environment?.ReadValue(name) ?? Environment.GetEnvironmentVariable(name);
+
+    private string? SuggestedValue(StageField field) => field.Variable switch
+    {
+        AllureProjectId when string.IsNullOrWhiteSpace(ConfiguredValue(AllureProjectId)) => branchAllureProjectId.Value,
+        AllureLockRoot when environment is not null && string.IsNullOrWhiteSpace(ConfiguredValue(AllureLockRoot)) &&
+            Fields.Any(f => f.Key == AllureLockModeKey && f.Text == "local") => LocalAllureLockRoot,
+        _ => null
+    };
+
+    private string? SuggestedAllureProjectId()
+    {
+        try { return environment?.AllureProjectIdFromBranch(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
     }
+
+    internal bool ShowsSuggestedValue(StageField field) => field.Variable is { } name
+        ? !IsPrivate(name) && !pending.ContainsKey(name) && SuggestedValue(field) is not null
+        : field.IsSuggested;
 
     internal string Value(StageField field)
     {
         if (field.Variable is not { } name) return field.Input == StageInput.Secret ? "" : field.Text;
         if (field.Input != StageInput.Secret && IsPrivate(name)) return "";
-        return pending.GetValueOrDefault(name) ?? OriginalValue(name) ?? "";
+        return pending.GetValueOrDefault(name) ?? SuggestedValue(field) ?? ConfiguredValue(name) ?? "";
     }
 
     internal void EditVariable(StageField field, string value)
     {
         var name = field.Variable ?? throw new InvalidOperationException("Сначала выберите переменную.");
-        if (value == (OriginalValue(name) ?? "")) pending.Remove(name);
+        if (value == (ConfiguredValue(name) ?? "") && SuggestedValue(field) is null) pending.Remove(name);
         else pending[name] = value;
     }
 
@@ -287,14 +352,33 @@ internal sealed class StageSettingsDraft
 
     internal void Save()
     {
+        var variables = new Dictionary<string, string>(pending, StringComparer.OrdinalIgnoreCase);
+        var keepAllureIncomplete = false;
+        if (newAllureSettings)
+        {
+            var missing = Fields.FirstOrDefault(field => field.Input == StageInput.Variable && field.Required &&
+                string.IsNullOrWhiteSpace(Value(field)));
+            if (missing is not null)
+            {
+                if (Fields[0].Text != "disabled" || Fields.Any(field => field.Changed && !field.IsSuggested))
+                    throw new InvalidOperationException($"Для сохранения настроек Allure заполните поле «{missing.Label}».");
+                keepAllureIncomplete = true;
+                if (variables.Count == 0) return;
+            }
+        }
+        foreach (var field in Fields)
+            if ((field.Variable == AllureLockRoot || field.Variable == AllureProjectId && field.IsSuggested) &&
+                !IsPrivate(field.Variable) && SuggestedValue(field) is { } suggestion)
+                variables.TryAdd(field.Variable, suggestion);
         if (Fields[0].Input == StageInput.VariableFile && string.IsNullOrWhiteSpace(Fields[0].Text))
             foreach (var option in Fields.Skip(1)) option.Reset();
-        if (!Fields.Any(f => f.Changed) && pending.Count == 0) return;
+        if (!Fields.Any(f => f.Changed) && variables.Count == 0) return;
         if (originals.Any(pair => documents.Get(pair.Key).Draft != pair.Value))
             throw new InvalidOperationException("Настройки изменились. Закройте окно и откройте его заново.");
         var copy = documents.StageSettingsCopy();
-        var edits = Fields.Where(f => f.Changed).ToList();
-        foreach (var group in Fields.GroupBy(f => f.Group))
+        IReadOnlyList<StageField> fieldsToSave = keepAllureIncomplete ? [] : Fields;
+        var edits = fieldsToSave.Where(f => f.Changed).ToList();
+        foreach (var group in fieldsToSave.GroupBy(f => f.Group))
         {
             if (!group.Any(f => f.Changed)) continue;
             foreach (var field in group.Where(f => f.Required && !f.Changed))
@@ -310,10 +394,10 @@ internal sealed class StageSettingsDraft
                 throw new InvalidOperationException("Секретную переменную нельзя выбрать для открытого поля.");
             copy.SetStageValue(field.Path, field.Key.Split('.'), value);
         }
-        if (pending.Count != 0)
+        if (variables.Count != 0)
         {
             var workspace = environment?.ForDraft(copy) ?? throw new InvalidOperationException("Не загружено окружение проекта.");
-            foreach (var (name, value) in pending)
+            foreach (var (name, value) in variables)
             {
                 var related = Fields.Where(f => string.Equals(f.Variable, name, StringComparison.OrdinalIgnoreCase)).ToList();
                 if (related.Count == 0) continue;
@@ -329,7 +413,7 @@ internal sealed class StageSettingsDraft
         foreach (var change in changes)
             if (!change.IsSyntaxValid || documents.Get(change.Path).IsReadOnly)
                 throw new InvalidOperationException("Проверьте файл " + Path.GetFileName(change.Path) + " в редакторе настроек.");
-        var affected = pending.Keys.ToDictionary(name => name, name => bindings!.AffectedProfiles(name));
+        var affected = variables.Keys.ToDictionary(name => name, name => bindings!.AffectedProfiles(name));
         foreach (var change in changes)
             if (change.NeedsDiffApproval) documents.ProposeRewrite(change.Path, change.Draft);
             else documents.SetDraft(change.Path, change.Draft);

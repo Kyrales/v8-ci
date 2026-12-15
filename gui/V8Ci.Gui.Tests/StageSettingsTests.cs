@@ -272,16 +272,214 @@ public sealed class StageSettingsTests : IDisposable
     }
 
     [Fact]
-    public async Task DefaultRunnerNameAndInheritedTimeoutAreShownWithoutCreatingAFile()
+    public async Task MissingProjectSettingsCanBeFilledInAndSavedFromVanessa()
+    {
+        var path = Path.Combine(root, "v8ci.yaml");
+        var settingsPath = Path.Combine(root, "v8project.yaml");
+        await File.WriteAllTextAsync(path, "version: 2\npipelines: {ci: [v8.prepare, v8.test.va]}\n");
+        var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+        var unit = new StageSettingsDraft(documents, null, "v8.test.yaxunit");
+        Assert.Equal(settingsPath, Assert.Single(unit.Fields).Path);
+        var va = new StageSettingsDraft(documents, null, "v8.test.va");
+        va.Save();
+        Assert.False(documents.IsDirty);
+        va.Fields.Single(field => field.Key == "tests.va.params_path").Text = "tools/params.json";
+        va.Fields.Single(field => field.Key == "tools.va.epf_path").Text = "tools/vanessa.epf";
+        va.Fields.Single(field => field.Key == "tests.va.fail_fast").Text = "true";
+        va.Save();
+        Assert.False(File.Exists(settingsPath));
+        Assert.Equal("tools/params.json", documents.ReadYamlScalar(settingsPath, ["tests", "va", "params_path"]));
+        Assert.Equal("tools/vanessa.epf", documents.ReadYamlScalar(settingsPath, ["tools", "va", "epf_path"]));
+        var document = documents.Get(settingsPath);
+        if (document.NeedsDiffApproval) documents.ApproveRewrite(settingsPath, document.DraftHash);
+        var result = await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None);
+        Assert.True(result.Success, string.Join(" / ", result.Diagnostics));
+        Assert.True(File.Exists(settingsPath));
+    }
+
+    [Fact]
+    public async Task NewPipelineOffersVariablesBeforeTheyHaveValues()
+    {
+        var documents = await Load();
+        var settings = new StageSettingsDraft(documents, null, "report.publish");
+        var url = settings.Fields.Single(field => field.Key == "report.publish.allure.service_url");
+        var id = settings.Fields.Single(field => field.Key == "report.publish.allure.project_id");
+        Assert.Contains("ALLURE_SERVICE_URL", settings.Variables(url));
+        Assert.Contains("ALLURE_PROJECT_ID", settings.Variables(id));
+        settings.Bind(url, "ALLURE_SERVICE_URL");
+        Assert.Equal("${ALLURE_SERVICE_URL}", url.Text);
+        Assert.DoesNotContain("GITLAB_API_TOKEN", settings.Variables(url));
+    }
+
+    [Fact]
+    public async Task AllureBindsEmptyFieldsAndSavesValuesThroughTheProjectEnvironment()
+    {
+        var documents = await Load();
+        var envPath = Path.Combine(root, ".env");
+        await File.WriteAllTextAsync(envPath, "");
+        var environment = await EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
+        var settings = new StageSettingsDraft(documents, environment, "report.publish");
+        settings.Save();
+        Assert.False(documents.IsDirty);
+        var partial = new StageSettingsDraft(documents, environment, "report.publish");
+        partial.Fields.Single(field => field.Key.EndsWith(".service_url")).Text = "https://example.org";
+        partial.Fields.Single(field => field.Key.EndsWith(".locks.mode")).Text = "shared";
+        Assert.Contains("Каталог блокировок", Assert.Throws<InvalidOperationException>(partial.Save).Message);
+        Assert.False(documents.IsDirty);
+        var id = settings.Fields.Single(field => field.Key.EndsWith(".project_id"));
+        var locks = settings.Fields.Single(field => field.Key.EndsWith(".locks.root"));
+        Assert.Equal("ALLURE_PROJECT_ID", id.Variable);
+        Assert.Equal("ALLURE_LOCK_ROOT", locks.Variable);
+        settings.EditVariable(id, "template-project");
+        settings.EditVariable(locks, "build/locks");
+        Assert.False(settings.ShowsSuggestedValue(id));
+        Assert.False(settings.ShowsSuggestedValue(locks));
+        Assert.False(documents.IsDirty);
+        settings.Save();
+        Assert.Equal("", await File.ReadAllTextAsync(envPath));
+        Assert.Equal("template-project", environment.ReadValue("ALLURE_PROJECT_ID"));
+        Assert.Equal("build/locks", environment.ReadValue("ALLURE_LOCK_ROOT"));
+        Assert.DoesNotContain("report:", documents.Get("v8ci.yaml").Draft);
+        var result = await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None);
+        Assert.True(result.Success, string.Join(" / ", result.Diagnostics));
+        Assert.Contains("template-project", await File.ReadAllTextAsync(envPath));
+        var completed = new StageSettingsDraft(documents, environment, "report.publish");
+        completed.EditVariable(completed.Fields.Single(field => field.Key.EndsWith(".service_url")), "https://example.org");
+        Assert.Equal("local", completed.Fields.Single(field => field.Key.EndsWith(".locks.mode")).Text);
+        completed.Save();
+        Assert.Contains("${ALLURE_PROJECT_ID}", documents.Get("v8ci.yaml").Draft);
+        Assert.Equal("local", documents.ReadYamlScalar("v8ci.yaml", ["report", "publish", "allure", "locks", "mode"]));
+    }
+
+    [Fact]
+    public async Task NewAllureShowsBranchAndLocalLockDirectoryWithStars()
+    {
+        var documents = await Load("report: {publish: {allure: null}}");
+        var git = Directory.CreateDirectory(Path.Combine(root, ".git"));
+        await File.WriteAllTextAsync(Path.Combine(git.FullName, "HEAD"), "ref: refs/heads/coverage\n");
+        await File.WriteAllTextAsync(Path.Combine(root, ".env"), "ALLURE_SERVICE_URL=https://allure.example.org\nALLURE_LOCK_ROOT=\n");
+        var environment = await EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
+        var settings = new StageSettingsDraft(documents, environment, "report.publish");
+        var url = settings.Fields.Single(field => field.Key.EndsWith(".service_url"));
+        url.Text = "https://allure.example.org";
+        var id = settings.Fields.Single(field => field.Key.EndsWith(".project_id"));
+        var locks = settings.Fields.Single(field => field.Key.EndsWith(".locks.root"));
+        var mode = settings.Fields.Single(field => field.Key.EndsWith(".locks.mode"));
+        Assert.Equal("coverage", settings.Value(id));
+        Assert.Equal(".v8-ci/locks", settings.Value(locks));
+        Assert.True(settings.ShowsSuggestedValue(id));
+        Assert.True(settings.ShowsSuggestedValue(locks));
+        Assert.False(settings.ShowsSuggestedValue(url));
+        mode.Text = "shared";
+        Assert.Empty(settings.Value(locks));
+        Assert.False(settings.ShowsSuggestedValue(locks));
+        mode.Text = "local";
+        Sta.Run(() =>
+        {
+            var modal = new StageSettingsWindow(settings, new TextBlock(), null);
+            Theme(modal);
+            modal.Show();
+            try
+            {
+                Assert.Equal(4, Find<TextBlock>(modal).Count(text => text.IsVisible && Equals(text.ToolTip, "Подставлено автоматически")));
+                Review((FrameworkElement)modal.Content, "allure-autofill");
+            }
+            finally { modal.Close(); }
+        });
+        Assert.False(documents.IsDirty);
+        await File.WriteAllTextAsync(Path.Combine(git.FullName, "HEAD"), "ref: refs/heads/develop\n");
+        settings.Save();
+        Assert.Equal("coverage", environment.ReadValue("ALLURE_PROJECT_ID"));
+        Assert.Equal(".v8-ci/locks", environment.ReadValue("ALLURE_LOCK_ROOT"));
+        var reopened = new StageSettingsDraft(documents, environment, "report.publish");
+        Assert.DoesNotContain(reopened.Fields, reopened.ShowsSuggestedValue);
+    }
+
+    [Fact]
+    public async Task SyntaxAndMigrationPreselectExistingStandardFiles()
+    {
+        var documents = await Load();
+        var tools = Directory.CreateDirectory(Path.Combine(root, "tools"));
+        await File.WriteAllTextAsync(Path.Combine(tools.FullName, "syntax-check-exception-file.txt"), "");
+        await File.WriteAllTextAsync(Path.Combine(tools.FullName, "ЗакрытьПредприятие.epf"), "");
+        var syntax = new StageSettingsDraft(documents, null, "v8.syntax");
+        var migration = new StageSettingsDraft(documents, null, "v8.prepare");
+        Assert.Equal("tools/syntax-check-exception-file.txt", syntax.Fields.Single(field => field.Input == StageInput.File).Text);
+        Assert.Equal("tools/ЗакрытьПредприятие.epf", migration.Fields.Single(field => field.Input == StageInput.VariableFile).Text);
+        Assert.Contains("tools/epf/ЗакрытьПредприятие.epf", PathEditor.StandardPaths("prepare.migration.close_epf"));
+        Assert.False(documents.IsDirty);
+        Sta.Run(() =>
+        {
+            var modal = new StageSettingsWindow(syntax, new TextBlock(), null);
+            Theme(modal);
+            modal.Show();
+            try
+            {
+                Assert.Equal(7, Find<TextBlock>(modal).Count(text => text.IsVisible && Equals(text.ToolTip, "Подставлено автоматически")));
+                Review((FrameworkElement)modal.Content, "syntax-autofill");
+            }
+            finally { modal.Close(); }
+        });
+        syntax.Save();
+        var config = new ConfigurationForm(documents, documents.ConfigurationPath, "orchestrator");
+        Assert.Equal(6, Assert.IsType<System.Text.Json.Nodes.JsonArray>(config.ReadValue(["syntax", "modes"])).Count);
+        migration = new StageSettingsDraft(documents, null, "v8.prepare");
+        migration.Save();
+        Assert.Equal("tools/ЗакрытьПредприятие.epf", config.ReadValue(["prepare", "migration", "close_epf"])?.ToString());
+    }
+
+    [Fact]
+    public async Task VanessaShowsFoundPathAndOffersMissingFileInTheModal()
+    {
+        var config = Path.Combine(root, "v8ci.yaml");
+        await File.WriteAllTextAsync(config, "version: 2\npipelines: {ci: [v8.prepare, v8.test.va]}\n");
+        Directory.CreateDirectory(Path.Combine(root, "tools"));
+        await File.WriteAllTextAsync(Path.Combine(root, "tools", "VAParams.json"), "{}");
+        var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+        var settings = new StageSettingsDraft(documents, null, "v8.test.va");
+        Sta.Run(() =>
+        {
+            var modal = new StageSettingsWindow(settings, new TextBlock(), null);
+            Theme(modal);
+            modal.Show();
+            try
+            {
+                Assert.Equal("tools/VAParams.json", Find<TextBox>(modal).Single(box => AutomationProperties.GetName(box) == "Файл параметров JSON").Text);
+                var epf = Find<TextBox>(modal).Single(box => AutomationProperties.GetName(box) == "Путь к обработке Vanessa");
+                Assert.Empty(epf.Text);
+                Assert.Single(Find<TextBlock>(modal), text => text.IsVisible && Equals(text.ToolTip, "Подставлено автоматически"));
+                var choose = Find<Button>(modal).Single(button => Equals(button.ToolTip, "Стандартные пути: Путь к обработке Vanessa"));
+                Click(choose);
+                Assert.True(choose.ContextMenu.IsOpen);
+                Review((FrameworkElement)modal.Content, "vanessa-standard-paths");
+                var option = Assert.IsType<MenuItem>(Assert.Single(choose.ContextMenu.Items));
+                option.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                choose.ContextMenu.IsOpen = false;
+                Assert.Equal("tools/vanessa-automation-single.epf", epf.Text);
+                Assert.False(documents.IsDirty);
+            }
+            finally { modal.Close(); }
+        });
+        settings.Save();
+        Assert.False(File.Exists(Path.Combine(root, "v8project.yaml")));
+        Assert.Equal("tools/VAParams.json", documents.ReadYamlScalar(Path.Combine(root, "v8project.yaml"), ["tests", "va", "params_path"]));
+        Assert.Equal("tools/vanessa-automation-single.epf", documents.ReadYamlScalar(Path.Combine(root, "v8project.yaml"), ["tools", "va", "epf_path"]));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ProjectSettingsDialogOpensEvenBeforeTheFileExists(bool existing)
     {
         var path = Path.Combine(root, "v8ci.yaml");
         File.WriteAllText(path, "version: 2\npipelines:\n  ci-local:\n    - v8.prepare\n    - step: v8.test.yaxunit\n      timeout: 4m\n");
-        File.WriteAllText(Path.Combine(root, "v8project.yaml"), "tests:\n  execution_timeout_seconds: 3600\n");
+        var settingsPath = Path.Combine(root, "v8project.yaml");
+        if (existing) File.WriteAllText(settingsPath, "tests:\n  execution_timeout_seconds: 3600\n");
         var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
         var settings = new StageSettingsDraft(documents, null, "v8.test.yaxunit");
         var field = Assert.Single(settings.Fields);
         Assert.Equal("v8project.yaml", Path.GetFileName(field.Path));
-        Assert.Contains("3600000", field.Hint);
+        Assert.Contains(existing ? "3600000" : "300000", field.Hint);
         Sta.Run(() =>
         {
             var view = new PipelineDesigner(new ConfigurationForm(documents, path, "orchestrator"));
@@ -297,7 +495,7 @@ public sealed class StageSettingsTests : IDisposable
                     try
                     {
                         Theme(modal);
-                        Review((FrameworkElement)modal.Content, "yaxunit-v8project");
+                        Review((FrameworkElement)modal.Content, existing ? "yaxunit-v8project" : "yaxunit-new-v8project");
                     }
                     finally { modal.Close(); }
                 }, DispatcherPriority.ApplicationIdle);
@@ -306,7 +504,7 @@ public sealed class StageSettingsTests : IDisposable
             finally { owner.Close(); }
         });
         Assert.False(documents.IsDirty);
-        Assert.False(File.Exists(Path.Combine(root, "config.yaml")));
+        Assert.Equal(existing, File.Exists(settingsPath));
     }
 
     [Fact]

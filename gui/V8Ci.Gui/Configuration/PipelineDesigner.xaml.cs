@@ -346,6 +346,7 @@ public partial class PipelineDesigner : UserControl
                 System.Windows.Automation.AutomationProperties.SetName(more, "Действия с конвейером " + name);
                 DockPanel.SetDock(more, Dock.Right);
                 row.Children.Add(more);
+                actions.Children.Add(Button("Копировать…", () => { popup.IsOpen = false; PipelineName(false, copyFrom: name); }));
                 actions.Children.Add(Button("Переименовать…", () => { popup.IsOpen = false; PipelineName(true); }));
                 var remove = Button("Удалить конвейер…", () => { popup.IsOpen = false; DeletePipeline(); });
                 remove.SetResourceReference(ForegroundProperty, "ErrorBrush");
@@ -1151,20 +1152,21 @@ public partial class PipelineDesigner : UserControl
         Render();
     }
 
-    private void PipelineName(bool rename, bool template = false)
+    private void PipelineName(bool rename, bool template = false, string? copyFrom = null)
     {
         if (rename && draft is null) return;
-        var suggestion = "ci-template";
-        for (var index = 2; Names().Contains(suggestion); index++) suggestion = $"ci-template-{index}";
-        var entry = new TextBox { Text = rename ? draft!.Name : template ? suggestion : "", Margin = new Thickness(10) };
+        var baseName = copyFrom is null ? "ci-template" : copyFrom + "-copy";
+        var suggestion = baseName;
+        for (var index = 2; Names().Contains(suggestion); index++) suggestion = $"{baseName}-{index}";
+        var entry = new TextBox { Text = rename ? draft!.Name : template || copyFrom is not null ? suggestion : "", Margin = new Thickness(10) };
         var panel = new StackPanel();
         panel.Children.Add(entry);
-        var dialog = new Window { Owner = Window.GetWindow(this), Content = panel, Title = rename ? "Имя конвейера" : template ? "Конвейер по шаблону" : "Новый конвейер", Width = 320, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var dialog = new Window { Owner = Window.GetWindow(this), Content = panel, Title = rename ? "Имя конвейера" : copyFrom is not null ? "Копирование конвейера" : template ? "Конвейер по шаблону" : "Новый конвейер", Width = 320, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(10) };
         var cancel = Button("Отменить", () => dialog.Close());
         cancel.IsCancel = true;
         actions.Children.Add(cancel);
-        var apply = Button(template ? "Создать" : "Применить", () =>
+        var apply = Button(copyFrom is not null ? "Копировать" : template ? "Создать" : "Применить", () =>
         {
             var name = entry.Text.Trim();
             if (name.Length == 0 || Names().Contains(name)) return;
@@ -1182,7 +1184,8 @@ public partial class PipelineDesigner : UserControl
                 }
                 else
                 {
-                    if (template) CreatePipelineFromTemplate(name);
+                    if (copyFrom is not null) CopyPipeline(copyFrom, name);
+                    else if (template) CreatePipelineFromTemplate(name);
                     else form!.SetValue(["pipelines", name], new JsonArray());
                 }
                 draft = GetDraft(name);
@@ -1206,6 +1209,15 @@ public partial class PipelineDesigner : UserControl
         var first = Names().Length == 0;
         form!.SetValue(["pipelines", name], PipelineDraft.SimpleTemplate());
         if (first) form.SetValue(["default_pipeline"], JsonValue.Create(name));
+        form.Documents.PutSchemaVersionFirst();
+    }
+
+    internal void CopyPipeline(string source, string name)
+    {
+        if (Names().Contains(name)) throw new InvalidOperationException("Конвейер с таким именем уже есть.");
+        var content = form!.ReadValue(["pipelines", source])
+            ?? throw new InvalidOperationException("Исходный конвейер отсутствует.");
+        form.SetValue(["pipelines", name], content);
     }
 
     private void DeletePipeline()

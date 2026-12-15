@@ -288,6 +288,39 @@ public sealed partial class ConfigurationFormView
         var bound = binding.Read(profile, key);
         var body = ProjectFieldLabel(label);
         var input = new DockPanel();
+        var choose = new Button { Content = ProjectFieldIcon("chevron"), ToolTip = "Выбрать переменную" };
+        StyleFieldAction(choose);
+        System.Windows.Automation.AutomationProperties.SetName(choose, "Выбрать переменную");
+        DockPanel.SetDock(choose, Dock.Right);
+        input.Children.Add(choose);
+        choose.Click += (_, _) =>
+        {
+            var menu = new ContextMenu { PlacementTarget = choose };
+            if (bound.Variable is not null && !bound.IsSecret)
+            {
+                var unlink = new MenuItem { Header = "Отвязать переменную", IsEnabled = bound.IsDefined };
+                unlink.Click += (_, _) => Apply(() => binding.Bind(profile, key, null), true);
+                menu.Items.Add(unlink);
+            }
+            foreach (var name in binding.VariablesFor(key))
+            {
+                var item = new MenuItem { Header = new TextBlock { Text = "${" + name + "}" }, IsChecked = name == bound.Variable };
+                item.Click += (_, _) => Apply(() => binding.Bind(profile, key, name), true);
+                menu.Items.Add(item);
+            }
+            var entry = new TextBox { MinWidth = 200, ToolTip = "Имя переменной без скобок. Нажмите Enter." };
+            System.Windows.Automation.AutomationProperties.SetName(entry, "Имя переменной");
+            entry.PreviewKeyDown += (_, args) =>
+            {
+                if (args.Key != System.Windows.Input.Key.Enter) return;
+                args.Handled = true;
+                Apply(() => binding.Bind(profile, key, entry.Text.Trim()), true);
+                menu.IsOpen = false;
+            };
+            menu.Items.Add(new MenuItem { Header = "Указать имя переменной", Items = { new MenuItem { Header = entry, StaysOpenOnClick = true } } });
+            choose.ContextMenu = menu;
+            menu.IsOpen = true;
+        };
         if (bound.Variable is { } variable)
         {
             var reference = new TextBlock { Text = "${" + variable + "}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 5, 0) };
@@ -349,28 +382,6 @@ public sealed partial class ConfigurationFormView
         }
         else
         {
-            var choose = new Button { Content = ProjectFieldIcon("chevron"), ToolTip = "Выбрать переменную" };
-            StyleFieldAction(choose);
-            System.Windows.Automation.AutomationProperties.SetName(choose, "Выбрать переменную");
-            DockPanel.SetDock(choose, Dock.Right);
-            input.Children.Insert(0, choose);
-            choose.Click += (_, _) =>
-            {
-                var menu = new ContextMenu { PlacementTarget = choose };
-                if (bound.Variable is not null)
-                {
-                    var unlink = new MenuItem { Header = "Отвязать переменную", IsEnabled = bound.IsDefined };
-                    unlink.Click += (_, _) => Apply(() => binding.Bind(profile, key, null), true);
-                    menu.Items.Add(unlink);
-                }
-                foreach (var name in binding.AvailableVariables)
-                {
-                    var item = new MenuItem { Header = new TextBlock { Text = "${" + name + "}" }, IsChecked = name == bound.Variable };
-                    item.Click += (_, _) => Apply(() => binding.Bind(profile, key, name), true);
-                    menu.Items.Add(item);
-                }
-                if (menu.Items.Count > 0) menu.IsOpen = true;
-            };
             var box = new TextBox { Text = bound.Value ?? "", MinHeight = 34, ToolTip = bound.IsDefined ? null : "Не задан" };
             StyleFieldEditor(box);
             System.Windows.Automation.AutomationProperties.SetName(box, label);
@@ -418,8 +429,26 @@ public sealed partial class ConfigurationFormView
         var enabled = (executor?["env"] as JsonArray)?.Any(value => value?.ToString() == variable) == true;
         var initial = enabled ? environment.ReadValue(variable) ?? Environment.GetEnvironmentVariable(variable) ?? "" : "";
         var row = new DockPanel();
-        var reference = new TextBlock { Text = "${ONEC_HASP_SERVER}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 9, 0) };
+        var reference = new TextBlock { Text = "${ONEC_HASP_SERVER}", Visibility = enabled ? Visibility.Visible : Visibility.Collapsed,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 9, 0) };
         reference.SetResourceReference(ForegroundProperty, "MutedBrush");
+        var choose = new Button { Content = ProjectFieldIcon("chevron"), ToolTip = "Выбрать переменную HASP-сервера" };
+        StyleFieldAction(choose);
+        System.Windows.Automation.AutomationProperties.SetName(choose, "Выбрать переменную HASP-сервера");
+        DockPanel.SetDock(choose, Dock.Right);
+        var menu = new ContextMenu { PlacementTarget = choose };
+        var choice = new MenuItem { Header = new TextBlock { Text = "${ONEC_HASP_SERVER}" }, IsChecked = enabled };
+        choice.Click += (_, _) => Apply(() => SetForwarding(true), true);
+        menu.Items.Add(choice);
+        if (enabled)
+        {
+            var unlink = new MenuItem { Header = "Отвязать переменную" };
+            unlink.Click += (_, _) => Apply(() => SetForwarding(false), true);
+            menu.Items.Add(unlink);
+        }
+        choose.ContextMenu = menu;
+        choose.Click += (_, _) => menu.IsOpen = true;
+        row.Children.Add(choose);
         DockPanel.SetDock(reference, Dock.Right);
         row.Children.Add(reference);
         var input = new TextBox { Text = initial, MinHeight = 34 };
@@ -430,14 +459,7 @@ public sealed partial class ConfigurationFormView
             if (input.Text == initial) return;
             Apply(() =>
             {
-                var settings = EnsureProfileObject(form, "executor");
-                var names = (form.ReadValue([.. settings, "env"]) as JsonArray)?
-                    .Select(entry => entry?.GetValue<string>()).Where(name => name != variable).ToList() ?? [];
-                if (!string.IsNullOrWhiteSpace(input.Text))
-                {
-                    names.Add(variable);
-                }
-                form.SetValue([.. settings, "env"], new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray()));
+                SetForwarding(!string.IsNullOrWhiteSpace(input.Text));
                 if (input.Text.Trim() is { Length: > 0 } next && Documents is { } documents)
                 {
                     environment.TrackAffectedProfiles(variable, new ProjectFieldBinding(documents, environment).AffectedProfiles(variable));
@@ -445,6 +467,14 @@ public sealed partial class ConfigurationFormView
                 }
             }, true);
         };
+        void SetForwarding(bool forward)
+        {
+            var settings = EnsureProfileObject(form, "executor");
+            var names = (form.ReadValue([.. settings, "env"]) as JsonArray)?
+                .Select(entry => entry?.GetValue<string>()).Where(name => name != variable).ToList() ?? [];
+            if (forward) names.Add(variable);
+            form.SetValue([.. settings, "env"], new JsonArray(names.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray()));
+        }
         row.Children.Add(input);
         body.Children.Add(ProjectFieldChrome(row));
         if (Documents is { } current)

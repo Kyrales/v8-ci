@@ -32,6 +32,10 @@ public sealed class ProjectWorkspaceTests
             Sta.Run(() =>
             {
                 var view = new ConfigurationFormView { Section = "Проект", EnvironmentSettings = environment, Documents = documents };
+                var variables = new ProjectFieldBinding(documents, environment);
+                Assert.Equal("Server1C", variables.VariablesFor("server").First());
+                Assert.Equal("ServerPasswordPG", variables.VariablesFor("dbms.password").First());
+                Assert.DoesNotContain("ServerPasswordPG", variables.VariablesFor("server"));
                 void Select(string label) => Descendants(view).OfType<Button>()
                     .Single(button => AutomationProperties.GetName(button) == label)
                     .RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
