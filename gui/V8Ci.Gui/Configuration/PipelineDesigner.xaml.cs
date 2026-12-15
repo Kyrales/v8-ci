@@ -67,7 +67,8 @@ public partial class PipelineDesigner : UserControl
                 Render();
                 args.Handled = true;
             }
-            if (Keyboard.Modifiers != ModifierKeys.Control || draft is null) return;
+            if (Keyboard.Modifiers != ModifierKeys.Control || draft is null ||
+                Keyboard.FocusedElement is TextBoxBase) return;
             if (args.Key == Key.Z) { Change(draft.Undo); args.Handled = true; }
             if (args.Key == Key.Y) { Change(draft.Redo); args.Handled = true; }
         };
@@ -1032,7 +1033,9 @@ public partial class PipelineDesigner : UserControl
         var values = (draft!.ReadSetting(id, key) as JsonArray)?.Select(value => value?.ToString()) ?? [];
         return TextEditor(label, string.Join(lines ? "\n" : ", ", values), value =>
         {
-            var items = value.Split(lines ? '\n' : ',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var items = key == "args"
+                ? value.Length == 0 ? [] : value.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n')
+                : value.Split(lines ? '\n' : ',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (key == "env" && items.Any(item => !EnvDocument.ValidName(item)))
                 throw new InvalidOperationException("Укажите только имена переменных, по одному на строку.");
             draft.SetSetting(id, key, items.Length == 0 ? null : new JsonArray(items.Select(item => (JsonNode?)JsonValue.Create(item)).ToArray()));

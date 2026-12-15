@@ -436,6 +436,13 @@ public sealed class PipelineDesignerViewTests
                 var arguments = Descendants(view).OfType<TextBox>().Single(box =>
                     System.Windows.Automation.AutomationProperties.GetName(box) == "Аргументы");
                 Assert.Equal(3, arguments.MinLines);
+                arguments.Text = "  padded  \r\n\r\nlast\r\n";
+                arguments.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(
+                    System.Windows.Input.Keyboard.PrimaryDevice, 0, arguments, null)
+                    { RoutedEvent = System.Windows.Input.Keyboard.LostKeyboardFocusEvent });
+                Assert.Equal(new[] { "  padded  ", "", "last", "" },
+                    Assert.IsType<System.Text.Json.Nodes.JsonArray>(draft.ReadSetting("script", "args"))
+                        .Select(value => value!.GetValue<string>()));
                 Assert.Equal(yaml, File.ReadAllText(path));
             });
         }
