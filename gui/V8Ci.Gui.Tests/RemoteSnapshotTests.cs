@@ -21,7 +21,7 @@ public sealed class RemoteSnapshotTests
         var root=Directory.CreateTempSubdirectory().FullName;
         try
         {
-            var fixture=new Fixture();
+            var fixture=new Fixture { IncludeLargeAttachment = true };
             var snapshot=new RemoteRunSnapshot(fixture,Path.Combine(root,"cache"));
             var remote=fixture.Run();
             var local=await snapshot.RefreshAsync(remote,null,default);
@@ -45,6 +45,7 @@ public sealed class RemoteSnapshotTests
             var environment=await EnvironmentWorkspace.LoadAsync(documents,Path.Combine(root,"settings"),default);
             using var display=new RunViewModel(documents,environment);
             display.RemoteArtifactLoader=snapshot.DownloadFolderAsync;
+            display.RemoteDetailLoader = snapshot.DownloadDetailAsync;
             await display.ObserveRemoteAsync(local,"develop",["secret-token"],default);
             Assert.True(display.IsRemoteMode);
             Assert.False(display.InputsEditable);
@@ -57,6 +58,9 @@ public sealed class RemoteSnapshotTests
             Assert.Single(display.ResultIssues);
             Assert.Equal(new[] { "Failed test · Expected failure" },
                 await display.ReadStageDetailAsync("v8.test.yaxunit", "failed", default));
+            Assert.False(File.Exists(Path.Combine(local, "results/tests/yaxunit/attempt-1/recording.mp4")));
+            var testArtifacts = display.ResultArtifacts.Single(item => item.RelativePath == "results/tests/yaxunit");
+            await Assert.ThrowsAsync<IOException>(() => display.GetArtifactFolderAsync(testArtifacts, default));
             Assert.True(display.HasAllureReport);
             Assert.Equal("https://reports.example.test/53",display.AllureReport!.AbsoluteUri);
             Assert.Equal(remote.Plan.Select(stage=>stage.Id),display.Stages.Select(stage=>stage.SourceId));
@@ -142,6 +146,7 @@ public sealed class RemoteSnapshotTests
         public bool InvalidBase64;
         public bool RewriteLogs;
         public bool IncludeCf;
+        public bool IncludeLargeAttachment;
         public RemoteRun Run()
         {
             var logs=ids.ToDictionary(id=>id,id=>id.Replace('.','_')+".log");
@@ -149,6 +154,9 @@ public sealed class RemoteSnapshotTests
             var artifacts=new Dictionary<string,object>{{"report",new{relative_path="results/publications/report.publish/result.json",size=report.Length,sha256=Convert.ToHexStringLower(SHA256.HashData(report))}}};
             artifacts.Add("junit", new { relative_path = "results/tests/yaxunit/attempt-1/junit.xml", size = junit.Length,
                 sha256 = Convert.ToHexStringLower(SHA256.HashData(junit)) });
+            if (IncludeLargeAttachment)
+                artifacts.Add("video", new { relative_path = "results/tests/yaxunit/attempt-1/recording.mp4", size = 300L * 1024 * 1024,
+                    sha256 = new string('a', 64) });
             if(IncludeCf)
             {
                 var cf=Encoding.UTF8.GetBytes("cf contents");
@@ -177,6 +185,7 @@ public sealed class RemoteSnapshotTests
             {
                 "release.cf" => Encoding.UTF8.GetBytes("cf contents"),
                 "junit.xml" => junit,
+                "recording.mp4" => throw new InvalidOperationException("Подробности теста не должны загружать запись."),
                 _ => report
             };
             return target.WriteAsync(bytes, ct).AsTask();

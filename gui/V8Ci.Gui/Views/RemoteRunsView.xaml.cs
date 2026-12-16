@@ -201,6 +201,7 @@ public partial class RemoteRunsView : UserControl
                     display=new(documents,environment);
                     display.ClearRemoteRun();
                     display.RemoteArtifactLoader=(run,artifact,ct)=>snapshot.DownloadFolderAsync(run,artifact,ct);
+                    display.RemoteDetailLoader = snapshot.DownloadDetailAsync;
                     RunDisplay.DataContext=display;
                     display.RemoteRefreshRequested=()=>ObserveAsync(false);
                 }

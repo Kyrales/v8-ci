@@ -98,6 +98,14 @@ internal sealed class RemoteRunSnapshot(IServerSsh ssh, string? cacheRoot = null
         return LocalPath(export,selected.RelativePath);
     }
 
+    internal async Task DownloadDetailAsync(RunObservation observation, ObservedArtifact file, CancellationToken ct)
+    {
+        if (!runs.TryGetValue(observation.Root, out var run) || observation.RunId != run.Id ||
+            file.Size is < 0 or > 2 * 1024 * 1024 || !observation.Artifacts.Contains(file))
+            throw new IOException("Отчёт не подтверждён.");
+        await DownloadAsync(run, observation.Root, file, ct);
+    }
+
     private static ObservedArtifact? ParseArtifact(JsonElement value)
     {
         if(value.ValueKind!=JsonValueKind.Object || !value.TryGetProperty("relative_path",out var path) || path.ValueKind!=JsonValueKind.String ||
@@ -116,6 +124,7 @@ internal sealed class RemoteRunSnapshot(IServerSsh ssh, string? cacheRoot = null
         var destination=LocalPath(local,artifact.RelativePath);
         if(File.Exists(destination))
         {
+            if (!ResultLinks.UnchangedPhysicalPath(destination)) throw new IOException("Путь локального снимка изменился.");
             await using var old=File.OpenRead(destination);
             if(old.Length==artifact.Size && Convert.ToHexString(await SHA256.HashDataAsync(old,ct)).Equals(artifact.Sha256,StringComparison.OrdinalIgnoreCase)) return;
         }

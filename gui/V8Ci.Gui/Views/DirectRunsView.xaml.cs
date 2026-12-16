@@ -194,6 +194,7 @@ public partial class DirectRunsView : UserControl
                     if(environment.ReadValue(entry.Name) is { } value) known[entry.Name]=value;
                 secrets=SensitiveValuesCollector.Collect(project,environment,known);
                 display.RemoteArtifactLoader=(run,artifact,ct)=>snapshot.DownloadFolderAsync(run,artifact,ct);
+                display.RemoteDetailLoader = snapshot.DownloadDetailAsync;
                 display.RemoteRefreshRequested=()=>ObserveAsync(false);
                 RunHost.Content=new RunView {DataContext=display};
                 loadImages=true;

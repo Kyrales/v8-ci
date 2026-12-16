@@ -39,21 +39,20 @@ public sealed partial class RunViewModel
             directory = $"results/tests/va/{stage.Id}/attempt-{attempt}";
             files = FindDetails(directory);
         }
-        if (files.Length == 0) return [];
-        string? remote = null;
-        var artifactFolder = ArtifactFolder(run, files[0].RelativePath);
-        if (IsRemoteMode)
-        {
-            remote = await GetArtifactFolderAsync(new ResultArtifact("", artifactFolder, files.Length, true, ""), ct);
-            if (remote is null) return [];
-        }
+        var download = IsRemoteMode ? RemoteDetailLoader : null;
+        if (IsRemoteMode && download is null) return [];
         var results = new List<string>();
+        long downloadedBytes = 0;
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
-            var root = remote ?? run.Root;
-            var relative = remote is null ? file.RelativePath : file.RelativePath[(artifactFolder.Length + 1)..];
-            var path = new ResultLinks().ResolveArtifact(root, relative);
+            if (download is not null)
+            {
+                downloadedBytes += file.Size;
+                if (downloadedBytes > 256L * 1024 * 1024) break;
+                await download(run, file, ct);
+            }
+            var path = new ResultLinks().ResolveArtifact(run.Root, file.RelativePath);
             if (path is null || new FileInfo(path).Length != file.Size) continue;
             try
             {

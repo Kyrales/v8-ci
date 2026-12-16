@@ -21,6 +21,7 @@ public sealed partial class RunViewModel
     }
     internal Func<Task>? RemoteRefreshRequested { get; set; }
     internal Func<RunObservation,ResultArtifact,CancellationToken,Task<string>>? RemoteArtifactLoader { get; set; }
+    internal Func<RunObservation, ObservedArtifact, CancellationToken, Task>? RemoteDetailLoader { get; set; }
 
     internal async Task ObserveRemoteAsync(string root,string branch,IReadOnlyList<string> secrets,CancellationToken ct,bool resetLogs=false,string? sourceLabel=null)
     {
