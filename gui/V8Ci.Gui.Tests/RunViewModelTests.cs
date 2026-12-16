@@ -1736,6 +1736,70 @@ public sealed class RunViewModelTests
     }
 
     [Fact]
+    public async Task SyntaxDetailsUseResultRemarksWithoutReadingAnArtifact()
+    {
+        await WithRun(async (model, _, root) =>
+        {
+            const string remarks = "Справочник.Товары Пустой обработчик: \"ПриЗаписи\"\n";
+            var stage = new ObservedStage("syntax", "test-failed",
+                [new StageAttempt(2, "test-failed", null)], null)
+                { Syntax = new SyntaxDiagnostics(1, 0, 1) { Remarks = remarks } };
+            var plan = new PlannedStage("syntax", 0, "Синтаксис", "") { Kind = "v8.syntax" };
+            typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model,
+                new RunObservation("run", root, "terminal", false, [stage], [plan]));
+
+            Assert.Equal(remarks, Assert.Single(await model.ReadStageDetailAsync("syntax", "errors", default)));
+        });
+    }
+
+    [Fact]
+    public async Task ServiceArtifactsStayExpandedWhenResultsRefresh()
+    {
+        await WithRun((model, _, root) =>
+        {
+            Sta.Run(() =>
+            {
+                var observation = new RunObservation("run", root, "terminal", false, [], [])
+                    { Artifacts = [new ObservedArtifact("log", "steps/one/log.txt", 1, "")] };
+                typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model, observation);
+                var view = new RunView { DataContext = model };
+                void Layout()
+                {
+                    view.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Background);
+                    view.Measure(new System.Windows.Size(1000, 800));
+                    view.Arrange(new System.Windows.Rect(0, 0, 1000, 800));
+                    view.UpdateLayout();
+                }
+                static IEnumerable<System.Windows.DependencyObject> Descendants(System.Windows.DependencyObject parent)
+                {
+                    for (var index = 0; index < System.Windows.Media.VisualTreeHelper.GetChildrenCount(parent); index++)
+                    {
+                        var child = System.Windows.Media.VisualTreeHelper.GetChild(parent, index);
+                        yield return child;
+                        foreach (var descendant in Descendants(child)) yield return descendant;
+                    }
+                }
+                System.Windows.Controls.Expander ServiceFiles() => Assert.Single(Descendants(view)
+                    .OfType<System.Windows.Controls.Expander>(), item => item.Name == "ServiceArtifacts");
+
+                Layout();
+                Assert.Single(model.ResultArtifactSections);
+                ((System.Windows.Controls.Expander)view.FindName("ResultDetails")).IsExpanded = true;
+                ((System.Windows.Controls.Primitives.ToggleButton)view.FindName("ArtifactsToggle")).IsChecked = true;
+                Layout();
+                ServiceFiles().SetCurrentValue(System.Windows.Controls.Expander.IsExpandedProperty, true);
+                Assert.True(model.ServiceArtifactsExpanded);
+
+                typeof(RunViewModel).GetMethod("ResultChanged", System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.NonPublic)!.Invoke(model, null);
+                Layout();
+                Assert.True(ServiceFiles().IsExpanded);
+            });
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
     public async Task ArtifactListShowsMainFoldersInsteadOfThousandsOfFiles()
     {
         await WithRun(async (model, documents, _) =>

@@ -242,6 +242,7 @@ public partial class RunView : UserControl
         StageGraphView?.CollapseGroups();
         ResultDetails.IsExpanded = false;
         ArtifactsToggle.IsChecked = false;
+        if (Model is { } model) model.ServiceArtifactsExpanded = false;
     }
     private void OpenLog(object sender, RoutedEventArgs args)
     {

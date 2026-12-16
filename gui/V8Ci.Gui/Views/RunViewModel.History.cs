@@ -103,6 +103,18 @@ public sealed partial class RunViewModel
             };
             return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? IsRemoteMode ? "Получить и открыть" : "Открыть папку" : "Недоступно");
         }).ToArray();
+    private bool serviceArtifactsExpanded;
+    public bool ServiceArtifactsExpanded
+    {
+        get => serviceArtifactsExpanded;
+        set
+        {
+            if (serviceArtifactsExpanded == value) return;
+            serviceArtifactsExpanded = value;
+            Changed(nameof(ServiceArtifactsExpanded));
+        }
+    }
+
     public IReadOnlyList<ResultArtifactSection> ResultArtifactSections => CurrentRun is not { } run ? [] : ResultArtifacts
         .GroupBy(folder => ArtifactStage(run, folder.RelativePath))
         .Select(group =>

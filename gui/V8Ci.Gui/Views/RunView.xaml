@@ -174,7 +174,8 @@
          </DockPanel>
          <ContentPresenter x:Name="StageFolders" Content="{Binding}" ContentTemplate="{StaticResource ArtifactFolders}"/>
         </StackPanel>
-        <Expander x:Name="ServiceArtifacts" Header="{Binding Name}" Visibility="Collapsed">
+        <Expander x:Name="ServiceArtifacts" Header="{Binding Name}" Visibility="Collapsed"
+                  IsExpanded="{Binding DataContext.ServiceArtifactsExpanded, RelativeSource={RelativeSource AncestorType={x:Type views:RunView}}, Mode=TwoWay}">
          <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource ArtifactFolders}"/>
         </Expander>
        </Grid>

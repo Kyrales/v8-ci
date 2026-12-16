@@ -9,15 +9,19 @@ namespace V8Ci.Gui.Tests;
 public sealed class SyntaxPresentationTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SyntaxSummaryIncludesFilteredDiagnosticsAndInfraWithoutCounters(bool infra)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task SyntaxSummaryIncludesFilteredDiagnosticsAndInfraWithoutCounters(bool infra, bool legacy)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-syntax-summary-").FullName;
         try
         {
             const string relative = "results/diagnostics/syntax/attempt-1/summary.json";
-            var summary = Encoding.UTF8.GetBytes("{\"original\":5,\"excluded\":3,\"remaining\":2,\"completed\":true}");
+            const string remarks = "Первое замечание\nВторое замечание\n";
+            var summary = Encoding.UTF8.GetBytes(legacy
+                ? """{"original":5,"excluded":3,"remaining":2,"completed":true,"issues":[{"full_text":"Первое  замечание "},{"full_text":"Второе замечание"}]}"""
+                : JsonSerializer.Serialize(new { original = 5, excluded = 3, remaining = 2, completed = true, remarks }));
             Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, relative))!);
             await File.WriteAllBytesAsync(Path.Combine(root, relative), summary);
             await File.WriteAllTextAsync(Path.Combine(root, "plan.json"), """{"execution":{"mode":"graph","max_parallel":4},"nodes":[{"id":"v8.syntax","ordinal":0,"step":{"type":"built-in","kind":"v8.syntax"},"dependencies":[]}]}""");
@@ -37,6 +41,7 @@ public sealed class SyntaxPresentationTests
             else
             {
                 Assert.Equal("Синтаксическая проверка · Ошибок: 2 · пропущено: 3", text);
+                Assert.Equal(remarks, Assert.Single(observation.Stages).Syntax?.Remarks);
                 await File.WriteAllTextAsync(Path.Combine(root, relative), "{}");
                 Assert.True((await new RunReader().ReadAsync(root, CancellationToken.None)).IsStale);
             }

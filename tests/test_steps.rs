@@ -339,6 +339,7 @@ async fn syntax_full_platform_log_and_exclusions_reach_published_junit() {
         )
         .unwrap();
         assert_eq!(summary["original"], 15);
+        assert_eq!(summary["remarks"].as_str(), Some(remarks.as_str()));
         assert_eq!(summary["excluded_issues"].as_array().unwrap().len(), 1);
         assert!(
             summary["excluded_issues"][0]["full_text"]

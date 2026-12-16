@@ -18,6 +18,8 @@ public sealed partial class RunViewModel
         if (stage is null || observed is null) return [];
         var attempt = observed.Attempts.LastOrDefault()?.Number ?? 1;
         var kind = stage.Kind ?? stage.Id;
+        if (kind == "v8.syntax" && observed.Syntax?.Remarks is { } remarks)
+            return remarks.Length == 0 ? [] : [remarks];
         var directory = kind switch
         {
             "v8.syntax" => $"results/tests/syntax/attempt-{attempt}",
