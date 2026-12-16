@@ -53,13 +53,34 @@ public sealed class SavedImagePathsTests
         Sta.Run(() =>
         {
             var inputs = new RemoteImageInputs { BaseFormat = RemoteBaseFormat.File, Base = new(@"C:\ib\1Cv8.1CD", "/srv/old/1Cv8.1CD"),
+                BaseLogin = "Администратор",
                 Platform = new(@"C:\distr\platform.zip", "/srv/platform.run"), PlatformVersion = "8.5.4.2072",
                 Edt = new(@"C:\distr\edt.tar.gz", "/srv/edt.tar.gz"), EdtVersion = "2026.2.2",
                 RunnerFilePath = @"C:\distr\v8-runner.tar.gz", RunnerVersion = "0.19.14", RunnerServerPath = "/srv/v8-runner" };
             var calls = 0;
             var view = new ImageCompositionView(new ServersView(), null, ssh, draft: new() { Platform = new(@"C:\unsaved.zip") },
-                pathHistory: () => { calls++; return [inputs, inputs]; });
+                pathHistory: () =>
+                {
+                    calls++;
+                    return [inputs, inputs, inputs with { BaseFormat = RemoteBaseFormat.Dump, Base = new(@"C:\base.dt") }];
+                });
+            var mode = CurrentPcServersViewTests.Walk(view).OfType<ComboBox>()
+                .Single(item => AutomationProperties.GetName(item) == "Источник базы");
+            var baseButton = CurrentPcServersViewTests.Walk(view).OfType<Button>()
+                .Single(item => AutomationProperties.GetName(item) == "Сохранённые пути: Исходная база");
             Assert.Equal(0, calls);
+            var basePath = Assert.IsType<DockPanel>(baseButton.Parent).Children.OfType<TextBox>().Single();
+            Assert.Equal("Выгрузка базы|*.dt", basePath.Tag);
+            baseButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var dumpMenu = baseButton.ContextMenu!;
+            var dump = Assert.Single(dumpMenu.Items.Cast<MenuItem>());
+            Assert.Equal(@"C:\base.dt", Assert.IsType<TextBlock>(dump.Header).Text);
+            dump.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            dumpMenu.IsOpen = false;
+            Assert.Equal(RemoteBaseFormat.Dump, view.ReadInputs().BaseFormat);
+            mode.SelectedIndex = 2;
+            Assert.Equal("Файловая база|1Cv8.1CD", basePath.Tag);
+            view.BasePassword.Password = "old";
             foreach (var label in new[] { "Исходная база", "Платформа 1С", "EDT", "v8-runner" })
             {
                 var button = CurrentPcServersViewTests.Walk(view).OfType<Button>().Single(item => AutomationProperties.GetName(item) == "Сохранённые пути: " + label);
@@ -70,19 +91,22 @@ public sealed class SavedImagePathsTests
                     var item = Assert.Single(menu.Items.Cast<MenuItem>());
                     var text = Assert.IsType<TextBlock>(item.Header).Text;
                     Assert.DoesNotContain("unsaved", text); Assert.DoesNotContain("/srv", text);
+                    if (label == "Исходная база") Assert.Contains("логин: Администратор", text);
                     item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 }
                 finally { menu.IsOpen = false; }
             }
             var selected = view.ReadInputs();
             Assert.Equal(inputs.Base.LocalPath, selected.Base.LocalPath); Assert.Equal(RemoteBaseFormat.File, selected.BaseFormat);
+            Assert.Equal(inputs.BaseLogin, selected.BaseLogin);
+            Assert.Empty(view.BasePassword.Password);
             Assert.Equal(inputs.Platform.LocalPath, selected.Platform.LocalPath); Assert.Equal(inputs.PlatformVersion, selected.PlatformVersion);
             Assert.Equal(inputs.Edt.LocalPath, selected.Edt!.LocalPath); Assert.Equal(inputs.EdtVersion, selected.EdtVersion);
             Assert.Null(selected.Base.ExistingServerPath); Assert.Null(selected.Platform.ExistingServerPath); Assert.Null(selected.Edt.ExistingServerPath);
             Assert.Equal(inputs.RunnerFilePath, selected.RunnerFilePath);
             Assert.Null(selected.RunnerServerPath);
             Assert.Null(selected.RunnerSha256);
-            Assert.Equal(4, calls);
+            Assert.Equal(5, calls);
         });
     }
 }

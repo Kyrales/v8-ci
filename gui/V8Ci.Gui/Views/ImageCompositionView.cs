@@ -55,9 +55,12 @@ internal sealed class ImageCompositionView : StackPanel
         var baseMode = SourceOptions(baseSection, "Источник базы",
             ["Оставить текущий", "Для серверного режима — выгрузка .dt", "Для файлового режима — файловая база 1Cv8.1CD"],
             hasBase, keepBase ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
+        RemoteBaseFormat BaseFormat() => baseMode.SelectedIndex == 0 ? saved!.BaseFormat :
+            baseMode.SelectedIndex == 2 ? RemoteBaseFormat.File : RemoteBaseFormat.Dump;
+        string BaseFilter() => BaseFormat() == RemoteBaseFormat.File ? "Файловая база|1Cv8.1CD" : "Выгрузка базы|*.dt";
         var baseCurrent = PathSummary(baseSection,"На ПК");
         var baseEditor = new StackPanel();
-        var baseFile = FileInput(baseEditor, "Путь на ПК", current.Base.LocalPath, "Исходная база|*.dt;*.1cd|Все файлы|*");
+        var baseFile = FileInput(baseEditor, "Путь на ПК", current.Base.LocalPath, BaseFilter());
         baseSection.Children.Add(baseEditor);
         var baseLocation = ServerPath(baseSection);
         var baseDirectory=new BaseNameEditor(baseLocation,current.BaseName);
@@ -135,7 +138,7 @@ internal sealed class ImageCompositionView : StackPanel
             selectedServerRunner=draft?.RunnerServerPath is not null?draft:null;
         RemoteImageInputs Read()
         {
-            var format = baseMode.SelectedIndex == 0 ? saved!.BaseFormat : baseMode.SelectedIndex == 2 ? RemoteBaseFormat.File : RemoteBaseFormat.Dump;
+            var format = BaseFormat();
             return new RemoteImageInputs
             {
                 BaseFormat = format, Base = baseMode.SelectedIndex == 0 ? saved!.Base : new(baseFile.Text.Trim()),
@@ -168,7 +171,7 @@ internal sealed class ImageCompositionView : StackPanel
             selectedServerRunner is {} choice&&runner.Text==DisplayRepository(choice.RunnerRepository)&&revision.Text==choice.RunnerRevision?choice:null;
         void Refresh()
         {
-            baseDirectory.SelectFormat(baseMode.SelectedIndex==0?saved!.BaseFormat:baseMode.SelectedIndex==2?RemoteBaseFormat.File:RemoteBaseFormat.Dump);
+            baseDirectory.SelectFormat(BaseFormat());
             baseEditor.Visibility = baseMode.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
             ((FrameworkElement)baseCurrent.Parent).Visibility = baseMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
             baseCurrent.Text = saved?.Base.LocalPath ?? "";
@@ -226,7 +229,7 @@ internal sealed class ImageCompositionView : StackPanel
         };
         baseMode.SelectionChanged += (_, _) =>
         {
-            baseFile.Tag = baseMode.SelectedIndex == 2 ? "Файловая база|1Cv8.1CD|Все файлы|*" : "Выгрузка базы|*.dt|Все файлы|*";
+            baseFile.Tag = BaseFilter();
             Refresh();
         };
         foreach (var mode in new[] { platformMode, edtMode, runnerMode }) mode.SelectionChanged += (_, _) => Refresh();
@@ -283,10 +286,16 @@ internal sealed class ImageCompositionView : StackPanel
                     .Concat((pathHistory ?? owner.ReadSavedImageInputs)());
                 var menu = new ContextMenu { MaxHeight = 360, MaxWidth = 900, PlacementTarget = field,
                     Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
-                foreach (var item in SavedImagePaths.Collect(inputs, kind))
+                foreach (var item in SavedImagePaths.Collect(inputs, kind, kind == ImageInputKind.Base ? BaseFormat() : null))
                 {
-                    var option = new MenuItem { Header = new TextBlock { Text = item.Path, TextTrimming = TextTrimming.CharacterEllipsis },
-                        ToolTip = item.Path + (item.Version is { Length: > 0 } version ? "\nВерсия: " + version : "") };
+                    var caption = item.BaseLogin switch
+                    {
+                        null => item.Path,
+                        "" => item.Path + " · без логина",
+                        var login => item.Path + " · логин: " + login
+                    };
+                    var option = new MenuItem { Header = new TextBlock { Text = caption, TextTrimming = TextTrimming.CharacterEllipsis },
+                        ToolTip = caption + (item.Version is { Length: > 0 } version ? "\nВерсия: " + version : "") };
                     option.Click += (_, _) => select(item); menu.Items.Add(option);
                 }
                 if (menu.Items.Count == 0) menu.Items.Add(new MenuItem { Header = "Нет сохранённых путей", IsEnabled = false });
@@ -309,7 +318,15 @@ internal sealed class ImageCompositionView : StackPanel
             DockPanel.SetDock(button, Dock.Right); row.Children.Insert(row.Children.IndexOf(field), button);
         }
         AddSavedPaths(baseFile, ImageInputKind.Base, "Исходная база", item =>
-        { baseMode.SelectedIndex = item.BaseFormat == RemoteBaseFormat.File ? 2 : 1; baseFile.Text = item.Path; });
+        {
+            if (baseMode.SelectedIndex > 0 && SavedImagePaths.MatchesBaseFormat(item.Path, BaseFormat()))
+            {
+                basePassword.Clear();
+                baseLogin.Text = item.BaseLogin ?? "";
+                baseFile.Text = item.Path;
+                Refresh();
+            }
+        });
         AddSavedPaths(platform, ImageInputKind.Platform, "Платформа 1С", item =>
         { selectLocal[platform](); platformVersion.Text = item.Version ?? ""; platform.Text = item.Path; });
         AddSavedPaths(edtFile, ImageInputKind.Edt, "EDT", item =>
