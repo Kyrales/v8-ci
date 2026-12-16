@@ -48,6 +48,8 @@ use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
 
 #[cfg(test)]
 mod corruption_tests;
+#[cfg(test)]
+mod server_state_tests;
 mod graph;
 mod sonar;
 pub(crate) async fn verify_retained_server_consumers(
@@ -3791,6 +3793,19 @@ fn reference_name(reference: &str) -> Result<&str, ServerOperationError> {
         })
 }
 
+fn server_runner_state(root: &Path, server: &str, reference: &str) -> Result<PathBuf, ServerOperationError> {
+    let name = reference_name(reference)?;
+    let legacy = root.join("state");
+    let failed = |message| ServerOperationError::Failed { message };
+    // Older runs keep their maintenance records here for later recovery.
+    if legacy.try_exists().map_err(|error| failed(error.to_string()))? {
+        return Ok(legacy);
+    }
+    let key = crate::infobase::lock::DatabaseLockKey::new(server, name)
+        .map_err(|error| failed(error.to_string()))?;
+    Ok(root.join("databases").join(key.file_name()).join("state"))
+}
+
 fn parse_rac_records(output: &str) -> Result<Vec<BTreeMap<String, String>>, ServerOperationError> {
     let mut records = Vec::new();
     let mut record = BTreeMap::new();
@@ -4077,7 +4092,7 @@ impl RuntimeServerOperations<'_, '_> {
     ) -> Result<serde_json::Value, ServerOperationError> {
         let failed = |message| ServerOperationError::Failed { message };
         let root = self.executor.run_root().join("steps/v8-prepare/private/server-runner");
-        let state = self.executor.map_path(&root.join("state"))
+        let state = self.executor.map_path(&server_runner_state(&root, &self.server, reference)?)
             .map_err(|error| failed(error.to_string()))?;
         let (server_host, _) = server_host_port(&self.server)?;
         let (cluster_host, _) = server_host_port(&self.cluster_host)?;
