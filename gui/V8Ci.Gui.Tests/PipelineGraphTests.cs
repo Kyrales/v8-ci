@@ -443,7 +443,8 @@ public sealed class MultipleVanessaGraphTests
             Node("smoke", 2, "prep") with { VaGroupIndex = 0 },
             Node(firstBarrier, 3, "smoke") with { IsVaBarrier = true, Name = "Завершение Vanessa" },
             Node("sales", 4, "prep") with { VaGroupIndex = 1 },
-            Node(secondBarrier, 5, "sales") with { IsVaBarrier = true, Name = "Завершение Vanessa" },
+            Node("returns", 5, "prep") with { VaGroupIndex = 2 },
+            Node(secondBarrier, 6, "sales", "returns") with { IsVaBarrier = true, Name = "Завершение Vanessa" },
         };
         var graph = PipelineGraphLayout.Build(plan, new HashSet<string> { firstBarrier });
         Assert.Contains(graph.Nodes, node => node.Id == "smoke");
@@ -452,5 +453,8 @@ public sealed class MultipleVanessaGraphTests
         Assert.Equal("running", PipelineGraphLayout.AggregateState(second,
             [new("sales", null, "", "running", 1, null), new(secondBarrier, null, "", "waiting", 0, null),
                 new(firstBarrier, null, "", "infra-failed", 1, 100)]));
+        Assert.Equal("infra-failed", PipelineGraphLayout.AggregateState(second,
+            [new("sales", null, "", "running", 1, null), new("returns", null, "", "infra-failed", 1, 100),
+                new(secondBarrier, null, "", "waiting", 0, null)]));
     }
 }

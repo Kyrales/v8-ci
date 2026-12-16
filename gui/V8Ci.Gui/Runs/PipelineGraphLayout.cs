@@ -77,8 +77,9 @@ public static class PipelineGraphLayout
         if (states.Length > 0 && states.All(state => state == "not-selected")) return "not-selected";
         states = states.Where(state => state != "not-selected").ToArray();
         var explicitBarrier = node.SourceIds.FirstOrDefault(id => id.StartsWith("v8.test.va.barrier.", StringComparison.Ordinal));
-        if (explicitBarrier is not null && observed.FirstOrDefault(stage => stage.Id == explicitBarrier) is { } barrier)
-            return barrier.State is "waiting" or "pending" or "ready" && states.Contains("running") ? "running" : barrier.State;
+        if (explicitBarrier is not null && observed.FirstOrDefault(stage => stage.Id == explicitBarrier) is { } barrier &&
+            barrier.State is not ("waiting" or "pending" or "ready"))
+            return barrier.State;
         foreach (var state in new[] { "infra-failed", "test-failed", "interrupted", "running", "cancelled", "ready" })
             if (states.Contains(state)) return state;
         return states.Length == expected.Length && states.All(s => s == "succeeded") ? "succeeded" :
