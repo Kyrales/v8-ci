@@ -52,7 +52,8 @@ internal sealed class ImageCompositionView : StackPanel
         Button Button(string title, Action action) => owner.Button(title, action);
         var baseSection = ImageSection("Исходная база");
         var keepBase = hasBase && (draft is null || draft.Base.ExistingServerPath is not null);
-        var baseMode = SourceOptions(baseSection, "Источник базы", ["Оставить текущий", "Выгрузка .dt", "Файловая база 1Cv8.1CD"],
+        var baseMode = SourceOptions(baseSection, "Источник базы",
+            ["Оставить текущий", "Для серверного режима — выгрузка .dt", "Для файлового режима — файловая база 1Cv8.1CD"],
             hasBase, keepBase ? 0 : current.BaseFormat == RemoteBaseFormat.File ? 2 : 1);
         var baseCurrent = PathSummary(baseSection,"На ПК");
         var baseEditor = new StackPanel();
