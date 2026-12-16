@@ -1749,6 +1749,10 @@ public sealed class RunViewModelTests
                 new RunObservation("run", root, "terminal", false, [stage], [plan]));
 
             Assert.Equal(remarks, Assert.Single(await model.ReadStageDetailAsync("syntax", "errors", default)));
+            typeof(RunViewModel).GetField("operationSecrets", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!.SetValue(model, new[] { "ПриЗаписи" });
+            Assert.Equal(remarks.Replace("ПриЗаписи", "[скрыто]"),
+                Assert.Single(await model.ReadStageDetailAsync("syntax", "errors", default)));
         });
     }
 
