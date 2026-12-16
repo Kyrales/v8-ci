@@ -1491,6 +1491,12 @@ async fn shared_restore_failure(uncertain: bool) {
     let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
     let mut a = shared.access();
     let mut b = shared.access();
+    let allowances = || {
+        operations.trace.lock().unwrap().iter()
+            .filter(|event| *event == "allow-sessions")
+            .count()
+    };
+    let allowances_before_restore = allowances();
     let (ok, failed) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
             first.materialize_for_test_shared(
@@ -1514,6 +1520,7 @@ async fn shared_restore_failure(uncertain: bool) {
         "Srvr=host.example:1545;Ref=ci_va_first"
     );
     assert!(failed.is_err());
+    assert_eq!(allowances() - allowances_before_restore, if uncertain { 1 } else { 2 });
     drop(a);
     drop(b);
     drop(shared);

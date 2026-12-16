@@ -509,14 +509,14 @@ impl<'operations> ServerProvider<'operations> {
             ensure_active(&cancellation)
         }
         .await;
+        let result = match result {
+            Err(error @ ServerProviderError::Operation(ServerOperationError::Uncertain { .. })) => {
+                return Err(error);
+            }
+            result => result,
+        };
         let cleanup = self.operations.allow_sessions(&reference).await;
-        let uncertain = matches!(
-            &result,
-            Err(ServerProviderError::Operation(
-                ServerOperationError::Uncertain { .. }
-            ))
-        );
-        if cleanup.is_ok() && !uncertain {
+        if cleanup.is_ok() {
             store.with(|store| store.clear_consumer_server_barrier(group))?;
         }
         combine_session_barrier(result, cleanup)?;
