@@ -133,12 +133,14 @@ public sealed class SourceEditorWindow : Window
             int match;
             if (reverse)
             {
-                match = start < needle.Length ? -1 : content.LastIndexOf(needle, start - 1, StringComparison.OrdinalIgnoreCase);
+                // LastIndexOf limits the end of the match. Allow a match starting one character before the selection.
+                var end = start - 1 + Math.Min(needle.Length - 1, content.Length - start);
+                match = start == 0 ? -1 : content.LastIndexOf(needle, end, StringComparison.OrdinalIgnoreCase);
                 if (match < 0) match = content.LastIndexOf(needle, StringComparison.OrdinalIgnoreCase);
             }
             else
             {
-                if (!includeSelection) start += source.SelectionLength;
+                if (!includeSelection && source.SelectionLength > 0) start++;
                 match = content.IndexOf(needle, start, StringComparison.OrdinalIgnoreCase);
                 if (match < 0) match = content.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
             }

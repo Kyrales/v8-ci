@@ -152,7 +152,7 @@ public sealed class PipelineViewTests
             SourceEditorWindow? window = null;
             try
             {
-                const string yaml = "version: 2\nfirst: PIPELINE\nsecond: pipeline\n";
+                const string yaml = "version: 2\nfirst: PIPELINE\nsecond: pipeline\nthird: banana\n";
                 File.WriteAllText(Path.Combine(root, "v8ci.yaml"), yaml);
                 var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
                 window = new SourceEditorWindow(documents, () => Task.FromResult(false));
@@ -180,6 +180,13 @@ public sealed class PipelineViewTests
                 Assert.Equal("PIPELINE", source.SelectedText);
                 previous.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Assert.Equal("pipeline", source.SelectedText);
+                query.Text = "ana";
+                var firstOverlap = yaml.IndexOf("banana", StringComparison.Ordinal) + 1;
+                Assert.Equal(firstOverlap, source.SelectionStart);
+                next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal(firstOverlap + 2, source.SelectionStart);
+                previous.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal(firstOverlap, source.SelectionStart);
                 query.Text = "missing";
                 Assert.Contains(Descendants(window).OfType<TextBlock>(), text => text.Text == "Нет совпадений");
                 Assert.False(documents.IsDirty);
