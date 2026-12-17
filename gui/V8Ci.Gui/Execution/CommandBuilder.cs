@@ -203,15 +203,15 @@ public sealed class CommandBuilder(string executable, V8Ci.Gui.Servers.LocalImag
                 IEnumerable<string> selectedDatabases;
                 if (pipelineNode is not null)
                 {
-                    var va = (databases?["va"]?.ToString() ?? "").Split(',', StringSplitOptions.TrimEntries);
+                    var va = Expand(databases?["va"]?.ToString() ?? "").Split(',', StringSplitOptions.TrimEntries);
                     selectedDatabases = pipelineSteps.Select(step => step.Kind switch
                     {
-                        "v8.prepare" or "v8.make.cf" or "v8.make.cfe" => databases?["prepare"]?.ToString() ?? "",
-                        "v8.syntax" => databases?["syntax"]?.ToString() ?? "",
-                        "v8.test.yaxunit" => databases?["yaxunit"]?.ToString() ?? "",
+                        "v8.prepare" or "v8.make.cf" or "v8.make.cfe" => Expand(databases?["prepare"]?.ToString() ?? ""),
+                        "v8.syntax" => Expand(databases?["syntax"]?.ToString() ?? ""),
+                        "v8.test.yaxunit" => Expand(databases?["yaxunit"]?.ToString() ?? ""),
                         "v8.test.va" when step.VanessaIndex is { } index => va.ElementAtOrDefault(index) ?? "",
                         _ => ""
-                    }).Select(Expand);
+                    });
                 }
                 else if (databases is not null)
                     selectedDatabases = databases.SelectMany(item => Expand(item.Value?.ToString() ?? "").Split(','));

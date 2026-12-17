@@ -174,7 +174,7 @@ public sealed class CliClientTests
         {
             documents.SetDraft(documents.ConfigurationPath, """
                 version: 2
-                infobase: {type: server, server: host, dbms: {server: dbms}, databases: {prepare: prepare_db, va: ', second_va, spare'}}
+                infobase: {type: server, server: host, dbms: {server: dbms}, databases: {prepare: prepare_db, va: '${VA_DATABASES}'}}
                 pipelines:
                   ci:
                     steps:
@@ -183,7 +183,7 @@ public sealed class CliClientTests
                       - {id: va-two, step: v8.test.va, needs: [prep], database: old_va}
                 """);
             var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
-                new RunRequest(new(null, "ci", false), OnlyStageIds: ["prep", "va-two"]), new Dictionary<string, string>());
+                new RunRequest(new(null, "ci", false), OnlyStageIds: ["prep", "va-two"]), new Dictionary<string, string> { ["VA_DATABASES"] = ", second_va, spare" });
             Assert.Equal(2, snapshot.ResourceKeys.Count(key => key.StartsWith("server-db|", StringComparison.Ordinal)));
             Assert.Equal(2, snapshot.ResourceKeys.Count(key => key.StartsWith("dbms-db|", StringComparison.Ordinal)));
             var second = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("host|second_va")));
