@@ -304,6 +304,26 @@ public sealed class PipelineDraftTests
         finally { Directory.Delete(root, true); }
     }
     [Fact]
+    public async Task CheckingProjectProfileOmitsTheDefaultProfileInTheTemporaryDraft()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-scheme-project-profile-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            const string yaml = "version: 2\ndefault_profile: server\ninfobase: {type: server}\nprofiles: {server: {}}\npipelines: {ci: []}\n";
+            await File.WriteAllTextAsync(path, yaml);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var document = documents.Get(path);
+            var projected = PipelineSchemeChecks.UseProjectProfile(document);
+            Assert.DoesNotContain("default_profile", projected);
+            Assert.Contains("infobase:", projected);
+            Assert.Contains("profiles:", projected);
+            Assert.Equal(yaml, document.Draft);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task EditingInheritedServerBaseOnlyChangesTheSelectedProfile()
     {
         var root = Directory.CreateTempSubdirectory("v8ci-draft-inherited-base-").FullName;

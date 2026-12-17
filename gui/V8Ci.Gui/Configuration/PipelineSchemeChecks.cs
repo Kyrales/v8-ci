@@ -1,3 +1,6 @@
+using System.IO;
+using YamlDotNet.RepresentationModel;
+
 namespace V8Ci.Gui.Configuration;
 
 internal sealed record SchemeIssue(string Message, string? Stage = null, bool Warning = false);
@@ -5,6 +8,21 @@ internal sealed record SchemePlanCheck(bool Planned, SchemeIssue? Issue = null, 
 
 internal static class PipelineSchemeChecks
 {
+    internal static string UseProjectProfile(ConfigurationDocument document)
+    {
+        var key = new YamlScalarNode("default_profile");
+        if (document.YamlRoot is not YamlMappingNode root || !root.Children.ContainsKey(key))
+            return document.Draft;
+
+        var draft = new YamlStream();
+        draft.Load(new StringReader(document.Draft));
+        var mapping = (YamlMappingNode)draft.Documents[0].RootNode;
+        mapping.Children.Remove(key);
+        using var output = new StringWriter();
+        draft.Save(output, assignAnchors: false);
+        return output.ToString();
+    }
+
     internal static IReadOnlyList<SchemeIssue> Inspect(ConfigurationForm form, PipelineDraft draft)
     {
         var issues = new List<SchemeIssue>();

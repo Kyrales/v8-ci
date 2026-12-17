@@ -16,7 +16,7 @@ public partial class PipelineDesigner
 
     private SchemeInput? CurrentSchemeInput() => form is not null && draft is not null
         ? new(form.Document, form.Document.DraftHash, draft.Name,
-            databaseProfile is { Length: > 0 } profile && draft.ServerProfiles().Contains(profile) ? profile :
+            databaseProfile is { } profile && draft.ServerProfiles().Contains(profile) ? profile :
                 RunContext?.SelectedProfile?.Name ?? form.ReadValue(["default_profile"])?.ToString(),
             RunContext?.ExecutablePath)
         : null;
@@ -44,7 +44,7 @@ public partial class PipelineDesigner
     private async Task CheckSchemeAsync()
     {
         if (form is null || draft is null || RunContext is not { } run || CurrentSchemeInput() is not { } input) return;
-        var text = input.Document.Draft;
+        var text = input.Profile == "" ? PipelineSchemeChecks.UseProjectProfile(input.Document) : input.Document.Draft;
         var steps = draft.Steps;
         var databases = steps.Where(step => step.Kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit" or "v8.test.va")
             .DistinctBy(step => step.Id).ToDictionary(step => step.Id, step => draft.DatabaseForProfile(step, input.Profile ?? ""), StringComparer.Ordinal);
@@ -87,7 +87,7 @@ public partial class PipelineDesigner
         AutomationProperties.SetName(dismiss, "Закрыть результаты проверки");
         DockPanel.SetDock(dismiss, Dock.Right);
         heading.Children.Add(dismiss);
-        var details = new TextBlock { Text = $"Профиль {result.Input.Profile ?? "по умолчанию"}",
+        var details = new TextBlock { Text = $"Профиль {(result.Input.Profile is "" ? "Проект" : result.Input.Profile ?? "по умолчанию")}",
             Margin = new Thickness(8, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
         details.SetResourceReference(ForegroundProperty, "MutedBrush");
         DockPanel.SetDock(details, Dock.Right);
