@@ -49,6 +49,9 @@ public partial class PipelineDesigner : UserControl
     private ScrollContentPresenter? pageViewport;
     private RowDefinition? graphRow;
     private RowDefinition? propertiesRow;
+    private ContentControl? propertiesContent;
+    private ScrollViewer? propertiesScroll;
+    private readonly Dictionary<string, Button> stageTiles = new(StringComparer.Ordinal);
     private GridLength graphShare = new(3, GridUnitType.Star);
     private GridLength propertiesShare = new(1, GridUnitType.Star);
     private Border? graphSurface;
@@ -153,6 +156,9 @@ public partial class PipelineDesigner : UserControl
             propertiesShare = propertiesRow.Height;
         }
         graphRow = propertiesRow = null;
+        propertiesContent = null;
+        propertiesScroll = null;
+        stageTiles.Clear();
         Workspace.Children.Clear();
         if (form is null) return;
         UpdateSchemeCheck();
@@ -219,7 +225,12 @@ public partial class PipelineDesigner : UserControl
             handle.SetResourceReference(StyleProperty, "PropertiesSplitter");
             System.Windows.Automation.AutomationProperties.SetName(handle, "Размер панели свойств этапа");
             AddToRow(main, handle, 1);
-            AddToRow(main, StageSettings(stage, cards), 2);
+            propertiesContent = new ContentControl
+            {
+                Content = StageSettings(stage, cards), HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Stretch
+            };
+            AddToRow(main, propertiesContent, 2);
         }
         else propertiesRow = null;
         AddToRow(main, Footer(), 3);
@@ -622,12 +633,8 @@ public partial class PipelineDesigner : UserControl
                 tile.Height = nodeHeight;
                 tile.Tag = card.Id;
                 tile.HorizontalContentAlignment = HorizontalAlignment.Left;
-                if (CurrentIssues.Any(issue => !issue.Warning && issue.Stage == card.Id))
-                {
-                    tile.SetResourceReference(BorderBrushProperty, "ErrorBrush");
-                    tile.BorderThickness = new Thickness(2);
-                }
-                else if (card.Id == selected) tile.SetResourceReference(BorderBrushProperty, "AccentBrush");
+                stageTiles[card.Id] = tile;
+                UpdateStageTile(tile, card.Id);
                 if (phase is 1 or 2)
                 {
                     var menu = new ContextMenu();
@@ -746,7 +753,17 @@ public partial class PipelineDesigner : UserControl
     private static bool HasStepTimeout(string kind) => kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit"
         or "v8.test.va" or "sonar.scan" or "v8.make.cf" or "v8.make.cfe" or "exec";
 
-    private FrameworkElement StageSettings(Card stage, Card[] cards)
+    private void UpdateStageTile(Button tile, string id)
+    {
+        var invalid = CurrentIssues.Any(issue => !issue.Warning && issue.Stage == id);
+        if (invalid) tile.SetResourceReference(BorderBrushProperty, "ErrorBrush");
+        else if (id == selected) tile.SetResourceReference(BorderBrushProperty, "AccentBrush");
+        else tile.ClearValue(BorderBrushProperty);
+        if (invalid) tile.BorderThickness = new Thickness(2);
+        else tile.ClearValue(BorderThicknessProperty);
+    }
+
+    private FrameworkElement StageSettings(Card stage, Card[] cards, double scrollOffset = 0)
     {
         var panel = new StackPanel { Margin = new Thickness(12, 0, 12, 10) };
         var (_, _, icon, _) = Palette.FirstOrDefault(item => item.Kind == stage.Kind);
@@ -842,7 +859,10 @@ public partial class PipelineDesigner : UserControl
             {
                 if (profilePicker.SelectedValue is not string key || key == profile) return;
                 databaseProfile = key;
-                Render();
+                if (propertiesContent is not { } host) return;
+                host.Content = StageSettings(stage, cards, propertiesScroll?.VerticalOffset ?? 0);
+                UpdateSchemeCheck();
+                foreach (var (id, tile) in stageTiles) UpdateStageTile(tile, id);
                 RestoreEditorFocusLater("check-database-profile");
             };
             var profileRow = new StackPanel { Orientation = Orientation.Horizontal };
@@ -972,6 +992,8 @@ public partial class PipelineDesigner : UserControl
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
         System.Windows.Automation.AutomationProperties.SetName(scroll, "Свойства этапа");
+        propertiesScroll = scroll;
+        if (scrollOffset > 0) scroll.ScrollToVerticalOffset(scrollOffset);
         var settings = new DockPanel();
         DockPanel.SetDock(line, Dock.Top);
         settings.Children.Add(line);

@@ -16,6 +16,7 @@ internal static class PipelineSchemeChecks
 
         var prepare = steps.FirstOrDefault(step => step.Kind == "v8.prepare");
         var tests = steps.Where(step => step.Kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va").ToArray();
+        var vaCount = tests.Count(step => step.Kind == "v8.test.va");
         foreach (var step in steps)
         {
             var stage = step.Block ?? step.Id;
@@ -30,7 +31,7 @@ internal static class PipelineSchemeChecks
             if (step.Kind != "v8.test.va") continue;
             var included = Tags(step.Tag);
             var excluded = Tags(step.Untag);
-            if (included.Count == 0 && excluded.Count == 0)
+            if (vaCount > 1 && included.Count == 0 && excluded.Count == 0)
                 issues.Add(new("Поток Vanessa без тегов использует фильтры профиля. При пустых фильтрах он запустит все сценарии.", stage, true));
             else if (included.Overlaps(excluded))
                 issues.Add(new("Один и тот же тег Vanessa включён и исключён. Включение имеет приоритет.", stage, true));
@@ -45,7 +46,8 @@ internal static class PipelineSchemeChecks
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.Ordinal);
     }
 
-    internal static SchemePlanCheck ReadFailure(string diagnostic, string pipeline, IReadOnlyList<PipelineDraftStep> steps)
+    internal static SchemePlanCheck ReadFailure(string diagnostic, string pipeline, IReadOnlyList<PipelineDraftStep> steps,
+        IReadOnlyDictionary<string, string?> databases)
     {
         var graphPrefix = $"invalid graph input for {pipeline}: ";
         if (diagnostic.StartsWith(graphPrefix, StringComparison.Ordinal)) diagnostic = diagnostic[graphPrefix.Length..];
@@ -55,13 +57,29 @@ internal static class PipelineSchemeChecks
             var variable = diagnostic[missingVariable.Length..^" is missing".Length];
             return new(false, new($"Переменная {variable} недоступна на этом компьютере. Если она задана в CI, там план может быть построен.", Warning: true));
         }
+        if (diagnostic.StartsWith($"pipeline {pipeline} has ", StringComparison.Ordinal) &&
+            diagnostic.Contains(" VA groups but databases.va has ", StringComparison.Ordinal))
+        {
+            var missing = steps.Where(step => step.Kind == "v8.test.va" && databases.TryGetValue(step.Id, out var value) &&
+                string.IsNullOrWhiteSpace(value)).ToArray();
+            if (missing.Length > 0)
+                return new(false, new($"Укажите серверные базы для следующих потоков — {string.Join(", ", missing.Select(Location))}.",
+                    missing[0].Block ?? missing[0].Id));
+        }
         foreach (var step in steps)
         {
             var stage = step.Block ?? step.Id;
             if (diagnostic == $"stage {step.Id}: database is missing for the selected profile")
-                return new(false, new(step.Block is null ? "Укажите серверную базу для этапа." : $"Укажите серверную базу для потока «{step.Id}».", stage));
+                return new(false, new($"Серверная база не задана — {Location(step)}. Укажите её в свойствах.", stage));
             if (diagnostic == $"stage {step.Id}: database is assigned to more than one stage")
-                return new(false, new("Эта серверная база уже назначена другому этапу или потоку.", stage));
+            {
+                var name = databases.GetValueOrDefault(step.Id)?.Trim();
+                var conflicts = string.IsNullOrEmpty(name) ? [] : steps.Where(item =>
+                    string.Equals(databases.GetValueOrDefault(item.Id)?.Trim(), name, StringComparison.OrdinalIgnoreCase)).ToArray();
+                return new(false, new(conflicts.Length > 1
+                    ? $"База «{name}» назначена нескольким этапам — {string.Join(", ", conflicts.Select(Location))}."
+                    : $"Повторное назначение серверной базы — {Location(step)}.", stage));
+            }
             if (diagnostic == $"pipeline node has invalid typed dependencies: {step.Id}")
                 return new(false, new("Проверьте зависимости этого этапа.", stage));
             if (diagnostic.StartsWith($"step {step.Id} references missing node ", StringComparison.Ordinal))
@@ -81,6 +99,19 @@ internal static class PipelineSchemeChecks
             diagnostic.StartsWith("invalid host policy: ", StringComparison.Ordinal))
             return new(false, Failure: "CLI не смог прочитать политику хоста. Проверьте настройки проекта.");
         return new(false, new(diagnostic));
+
+        string Location(PipelineDraftStep step)
+        {
+            if (step.Kind != "v8.test.va") return step.Kind switch
+            {
+                "v8.prepare" => "«Подготовка базы»", "v8.syntax" => "«Синтаксис»", "v8.test.yaxunit" => "«YAxUnit»", _ => "этап"
+            };
+            var blocks = steps.Where(item => item.Kind == "v8.test.va")
+                .GroupBy(item => item.Block ?? item.Id).ToArray();
+            var block = Array.FindIndex(blocks, group => group.Key == (step.Block ?? step.Id));
+            var stream = Array.IndexOf(blocks[block].ToArray(), step);
+            return $"«Vanessa {block + 1}», поток VA {stream + 1}";
+        }
 
         SchemePlanCheck ForKind(string kind, string message)
         {

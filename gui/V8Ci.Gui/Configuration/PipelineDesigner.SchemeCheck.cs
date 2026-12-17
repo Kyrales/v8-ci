@@ -46,22 +46,26 @@ public partial class PipelineDesigner
         if (form is null || draft is null || RunContext is not { } run || CurrentSchemeInput() is not { } input) return;
         var text = input.Document.Draft;
         var steps = draft.Steps;
+        var databases = steps.Where(step => step.Kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit" or "v8.test.va")
+            .DistinctBy(step => step.Id).ToDictionary(step => step.Id, step => draft.DatabaseForProfile(step, input.Profile ?? ""), StringComparer.Ordinal);
         var pending = new SchemeCheck(input, PipelineSchemeChecks.Inspect(form, draft), Pending: true);
         schemeCheck = pending;
         Render();
-        var result = await run.CheckSchemePlanAsync(text, input.Pipeline, input.Profile, steps);
+        var result = await run.CheckSchemePlanAsync(text, input.Pipeline, input.Profile, steps, databases);
         if (!ReferenceEquals(schemeCheck, pending)) return;
         schemeCheck = pending with
         {
             Pending = false, Planned = result.Planned, Failure = result.Failure,
             Issues = result.Issue is { } issue ? [..pending.Issues, issue] : pending.Issues
         };
-        if (IsLoaded) Render();
+        if (IsLoaded && CurrentSchemeInput() == input) Render();
+        else if (IsLoaded) UpdateSchemeCheck();
     }
 
     private void UpdateSchemeCheck()
     {
-        checkSchemeButton.IsEnabled = RunContext is not null && schemeCheck?.Pending != true;
+        checkSchemeButton.IsEnabled = RunContext is not null &&
+            (schemeCheck?.Pending != true || CurrentSchemeInput() != schemeCheck.Input);
         CurrentIssues = [];
         graphViewport.ShowHeader(null);
         if (schemeCheck is not { } result || draft?.Name != result.Input.Pipeline) return;

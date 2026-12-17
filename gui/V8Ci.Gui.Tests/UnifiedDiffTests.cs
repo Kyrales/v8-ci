@@ -32,6 +32,12 @@ public sealed class UnifiedDiffTests
                 Assert.Contains("- scheduling: { max_parallel: 4 }", text);
                 Assert.Contains("+ scheduling: { max_parallel: 6 }", text);
                 Assert.DoesNotContain("max_parallel: 2", text);
+                var rewrite = Assert.IsType<TabItem>(Assert.Single(
+                    UnifiedDiffView.CreateRewriteTabs(documents.Get(path), "version: 2\nscheduling: { max_parallel: 7 }\n").Items));
+                var rewriteReader = Assert.Single(Assert.IsType<DockPanel>(rewrite.Content).Children.OfType<RichTextBox>());
+                var rewriteText = new TextRange(rewriteReader.Document.ContentStart, rewriteReader.Document.ContentEnd).Text;
+                Assert.Contains("- scheduling: { max_parallel: 2 }", rewriteText);
+                Assert.Contains("+ scheduling: { max_parallel: 7 }", rewriteText);
             });
         }
         finally { Directory.Delete(root, true); }

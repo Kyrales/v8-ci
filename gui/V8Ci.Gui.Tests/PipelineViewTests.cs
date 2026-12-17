@@ -859,6 +859,16 @@ public sealed class PipelineDesignerViewTests
                     window.Show();
                     view.SelectStage(secondBlock);
                     Pump();
+                    form.SetValue(["profiles", "alternate"], System.Text.Json.Nodes.JsonNode.Parse("""{"infobase":{"type":"server"}}"""));
+                    view.Open(form);
+                    Pump();
+                    var originalSplitter = Assert.Single(Descendants(view).OfType<GridSplitter>());
+                    var splitterY = originalSplitter.TranslatePoint(new Point(), page).Y;
+                    Descendants(view).OfType<ComboBox>().Single(item =>
+                        System.Windows.Automation.AutomationProperties.GetName(item) == "Серверный профиль").SelectedValue = "alternate";
+                    Pump();
+                    Assert.Same(originalSplitter, Assert.Single(Descendants(view).OfType<GridSplitter>()));
+                    Assert.Equal(splitterY, originalSplitter.TranslatePoint(new Point(), page).Y, 2);
                     var graph = Descendants(view).OfType<ScrollViewer>().Single(candidate => candidate.Content is Canvas);
                     Assert.DoesNotContain(Descendants(view).OfType<CheckBox>(),
                         item => item.Content?.ToString()?.Contains("Очистка после сборки", StringComparison.Ordinal) == true);

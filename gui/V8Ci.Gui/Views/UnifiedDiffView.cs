@@ -17,6 +17,9 @@ internal static class UnifiedDiffView
     internal static TabControl CreateTabs(ExternalComparison comparison)
         => CreateTabs([(comparison.Path, Create(comparison.DiskDiffText, comparison.DraftDiffText))]);
 
+    internal static TabControl CreateRewriteTabs(ConfigurationDocument document, string draft)
+        => CreateTabs([(document.Path, CreateDocumentDiff(document, draft))]);
+
     private static TabControl CreateTabs(IEnumerable<(string Path, FrameworkElement Content)> files, IReadOnlyList<string>? affectedProfiles = null)
     {
         var tabs = new TabControl();
@@ -33,8 +36,11 @@ internal static class UnifiedDiffView
     }
 
     internal static FrameworkElement Create(ConfigurationDocument document)
-        => Create(document.ReviewText(document.OriginalText), document.ReviewText(document.Draft),
-            document.IsEnvironment || document.HideReviewValues ? document.ReviewText(document.Draft) : null);
+        => CreateDocumentDiff(document, document.Draft);
+
+    private static FrameworkElement CreateDocumentDiff(ConfigurationDocument document, string draft)
+        => Create(document.ReviewText(document.OriginalText), document.ReviewText(draft),
+            document.IsEnvironment || document.HideReviewValues ? document.ReviewText(draft) : null);
 
     private static FrameworkElement Create(string before, string after, string? noChanges = null)
     {

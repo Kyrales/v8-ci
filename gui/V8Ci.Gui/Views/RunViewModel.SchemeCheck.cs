@@ -7,7 +7,7 @@ namespace V8Ci.Gui.Views;
 public sealed partial class RunViewModel
 {
     internal async Task<SchemePlanCheck> CheckSchemePlanAsync(string draftText, string pipelineName, string? profileName,
-        IReadOnlyList<PipelineDraftStep> steps)
+        IReadOnlyList<PipelineDraftStep> steps, IReadOnlyDictionary<string, string?> databases)
     {
         var source = documents;
         var environmentSettings = EnvironmentSettings;
@@ -39,7 +39,7 @@ public sealed partial class RunViewModel
                 ? new SchemeIssue("На одном из участков схемы этапов больше, чем параллельных задач. Часть этапов будет ждать.", Warning: true)
                 : null);
             if (unsupported) return new(false, Failure: "Установленный v8-ci.exe не поддерживает проверку черновика.");
-            if (exitCode == 2 && diagnostic is not null) return PipelineSchemeChecks.ReadFailure(diagnostic, pipelineName, steps);
+            if (exitCode == 2 && diagnostic is not null) return PipelineSchemeChecks.ReadFailure(diagnostic, pipelineName, steps, databases);
             return new(false, Failure: diagnostic ?? "CLI не вернул план. Проверьте версию v8-ci.exe.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

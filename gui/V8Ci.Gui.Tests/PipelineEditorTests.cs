@@ -8,6 +8,30 @@ namespace V8Ci.Gui.Tests;
 public sealed class PipelineEditorTests
 {
     [Fact]
+    public void DatabaseErrorsUseBlockNamesAndListAllConflictingAssignments()
+    {
+        PipelineDraftStep[] steps =
+        [
+            new("prep", "v8.prepare", null, [], null, null, null),
+            new("stream", "v8.test.va", "sales", [], null, null, null),
+            new("stream-2", "v8.test.va", "sales", [], null, null, null),
+            new("other", "v8.test.va", "other-block", [], null, null, null),
+        ];
+        var databases = new Dictionary<string, string?> { ["prep"] = " Base ", ["stream"] = "base",
+            ["stream-2"] = "base", ["other"] = "base" };
+        var missing = PipelineSchemeChecks.ReadFailure("stage stream-2: database is missing for the selected profile", "ci", steps, databases);
+        Assert.Equal("sales", missing.Issue?.Stage);
+        Assert.Contains("«Vanessa 1», поток VA 2", missing.Issue!.Message);
+        Assert.DoesNotContain("stream-2", missing.Issue.Message);
+        var duplicate = PipelineSchemeChecks.ReadFailure("stage stream-2: database is assigned to more than one stage", "ci", steps, databases);
+        Assert.Contains("«base»", duplicate.Issue!.Message);
+        Assert.Contains("«Подготовка базы»", duplicate.Issue.Message);
+        Assert.Contains("«Vanessa 1», поток VA 1", duplicate.Issue.Message);
+        Assert.Contains("«Vanessa 1», поток VA 2", duplicate.Issue.Message);
+        Assert.Contains("«Vanessa 2», поток VA 1", duplicate.Issue.Message);
+    }
+
+    [Fact]
     public async Task MakeCfeRoundTripsExtensionNamesAndTimeout()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-cfe-editor-" + Guid.NewGuid());
@@ -180,6 +204,7 @@ public sealed class PipelineDraftTests
             var existing = new PipelineDraft(form, "ci");
             var sales = existing.Steps.Single(step => step.Id == "sales");
             Assert.Equal("sales", existing.DatabaseForProfile(sales, ""));
+            Assert.DoesNotContain(PipelineSchemeChecks.Inspect(form, existing), issue => issue.Message.Contains("без тегов"));
             Assert.Null(existing.DatabaseForProfile(sales, "second"));
             Assert.Contains("third_sales", existing.KnownDatabases());
             existing.SetProfileDatabase(sales.Id, "second", "third_sales");
@@ -188,6 +213,7 @@ public sealed class PipelineDraftTests
             existing.Undo();
             Assert.Null(existing.DatabaseForProfile(sales, "second"));
             var stream = existing.AddStream("checks");
+            Assert.Contains(PipelineSchemeChecks.Inspect(form, existing), issue => issue.Message.Contains("без тегов"));
             Assert.Null(existing.EffectiveDatabase(existing.Steps.Single(step => step.Id == stream)).Value);
             Assert.Equal("sales", existing.DatabaseForProfile(sales, ""));
             var next = new PipelineDraft(form, "new");

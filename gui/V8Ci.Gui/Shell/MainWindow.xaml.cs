@@ -147,18 +147,9 @@ public partial class MainWindow : Window
         var proposals = documents.Documents.Where(d => d.NeedsDiffApproval).Select(d => (Document: d, Hash: d.DraftHash, Text: d.Draft)).ToArray();
         foreach (var proposal in proposals)
         {
-            var grid = new Grid { Margin = new Thickness(16) };
-            grid.RowDefinitions.Add(new RowDefinition()); grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition()); grid.ColumnDefinitions.Add(new ColumnDefinition());
-            var before = new TextBox { Text = proposal.Document.ReviewText(proposal.Document.OriginalText), IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
-            var after = new TextBox { Text = proposal.Document.ReviewText(proposal.Text), IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
-            grid.Children.Add(before); Grid.SetColumn(after, 1); grid.Children.Add(after);
-            var confirm = new Button { Content = "Применить замену", Margin = new Thickness(0, 12, 0, 0), Padding = new Thickness(12, 8, 12, 8) };
-            Grid.SetRow(confirm, 1); Grid.SetColumnSpan(confirm, 2); grid.Children.Add(confirm);
-            var dialog = new Window { Owner = this, Title = "Исходный файл → черновик · " + proposal.Document.Path, Width = 900, Height = 600,
-                Content = grid, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-            confirm.Click += (_, _) => dialog.DialogResult = true;
-            if (dialog.ShowDialog() != true) return false;
+            var tabs = UnifiedDiffView.CreateRewriteTabs(proposal.Document, proposal.Text);
+            if (!UnifiedDiffView.Show(this, "Исходный файл → черновик · " + proposal.Document.Path,
+                    tabs, "Применить замену")) return false;
         }
         if (proposals.Any(p => p.Document.DraftHash != p.Hash)) { Model.Error = "Черновик изменился после просмотра различий."; return false; }
         foreach (var proposal in proposals) documents.ApproveRewrite(proposal.Document.Path, proposal.Hash);
