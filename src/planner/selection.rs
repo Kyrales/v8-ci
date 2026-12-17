@@ -42,12 +42,8 @@ impl Planner {
                         timeout: None,
                         retry: 0,
                     });
-                    if let Some(database) = node
-                        .va_group
-                        .as_ref()
-                        .and_then(|group| group.database.clone())
-                    {
-                        databases.push(database);
+                    if let Some(group) = &node.va_group {
+                        databases.push(group.database.clone().unwrap_or_default());
                     }
                 }
                 StageDescriptor::Exec => steps.push(StepSpec::Exec(())),
@@ -78,7 +74,7 @@ impl Planner {
         } else {
             1
         };
-        let layout = Self::build_layout(
+        let mut layout = Self::build_layout(
             version,
             execution.max_parallel,
             &PipelineConfig {
@@ -87,6 +83,11 @@ impl Planner {
             },
             (!databases.is_empty()).then_some(databases.as_slice()),
         )?;
+        for node in &mut layout.nodes {
+            if let Some(original) = catalog.nodes.iter().find(|original| original.id == node.id) {
+                node.database_reference = original.database_reference.clone();
+            }
+        }
         let expected = layout.catalog(&[]);
         if serde_json::to_value(&expected.nodes).ok() != serde_json::to_value(&catalog.nodes).ok() {
             return Err(super::PlannerError::InvalidExecution);

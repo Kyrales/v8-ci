@@ -27,11 +27,11 @@ impl Planner {
                 structure.version,
                 structure.max_parallel,
                 &structure.definition,
-                structure.va_databases.as_deref(),
+                None,
             )?
         };
-        for node in &mut layout.nodes {
-            node.database_reference = structure.database_references.get(node.id.as_str()).cloned();
+        if let Some(databases) = &structure.databases {
+            layout.bind_databases(databases);
         }
         Ok(layout.catalog(&structure.fingerprint_source))
     }
@@ -65,33 +65,19 @@ impl Planner {
         pipeline: &PipelineConfig,
         expanded: Option<&crate::config::PipelineDefinition>,
     ) -> Result<Plan, PlannerError> {
-        let databases = match &resolved.infobase {
-            InfobaseConfig::Server(server) => Some(
-                server
-                    .databases
-                    .va_names()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>(),
-            ),
-            InfobaseConfig::File(_) => None,
-        };
-        let references = expanded
-            .map(|definition| crate::config::assignments_for_profile(
-                definition, &resolved.infobase, resolved.selected_profile.as_deref()))
-            .transpose()
-            .map_err(|_| PlannerError::InvalidExecution)?
-            .unwrap_or_default();
-        let layout = if let Some(definition) = expanded {
+        let mut layout = if let Some(definition) = expanded {
             blocks::layout(resolved.scheduling.max_parallel, pipeline, definition)?
         } else {
             Self::build_layout(
                 resolved.version,
                 resolved.scheduling.max_parallel,
                 pipeline,
-                databases.as_deref(),
+                None,
             )?
         };
+        if let InfobaseConfig::Server(server) = &resolved.infobase {
+            layout.bind_databases(&server.databases);
+        }
         let nodes = layout
             .nodes
             .into_iter()
@@ -123,7 +109,7 @@ impl Planner {
                     .built_in_kind()
                     .and_then(|kind| publication_mode(resolved, kind));
                 let origins = node.edges.iter().map(|edge| edge.origin).collect();
-                let reference = references.get(node.id.as_str()).cloned();
+                let reference = node.database_reference;
                 PlanNode::new(
                     node.id,
                     node.ordinal,
@@ -275,13 +261,9 @@ impl Planner {
                             .position(|value| *value == position)
                             .ok_or(PlannerError::TooManySteps)?;
                         let database = va_databases
-                            .map(|names| {
-                                names
-                                    .get(index)
-                                    .cloned()
-                                    .ok_or(PlannerError::VaDatabaseCount)
-                            })
-                            .transpose()?;
+                            .and_then(|names| names.get(index))
+                            .filter(|name| !name.is_empty())
+                            .cloned();
                         Some(VaGroup {
                             index,
                             selection: va_selection.clone(),

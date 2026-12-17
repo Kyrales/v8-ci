@@ -69,8 +69,12 @@ internal static class PipelineSchemeChecks
         foreach (var step in steps)
         {
             var stage = step.Block ?? step.Id;
-            if (diagnostic == $"stage {step.Id}: database is missing for the selected profile")
+            if (diagnostic == $"stage {step.ExecutionId ?? step.Id}: database is missing for the selected profile")
                 return new(false, new($"Серверная база не задана — {Location(step)}. Укажите её в свойствах.", stage));
+            var duplicatePrefix = $"stage {step.ExecutionId ?? step.Id}: database is already assigned to stage ";
+            if (diagnostic.StartsWith(duplicatePrefix, StringComparison.Ordinal) &&
+                steps.FirstOrDefault(item => (item.ExecutionId ?? item.Id) == diagnostic[duplicatePrefix.Length..]) is { } first)
+                return new(false, new($"Серверная база назначена дважды — {Location(first)} и {Location(step)}.", stage));
             if (diagnostic == $"stage {step.Id}: database is assigned to more than one stage")
             {
                 var name = databases.GetValueOrDefault(step.Id)?.Trim();

@@ -231,8 +231,6 @@ public sealed partial class ConfigurationFormView
             {
                 profiles[next] = value; if (rename) profiles.Remove(sourceProfile!);
                 form.SetValue(["profiles"], profiles);
-                if ((copy || rename) && sourceProfile is not null)
-                    UpdatePipelineDatabaseProfiles(form, sourceProfile, next, rename);
                 if (rename && form.ReadValue(["default_profile"])?.ToString() == sourceProfile) form.SetValue(["default_profile"], JsonValue.Create(next));
                 editingProfile = next;
             }, true);
@@ -248,27 +246,7 @@ public sealed partial class ConfigurationFormView
         {
             if (form.ReadValue(["default_profile"])?.ToString() == profile) form.Remove(["default_profile"]);
             form.Remove(["profiles", profile]);
-            UpdatePipelineDatabaseProfiles(form, profile, null, true);
             if (editingProfile == profile) editingProfile = null;
         }, true);
-    }
-
-    private static void UpdatePipelineDatabaseProfiles(ConfigurationForm form, string source, string? target, bool remove)
-    {
-        if (form.ReadValue(["pipelines"]) is not JsonObject pipelines) return;
-        foreach (var (pipeline, definition) in pipelines)
-        {
-            if (definition is not JsonObject expanded || expanded["steps"] is not JsonArray steps) continue;
-            for (var index = 0; index < steps.Count; index++)
-            {
-                if (steps[index] is not JsonObject step || step["databases_by_profile"] is not JsonObject assignments ||
-                    !assignments.TryGetPropertyValue(source, out var value)) continue;
-                if (target is not null) assignments[target] = value?.DeepClone();
-                if (remove) assignments.Remove(source);
-                string[] path = ["pipelines", pipeline, "steps", index.ToString(System.Globalization.CultureInfo.InvariantCulture), "databases_by_profile"];
-                if (assignments.Count == 0) form.Remove(path);
-                else form.SetValue(path, assignments);
-            }
-        }
     }
 }

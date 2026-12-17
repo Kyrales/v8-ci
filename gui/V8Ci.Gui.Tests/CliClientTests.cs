@@ -133,6 +133,9 @@ public sealed class CliClientTests
         await WithProject((project, documents) => {
             documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "type"], "server");
             documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "server"], "host");
+            var form = new ConfigurationForm(documents, documents.ConfigurationPath, "orchestrator");
+            foreach (var kind in new[] { "v8.prepare", "v8.syntax", "v8.test.yaxunit", "v8.test.va" })
+                form.Append(["pipelines", "ci"], System.Text.Json.Nodes.JsonValue.Create(kind));
             foreach (var name in new[] { "prepare", "syntax", "yaxunit", "va" }) documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "databases", name], "ci_" + name);
             var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
                 new RunRequest(new(null, "ci", false), OnlyStageIds: ["v8.prepare", "v8.syntax"]), new Dictionary<string, string>(),
@@ -142,24 +145,26 @@ public sealed class CliClientTests
         });
     }
     [Fact]
-    public async Task ExpandedServerScopeLocksSelectedExplicitBasesWithoutLegacyAssignments()
+    public async Task ExpandedServerScopeLocksSelectedProfileBases()
     {
         await WithProject((project, documents) =>
         {
             documents.SetDraft(documents.ConfigurationPath, """
                 version: 2
-                infobase: {type: server, server: host, dbms: {server: dbms}}
+                infobase: {type: server, server: host, dbms: {server: dbms}, databases: {prepare: prepare_db, va: ', second_va, spare'}}
                 pipelines:
                   ci:
                     steps:
                       - {id: prep, step: v8.prepare, database: prepare_db}
-                      - {id: check, step: v8.syntax, database: check_db}
-                      - {id: unit, step: v8.test.yaxunit, database: unit_db}
+                      - {id: va-one, step: v8.test.va, needs: [prep]}
+                      - {id: va-two, step: v8.test.va, needs: [prep], database: old_va}
                 """);
             var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
-                new RunRequest(new(null, "ci", false), OnlyStageIds: ["prep", "check"]), new Dictionary<string, string>());
+                new RunRequest(new(null, "ci", false), OnlyStageIds: ["prep", "va-two"]), new Dictionary<string, string>());
             Assert.Equal(2, snapshot.ResourceKeys.Count(key => key.StartsWith("server-db|", StringComparison.Ordinal)));
             Assert.Equal(2, snapshot.ResourceKeys.Count(key => key.StartsWith("dbms-db|", StringComparison.Ordinal)));
+            var second = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("host|second_va")));
+            Assert.Contains("server-db|" + second, snapshot.ResourceKeys);
             return Task.CompletedTask;
         });
     }

@@ -1647,6 +1647,7 @@ public sealed class RunViewModelTests
         {
             var config = documents.Get(documents.ConfigurationPath);
             config.Draft = config.Draft.Replace("profiles:\n", "profiles:\n  server:\n    infobase:\n      type: server\n      server: ${SERVER}\n      dbms: {server: '${PG}'}\n      databases: {prepare: shared_prepare, yaxunit: shared_yaxunit, va: shared_va}\n", StringComparison.Ordinal);
+            config.Draft = config.Draft.Replace("ci: [v8.prepare, v8.cleanup]", "ci: [v8.prepare, v8.test.yaxunit, v8.test.va, v8.cleanup]", StringComparison.Ordinal);
             var environment = new Dictionary<string, string> { ["SERVER"] = "private-host", ["PG"] = "private-dbms" };
             var snapshot = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "ci", false)), environment);
             Assert.Contains("run-isolation|v1", snapshot.ResourceKeys);
@@ -1654,7 +1655,8 @@ public sealed class RunViewModelTests
             Assert.Equal(3, snapshot.ResourceKeys.Count(key => key.StartsWith("dbms-db|", StringComparison.Ordinal)));
             Assert.All(snapshot.ResourceKeys, key => { Assert.DoesNotContain("private", key); Assert.DoesNotContain("shared", key); });
             var repeated = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "unit", false)), environment);
-            Assert.Equal(snapshot.ResourceKeys, repeated.ResourceKeys);
+            Assert.Single(repeated.ResourceKeys, key => key.StartsWith("server-db|", StringComparison.Ordinal));
+            Assert.All(repeated.ResourceKeys, key => Assert.Contains(key, snapshot.ResourceKeys));
             config.Draft = config.Draft.Replace("shared_prepare", "'${BASE_PREPARE}'", StringComparison.Ordinal);
             environment["BASE_PREPARE"] = "first_database";
             var first = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "ci", false)), environment);

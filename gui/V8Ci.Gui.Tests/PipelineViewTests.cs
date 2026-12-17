@@ -510,6 +510,7 @@ public sealed class PipelineDesignerViewTests
                 Assert.Equal(new (string?, bool)[] { ("old.exe", false), ("old.exe", false), ("", true) }, calls);
                 Assert.Equal("tool.exe", draft.ReadSetting("script", "command")?.ToString());
                 Assert.Equal("data", draft.ReadSetting("script", "cwd")?.ToString());
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), hint => hint.Text.Contains("--output", StringComparison.Ordinal));
                 var arguments = Descendants(view).OfType<TextBox>().Single(box =>
                     System.Windows.Automation.AutomationProperties.GetName(box) == "Аргументы");
                 Assert.Equal(3, arguments.MinLines);
@@ -719,16 +720,16 @@ public sealed class PipelineDesignerViewTests
                 Click(branch);
                 Assert.Equal("sonar.scan", template.Steps[1].Kind);
                 Assert.Equal("prepare", Assert.Single(template.Steps[1].Needs));
-                view.SelectStage("vanessa");
+                view.SelectStage("vanessa-1");
                 var dependencies = Descendants(view).OfType<ComboBox>().Single(box =>
                     System.Windows.Automation.AutomationProperties.GetName(box) == "Запускать блок после");
-                Assert.DoesNotContain(dependencies.Items.Cast<KeyValuePair<string, string>>(), option => option.Key == "report");
+                Assert.DoesNotContain(dependencies.Items.Cast<KeyValuePair<string, string>>(), option => option.Key == "report-publish");
                 dependencies.SelectedValue = "syntax";
-                Assert.Equal("syntax", template.Predecessor("vanessa"));
+                Assert.Equal("syntax", template.Predecessor("vanessa-1"));
                 dependencies = Descendants(view).OfType<ComboBox>().Single(box =>
                     System.Windows.Automation.AutomationProperties.GetName(box) == "Запускать блок после");
                 dependencies.SelectedValue = "prepare";
-                Assert.Equal("prepare", template.Predecessor("vanessa"));
+                Assert.Equal("prepare", template.Predecessor("vanessa-1"));
                 Assert.Equal("prepare", template.Predecessor("syntax"));
                 Assert.Equal("prepare", template.Predecessor("yaxunit"));
                 var window = new Window { Content = view, Width = 1170, Height = 940,
@@ -803,9 +804,9 @@ public sealed class PipelineDesignerViewTests
                 Assert.Equal(2, secondStreams.Length);
                 var configured = new PipelineDraft(form, "ci");
                 configured.SetSetting(secondStreams[0].Id, "tag", System.Text.Json.Nodes.JsonValue.Create("Продажи"));
-                configured.SetDatabase(secondStreams[0].Id, "otus_va_sales");
+                configured.SetProfileDatabase(secondStreams[0].Id, "", "otus_va_sales");
                 configured.SetSetting(secondStreams[1].Id, "tag", System.Text.Json.Nodes.JsonValue.Create("Закупки"));
-                configured.SetDatabase(secondStreams[1].Id, "otus_va_buy");
+                configured.SetProfileDatabase(secondStreams[1].Id, "", "otus_va_buy");
                 view.SelectStage(secondBlock);
                 Assert.Contains(Descendants(view).OfType<ComboBox>(), combo => Equals(combo.SelectedValue, "unit"));
                 Assert.Contains(Descendants(view).OfType<TextBox>(), input =>

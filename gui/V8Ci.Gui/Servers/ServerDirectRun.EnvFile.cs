@@ -331,7 +331,7 @@ def build_worker_environment(base_env, request, root=None):
             foreach (var item in prepareAfter.OfType<JsonObject>())
                 AddEnvArray(item["env"] as JsonArray, names);
         }
-        foreach (var (_, settings) in selectedSteps)
+        foreach (var (_, settings, _) in selectedSteps)
             AddEnvArray(settings?["env"] as JsonArray, names);
         return names;
     }

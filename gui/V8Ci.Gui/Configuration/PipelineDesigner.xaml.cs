@@ -915,7 +915,7 @@ public partial class PipelineDesigner : UserControl
                     System.Windows.Automation.AutomationProperties.SetAutomationId(input, $"vanessa-{stream.Id}-{field}");
                     System.Windows.Automation.AutomationProperties.SetName(input, $"VA {streamNumber} · {field}");
                 }
-                var removeStream = Button("×", () => Change(() => draft!.RemoveStream(stage.Id, stream.Id)));
+                var removeStream = Button("×", () => Change(() => selected = draft!.RemoveStream(stage.Id, stream.Id)));
                 removeStream.Background = Brushes.Transparent;
                 removeStream.BorderBrush = Brushes.Transparent;
                 removeStream.SetResourceReference(ForegroundProperty, "ErrorBrush");
@@ -963,11 +963,12 @@ public partial class PipelineDesigner : UserControl
             SetExecEditorId(arguments, id, "args");
             arguments.MinLines = 3;
             arguments.MinHeight = 72;
-            panel.Children.Add(Field("Аргументы по одному на строку", arguments));
+            arguments.ToolTip = "Каждая строка передаётся программе как отдельный аргумент.";
+            panel.Children.Add(Field("Аргументы по одному на строку", ExecHint(arguments, "Например:\n--output\nbuild/result.json", multiline: true)));
             var variables = ListSetting(id, "env", "Переменные окружения", true);
             SetExecEditorId(variables, id, "env");
             variables.MinHeight = 60;
-            panel.Children.Add(Field("Переменные окружения по одной на строку", variables));
+            panel.Children.Add(Field("Переменные окружения по одной на строку", ExecHint(variables, "Например: CI_PROJECT_DIR", multiline: true)));
         }
         else
         {
@@ -1120,8 +1121,31 @@ public partial class PipelineDesigner : UserControl
         var row = new DockPanel();
         DockPanel.SetDock(browse, Dock.Right);
         row.Children.Add(browse);
-        row.Children.Add(input);
+        input.ToolTip = folder
+            ? "Если не указана, используется папка v8ci.yaml. Относительный путь отсчитывается от этой папки."
+            : "Путь к исполняемому файлу из проекта. Относительный путь отсчитывается от папки v8ci.yaml.";
+        row.Children.Add(ExecHint(input, folder
+            ? "По умолчанию — папка v8ci.yaml. Например: tools"
+            : "Например: tools/check.exe", multiline: false));
         return Field(label, row);
+    }
+
+    private static FrameworkElement ExecHint(TextBox input, string text, bool multiline)
+    {
+        var field = new Grid();
+        field.Children.Add(input);
+        var hint = new TextBlock
+        {
+            Text = text, Margin = new Thickness(7, multiline ? 5 : 0, 0, 0),
+            VerticalAlignment = multiline ? VerticalAlignment.Top : VerticalAlignment.Center,
+            IsHitTestVisible = false, TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        field.Children.Add(hint);
+        void Refresh() => hint.Visibility = input.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        input.TextChanged += (_, _) => Refresh();
+        Refresh();
+        return field;
     }
 
     private static void SetExecEditorId(FrameworkElement element, string step, string field) =>
@@ -1274,7 +1298,7 @@ public partial class PipelineDesigner : UserControl
                     else form!.SetValue(["pipelines", name], new JsonArray());
                 }
                 draft = GetDraft(name);
-                selected = template ? "vanessa" : null;
+                selected = template ? "vanessa-1" : null;
             });
             dialog.Close();
         });

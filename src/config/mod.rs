@@ -8,14 +8,14 @@ mod structure;
 mod validate;
 
 pub use database_assignments::assignments;
-pub(crate) use database_assignments::{assignments_for_profile, databases_for_plan};
+pub(crate) use database_assignments::{ProfileDatabases, databases_for_plan, validate_stage_databases};
 pub use load::load_config;
 pub(crate) use load::load_config_text;
 pub use model::*;
 pub use pipeline_definition::{PipelineDefinition, decode_pipeline};
 pub use snapshot::*;
 pub use sonar::*;
-pub use structure::{PipelineStructure, validate_structure};
+pub use structure::{PipelineStructure, selection_structure, validate_structure};
 pub(crate) use validate::parse_duration;
 pub use validate::{
     parse_seed, resolve_config, resolve_config_for_segment, resolve_config_for_selection,

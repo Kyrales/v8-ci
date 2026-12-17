@@ -120,7 +120,7 @@ public static class FieldValidation
                     "nonnegative-integer" => value.TryGetInt64Safe(out var integer) && integer >= 0,
                     "positive-integer" => value.TryGetInt64Safe(out var positive) && positive > 0,
                     "nonempty-array" => value.ValueKind == JsonValueKind.Array && value.GetArrayLength() > 0,
-                    "va-database-csv" => value.ValueKind == JsonValueKind.String && value.GetString()!.Split(',').All(name => !string.IsNullOrWhiteSpace(name)),
+                    "va-database-csv" => value.ValueKind == JsonValueKind.String && !value.GetString()!.Any(character => character == ';' || char.IsControl(character)),
                     "va-tag-csv" => value.ValueKind == JsonValueKind.String && ValidVaTags(value.GetString()!),
                     "test-retry" => value.TryGetInt32Safe(out var retry) && retry is >= 0 and <= 255,
                     "duration" => value.ValueKind == JsonValueKind.String && IsDuration(value.GetString()!),
@@ -133,16 +133,6 @@ public static class FieldValidation
                 if (field.SecretReference && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } secret &&
                     !Regex.IsMatch(secret, @"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$", RegexOptions.CultureInvariant))
                     errors.Add(new(file, path, "укажите ссылку на переменную окружения."));
-            }
-        foreach (var pattern in new[] { "infobase.databases", "profiles.*.infobase.databases" })
-            foreach (var (path, databases) in Find(root, pattern.Split('.'), 0, ""))
-            {
-                if (databases.ValueKind != JsonValueKind.Object || !databases.TryGetProperty("va", out var va) || va.ValueKind != JsonValueKind.String) continue;
-                var names = va.GetString()!.Split(',').Select(name => name.Trim()).ToArray();
-                var reserved = new[] { "prepare", "yaxunit" }.Select(name => databases.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()?.Trim() : null)
-                    .Where(name => !string.IsNullOrEmpty(name));
-                if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Length || names.Any(name => reserved.Contains(name, StringComparer.OrdinalIgnoreCase)))
-                    errors.Add(new(file, path + "/va", "имена VA-баз должны быть уникальны и отличаться от баз подготовки и YAxUnit."));
             }
         if (root.TryGetProperty("pipelines", out var pipelines) && pipelines.ValueKind == JsonValueKind.Object)
             foreach (var pipeline in pipelines.EnumerateObject())
@@ -176,7 +166,7 @@ public static class FieldValidation
                             : ["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), field]);
                         foreach (var property in step.EnumerateObject())
                             if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "extensions" or  "command" or "args" or "cwd" or "env") &&
-                                !(expanded && property.Name is "id" or "block" or "database" or "legacy_va_index"))
+                                !(expanded && property.Name is "id" or "block" or "database" or "legacy_va_index" or "databases_by_profile"))
                                 errors.Add(new(file, StepPointer(property.Name), "неизвестное поле этапа."));
                         if (kindName != "v8.test.va")
                             foreach (var field in new[] {"tag", "untag"})

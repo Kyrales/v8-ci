@@ -384,7 +384,12 @@ async fn run_cli_inner(
         }
     );
     let structure = if matches!(&cli.command, Command::Plan { .. }) || selected.is_some() {
-        Some(config::validate_structure(&raw, &request).map_err(config_error)?)
+        let structure = if selected.is_some() || catalog_only {
+            config::selection_structure(&raw, &request)
+        } else {
+            config::validate_structure(&raw, &request)
+        };
+        Some(structure.map_err(config_error)?)
     } else {
         None
     };
@@ -945,6 +950,7 @@ pub(crate) fn resolve_segment_config(
                 .collect()
         }
     };
+    config::validate_structure(&raw, &selection).map_err(config_error)?;
     config::resolve_config_for_segment(raw, selection, &scope, policy).map_err(config_error)
 }
 
@@ -2725,6 +2731,41 @@ fn write_summary(store: &RunStore, summary: &scheduler::RunSummary) -> std::io::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_segment_refuses_incomplete_or_duplicate_database_assignments() {
+        for (names, expected) in [
+            (",second", "stage first: database is missing"),
+            ("same,SAME", "stage second: database is already assigned to stage first"),
+        ] {
+            let raw = serde_yaml::from_str(&format!(r#"
+version: 2
+default_pipeline: ci
+infobase:
+  type: server
+  seed: base.dt
+  server: localhost
+  user: Admin
+  dbms: {{kind: postgresql, server: localhost, user: postgres, password: '${{PG_PASSWORD}}'}}
+  databases: {{prepare: prep_db, va: '{names}'}}
+  locks: {{root: locks}}
+pipelines:
+  ci:
+    steps:
+      - {{id: prep, step: v8.prepare}}
+      - {{id: first, step: v8.test.va, needs: [prep]}}
+      - {{id: second, step: v8.test.va, needs: [prep]}}
+"#)).unwrap();
+            let result = super::resolve_segment_config(
+                raw,
+                super::Selection::default(),
+                &super::HostPolicy::deny_all(),
+                &super::SegmentBoundary::Through("v8.prepare".into()),
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
     #[test]
     fn validation_root_is_retained_only_when_cleanup_is_uncertain() {
         let root = super::ValidationRoot::create().unwrap();

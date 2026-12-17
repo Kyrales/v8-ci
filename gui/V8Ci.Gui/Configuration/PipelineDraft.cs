@@ -2,17 +2,21 @@ using System.Text.Json.Nodes;
 
 namespace V8Ci.Gui.Configuration;
 
-public sealed record PipelineDraftStep(string Id, string Kind, string? Block, IReadOnlyList<string> Needs, string? Database, string? Tag, string? Untag);
+public sealed record PipelineDraftStep(string Id, string Kind, string? Block, IReadOnlyList<string> Needs, string? Database, string? Tag, string? Untag)
+{
+    internal string? ExecutionId { get; init; }
+}
 
 public sealed class PipelineDraft(ConfigurationForm form, string name)
 {
+    private const string VisualBlock = "$visualBlock";
     public const string JoinTarget = "@join";
     internal const string ResultStart = "@result";
     internal const string BranchBefore = "@branch:";
     internal const string CloneRoot = "@clone";
     private readonly string[] path = ["pipelines", name];
-    private readonly Stack<JsonNode?> undo = new();
-    private readonly Stack<JsonNode?> redo = new();
+    private readonly Stack<(string[] Field, JsonNode? Before, JsonNode? Expected)> undo = new();
+    private readonly Stack<(string[] Field, JsonNode? Before, JsonNode? Expected)> redo = new();
 
     public string Name { get; } = name;
     public bool CanUndo => undo.Count > 0;
@@ -21,10 +25,10 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     internal static JsonObject SimpleTemplate() => (JsonObject)JsonNode.Parse("""
         {"steps":[
           {"id":"prepare","step":"v8.prepare","timeout":"8m"},
-          {"id":"vanessa-stream","step":"v8.test.va","block":"vanessa","needs":["prepare"],"timeout":"15m"},
+          {"id":"vanessa-1","step":"v8.test.va","needs":["prepare"],"timeout":"15m"},
           {"id":"syntax","step":"v8.syntax","needs":["prepare"],"timeout":"20m"},
           {"id":"yaxunit","step":"v8.test.yaxunit","needs":["prepare"],"timeout":"4m"},
-          {"id":"report","step":"report.publish","needs":["vanessa","syntax","yaxunit"]},
+          {"id":"report-publish","step":"report.publish","needs":["vanessa-1","syntax","yaxunit"]},
           {"id":"cleanup","step":"v8.cleanup"}
         ]}
         """)!;
@@ -37,9 +41,28 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         _ => 2
     };
     public string Description => (form.ReadValue(path) as JsonObject)?["description"]?.GetValue<string>() ?? "";
-    public IReadOnlyList<PipelineDraftStep> Steps => Nodes(Preview()).Select(node => new PipelineDraftStep(
-        Text(node, "id")!, Text(node, "step")!, Text(node, "block"), Needs(node), Text(node, "database"),
-        Text(node, "tag"), Text(node, "untag"))).ToArray();
+    public IReadOnlyList<PipelineDraftStep> Steps
+    {
+        get
+        {
+            var source = form.ReadValue(path);
+            var nodes = Nodes(Expand(source)).ToArray();
+            var legacy = source is JsonArray;
+            var groupedVa = nodes.Count(node => Text(node, "step") == "v8.test.va") > 1 ||
+                nodes.Any(node => Text(node, "step") == "v8.test.va" && (!string.IsNullOrWhiteSpace(Text(node, "tag")) || !string.IsNullOrWhiteSpace(Text(node, "untag"))));
+            var vaIndex = 0;
+            return nodes.Select(node =>
+            {
+                var id = Text(node, "id")!;
+                var kind = Text(node, "step")!;
+                return new PipelineDraftStep(id, kind, Text(node, "block"), Needs(node),
+                    Text(node, "database"), Text(node, "tag"), Text(node, "untag"))
+                {
+                    ExecutionId = !legacy ? id : kind == "v8.test.va" && groupedVa ? $"v8.test.va.{++vaIndex}" : kind
+                };
+            }).ToArray();
+        }
+    }
 
     public bool Contains(string id) => Steps.Any(node => node.Id == id || node.Block == id);
 
@@ -57,14 +80,12 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         {
             if (kind != "v8.test.va" && Nodes(draft).Any(node => Text(node, "step") == kind) && kind != "exec")
                 throw new InvalidOperationException("Этот этап уже есть в конвейере.");
-            identity = FreeId(draft, kind == "v8.test.va" ? "vanessa" : KindId(kind));
+            identity = NewStageId(draft, kind);
             var node = new JsonObject { ["id"] = identity, ["step"] = kind };
-            if (kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit" or "v8.test.va")
-                node["database"] = null;
             if (kind == "v8.test.va")
             {
+                node[VisualBlock] = true;
                 node["block"] = identity;
-                node["id"] = FreeId(draft, identity + "-stream");
             }
             InsertNodes(draft, [node], identity, afterId);
         });
@@ -99,34 +120,39 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         Change(draft =>
         {
             var block = FindBlock(draft, blockId);
-            if (Text(block[0], "block") is not { } id)
+            if (Text(block[0], "step") != "v8.test.va")
                 throw new InvalidOperationException("Потоки доступны в блоке Vanessa.");
-            identity = FreeId(draft, id + "-stream");
+            var id = GroupId(block[0]);
+            identity = NewStageId(draft, "v8.test.va");
             var list = StepsArray(draft);
-            list.Insert(list.IndexOf(block[^1]) + 1, new JsonObject
+            var stream = new JsonObject
             {
                 ["id"] = identity, ["step"] = "v8.test.va", ["block"] = id, ["needs"] = Names(Needs(block[0])),
-                ["database"] = null,
-            });
+            };
+            if (block[0].ContainsKey(VisualBlock)) stream[VisualBlock] = true;
+            list.Insert(list.IndexOf(block[^1]) + 1, stream);
         });
         return identity!;
     }
 
-    public void RemoveStream(string blockId, string streamId) => Change(draft =>
+    public string? RemoveStream(string blockId, string streamId)
     {
-        var block = FindBlock(draft, blockId);
-        var stream = block.FirstOrDefault(node => Text(node, "id") == streamId)
-            ?? throw new InvalidOperationException("Поток не найден.");
-        if (block.Length == 1) Unlink(draft, block);
-        else StepsArray(draft).Remove(stream);
-    });
-
-    public void SetDatabase(string id, string? name) => Change(draft =>
-    {
-        var node = FindStep(draft, id);
-        node.Remove("legacy_va_index");
-        node["database"] = string.IsNullOrWhiteSpace(name) ? null : name.Trim();
-    });
+        string? remaining = null;
+        Change(draft =>
+        {
+            var block = FindBlock(draft, blockId);
+            var stream = block.FirstOrDefault(node => Text(node, "id") == streamId)
+                ?? throw new InvalidOperationException("Поток не найден.");
+            if (block.Length == 1) Unlink(draft, block);
+            else
+            {
+                remaining = Text(block.First(node => node != stream), "id");
+                StepsArray(draft).Remove(stream);
+            }
+        });
+        var next = Steps.FirstOrDefault(step => step.Id == remaining);
+        return next?.Block ?? next?.Id;
+    }
 
     public JsonNode? ReadSetting(string id, string key) =>
         Nodes(Preview()).FirstOrDefault(node => Text(node, "id") == id)?[key]?.DeepClone();
@@ -140,8 +166,11 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         else node[key] = value.DeepClone();
     }, keepLegacy: true);
 
-    private JsonObject? ProfileBase(string profile) =>
-        form.ReadValue(["profiles", profile, "infobase"]) as JsonObject ?? form.ReadValue(["infobase"]) as JsonObject;
+    private string[] InfobasePath(string profile) =>
+        profile.Length > 0 && form.ReadValue(["profiles", profile, "infobase"]) is not null
+            ? ["profiles", profile, "infobase"] : ["infobase"];
+
+    private JsonObject? ProfileBase(string profile) => form.ReadValue(InfobasePath(profile)) as JsonObject;
 
     internal string[] ServerProfiles()
     {
@@ -149,57 +178,64 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         return profiles.Prepend("").Where(profile => ProfileBase(profile)?["type"]?.ToString() == "server").ToArray();
     }
 
-    internal string[] KnownDatabases()
-    {
-        var profiles = ServerProfiles();
-        var profileValues = profiles.SelectMany(profile => (ProfileBase(profile)?["databases"] as JsonObject)?
-            .SelectMany(pair => (pair.Value?.ToString() ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)) ?? []);
-        var pipelineValues = (form.ReadValue(["pipelines"]) as JsonObject)?.SelectMany(pair =>
-            (pair.Value as JsonObject)?["steps"] as JsonArray ?? []).OfType<JsonObject>()
-            .SelectMany(step => (step["databases_by_profile"] as JsonObject)?
-                .Where(pair => profiles.Contains(pair.Key)).Select(pair => pair.Value?.ToString()).OfType<string>() ?? []) ?? [];
-        return profileValues.Concat(pipelineValues).Distinct(StringComparer.OrdinalIgnoreCase)
-            .Order(StringComparer.OrdinalIgnoreCase).ToArray();
-    }
+    internal string[] KnownDatabases() => ServerProfiles()
+        .SelectMany(profile => (ProfileBase(profile)?["databases"] as JsonObject)?
+            .SelectMany(pair => (pair.Value?.ToString() ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)) ?? [])
+        .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
 
-    internal void SetProfileDatabase(string id, string profile, string? name) => Change(draft =>
+    private static string? DatabaseKey(string kind) => kind switch
     {
-        var node = FindStep(draft, id);
-        if (node["databases_by_profile"] is not JsonObject values)
-            node["databases_by_profile"] = values = new JsonObject();
-        values[profile] = string.IsNullOrWhiteSpace(name) ? null : name.Trim();
-    });
+        "v8.prepare" => "prepare", "v8.syntax" => "syntax", "v8.test.yaxunit" => "yaxunit", "v8.test.va" => "va", _ => null
+    };
+
+    private int VanessaIndex(string id) =>
+        Array.FindIndex(Nodes(Preview()).Where(node => Text(node, "step") == "v8.test.va").ToArray(), node => Text(node, "id") == id);
+
+    internal void SetProfileDatabase(string id, string profile, string? name)
+    {
+        if (!CanEdit) throw new InvalidOperationException("Для изменения схемы нужна конфигурация версии 2.");
+        if (ProfileBase(profile)?["type"]?.ToString() != "server")
+            throw new InvalidOperationException("Выберите серверный профиль.");
+        var node = FindStep(Preview(), id);
+        var key = DatabaseKey(Text(node, "step")!) ?? throw new InvalidOperationException("Этап не использует серверную базу.");
+        string[] field = [..InfobasePath(profile), "databases", key];
+        var before = form.ReadValue(field);
+        var value = name?.Trim() ?? "";
+        if (key == "va")
+        {
+            if (value.Contains(',')) throw new InvalidOperationException("Укажите одно имя серверной базы.");
+            var slot = VanessaIndex(id);
+            var names = (before?.ToString() ?? "").Split(',', StringSplitOptions.TrimEntries).ToList();
+            while (names.Count <= slot) names.Add("");
+            if (names[slot] == value) return;
+            names[slot] = value;
+            value = string.Join(", ", names);
+        }
+        else if ((before?.ToString() ?? "") == value) return;
+        var updated = JsonValue.Create(value);
+        Save(field, updated);
+        undo.Push((field, before, form.ReadValue(field)));
+        redo.Clear();
+    }
 
     internal string? DatabaseForProfile(PipelineDraftStep step, string profile)
     {
-        return ResolveDatabase(step, FindStep(Preview(), step.Id), ProfileBase(profile), profile);
-    }
-
-    private static string? ResolveDatabase(PipelineDraftStep step, JsonObject node, JsonObject? baseConfig, string profile)
-    {
-        if (node["databases_by_profile"] is JsonObject values && values.TryGetPropertyValue(profile, out var value))
-            return value?.ToString();
-        if (node.ContainsKey("database")) return step.Database;
-        var databases = baseConfig?["databases"] as JsonObject;
-        if (step.Kind == "v8.test.va" && node["legacy_va_index"] is JsonValue index && index.TryGetValue<int>(out var slot))
+        var key = DatabaseKey(step.Kind);
+        if (key is null) return null;
+        var name = (ProfileBase(profile)?["databases"] as JsonObject)?[key]?.ToString();
+        if (key == "va")
         {
-            var old = databases?["va"]?.ToString().Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries) ?? [];
-            return slot > 0 && slot <= old.Length ? old[slot - 1] : null;
+            var index = VanessaIndex(step.Id);
+            name = index >= 0 ? name?.Split(',', StringSplitOptions.TrimEntries).ElementAtOrDefault(index) : null;
         }
-        var key = step.Kind switch
-        {
-            "v8.prepare" => "prepare", "v8.syntax" => "syntax", "v8.test.yaxunit" => "yaxunit", _ => null,
-        };
-        return key is null ? null : databases?[key]?.ToString();
+        return string.IsNullOrWhiteSpace(name) ? null : name.Trim();
     }
 
     public (string? Value, string? Tooltip) EffectiveDatabase(PipelineDraftStep step)
     {
-        var node = FindStep(Preview(), step.Id);
-        if (node.ContainsKey("database")) return (step.Database, null);
         var values = ServerProfiles().Select(profile =>
-            (Key: profile.Length == 0 ? "Проект" : profile, Database: ResolveDatabase(step, node, ProfileBase(profile), profile))).ToArray();
-        if (values.Length == 0) return (null, null);
+            (Key: profile.Length == 0 ? "Проект" : profile, Database: DatabaseForProfile(step, profile))).ToArray();
+        if (values.All(item => item.Database is null)) return (null, null);
         if (values[0].Database is { } first && values.All(item => string.Equals(item.Database, first, StringComparison.OrdinalIgnoreCase)))
             return (first, null);
         return (null, "Зависит от профиля\n" + string.Join("\n", values.Select(item => item.Key + " — " + (item.Database ?? "не задана"))));
@@ -209,13 +245,18 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     public void Redo() => Restore(redo, undo);
     public void ClearHistory() { undo.Clear(); redo.Clear(); }
 
-    private void Restore(Stack<JsonNode?> source, Stack<JsonNode?> destination)
+    private void Restore(Stack<(string[] Field, JsonNode? Before, JsonNode? Expected)> source, Stack<(string[] Field, JsonNode? Before, JsonNode? Expected)> destination)
     {
-        if (!source.TryPeek(out var value)) return;
-        var current = form.ReadValue(path);
-        Save(value);
+        if (!source.TryPeek(out var item)) return;
+        var current = form.ReadValue(item.Field);
+        if (!JsonNode.DeepEquals(current, item.Expected))
+        {
+            source.Pop();
+            throw new InvalidOperationException("Настройка уже изменена в другом конвейере или разделе «Проект».");
+        }
+        Save(item.Field, item.Before);
         source.Pop();
-        destination.Push(current);
+        destination.Push((item.Field, current, form.ReadValue(item.Field)));
     }
 
     private void Change(Action<JsonObject> action, bool keepLegacy = false)
@@ -245,10 +286,22 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             }
             result = copy;
         }
-        else ValidateDraft(draft);
-        if (JsonNode.DeepEquals(before, result)) return;
-        Save(result);
-        undo.Push(before);
+        else
+        {
+            ValidateDraft(draft);
+            WriteDirectNeeds(draft);
+            if (draft.IndexOf("description") > draft.IndexOf("steps"))
+            {
+                var description = draft["description"]?.DeepClone();
+                draft.Remove("description");
+                draft.Insert(draft.IndexOf("steps"), "description", description);
+            }
+        }
+        if (JsonNode.DeepEquals(before, result) &&
+            (before is not JsonObject previous || result is not JsonObject current ||
+                previous.IndexOf("description") == current.IndexOf("description"))) return;
+        Save(path, result);
+        undo.Push((path, before, form.ReadValue(path)));
         redo.Clear();
     }
 
@@ -275,22 +328,38 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             throw new InvalidOperationException("Публикация должна идти после всех этапов сборки CF и CFE.");
     }
 
-    private void Save(JsonNode? value)
+    private void Save(string[] field, JsonNode? value)
     {
-        if (value is null) form.Remove(path);
-        else form.SetValue(path, value);
+        if (value is null) form.Remove(field);
+        else form.SetValue(field, value);
     }
 
     private JsonObject Preview() => Expand(form.ReadValue(path));
 
     private static JsonObject Expand(JsonNode? source)
     {
-        if (source is JsonObject expanded) return (JsonObject)expanded.DeepClone();
+        if (source is JsonObject expanded)
+        {
+            var copy = (JsonObject)expanded.DeepClone();
+            var nodes = Nodes(copy).ToArray();
+            if (nodes.Any(node => string.IsNullOrWhiteSpace(Text(node, "id"))))
+                throw new InvalidOperationException("У каждого этапа конвейера должен быть указан идентификатор id. Исправьте YAML в файлах настроек.");
+            var groups = VisualGroups(nodes);
+            foreach (var node in nodes)
+            {
+                if (Text(node, "step") != "v8.test.va" || node.ContainsKey("block")) continue;
+                node["block"] = groups[Text(node, "id")!];
+                node[VisualBlock] = true;
+            }
+            foreach (var node in nodes)
+                if (node.ContainsKey("needs"))
+                    node["needs"] = Names(Needs(node).Select(id => groups.GetValueOrDefault(id, id)).Distinct());
+            return copy;
+        }
         var draft = new JsonObject { ["steps"] = new JsonArray() };
         if (source is not JsonArray legacy) return draft;
         var aliases = new Dictionary<string, string>(StringComparer.Ordinal);
         var parallel = legacy.OfType<JsonObject>().Any(step => step.ContainsKey("needs"));
-        var index = 0;
         string? previous = null;
         string? vaBlock = null;
         string[] vaNeeds = [];
@@ -304,18 +373,18 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             };
             var step = Text(node, "step") ?? throw new InvalidOperationException("У этапа отсутствует тип.");
             if (Text(node, "id") is not null) throw new InvalidOperationException("Неизвестная форма старого конвейера.");
-            var slot = FreeId(draft, KindId(step));
+            var slot = NewStageId(draft, step);
             node["id"] = slot;
             var parents = parallel ? Needs(node) : previous is null ? [] : new[] { previous };
             if (step == "v8.test.va")
             {
                 if (vaBlock is null)
                 {
-                    vaBlock = FreeId(draft, "vanessa");
+                    vaBlock = slot;
                     vaNeeds = parents;
                 }
                 node["block"] = vaBlock;
-                node["legacy_va_index"] = ++index;
+                node[VisualBlock] = true;
                 parents = vaNeeds;
                 previous = vaBlock;
             }
@@ -328,6 +397,41 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             foreach (var node in Nodes(draft))
                 node["needs"] = Names(Needs(node).Select(id => aliases.GetValueOrDefault(id, id)));
         return draft;
+    }
+
+    // Group adjacent streams only when collapsing them keeps every edge visible.
+    private static Dictionary<string, string> VisualGroups(JsonObject[] nodes)
+    {
+        var groups = new Dictionary<string, string>(StringComparer.Ordinal);
+        var consumers = nodes.SelectMany(node => Needs(node).Select(parent => (Parent: parent, Id: Text(node, "id")!)))
+            .ToLookup(edge => edge.Parent, edge => edge.Id, StringComparer.Ordinal);
+        JsonObject? previous = null;
+        foreach (var node in nodes)
+        {
+            var id = Text(node, "id")!;
+            if (Text(node, "block") is { } block)
+                groups[id] = block;
+            else if (Text(node, "step") == "v8.test.va" && previous is not null &&
+                Needs(previous).ToHashSet(StringComparer.Ordinal).SetEquals(Needs(node)) &&
+                consumers[Text(previous, "id")!].SequenceEqual(consumers[id]))
+                groups[id] = groups[Text(previous, "id")!];
+            else groups[id] = id;
+            previous = Text(node, "step") == "v8.test.va" && !node.ContainsKey("block") ? node : null;
+        }
+        return groups;
+    }
+
+    private static void WriteDirectNeeds(JsonObject draft)
+    {
+        var nodes = Nodes(draft).ToArray();
+        var groups = nodes.Where(node => node[VisualBlock]?.GetValue<bool>() == true)
+            .ToLookup(GroupId, node => Text(node, "id")!, StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            if (node.ContainsKey("needs"))
+                node["needs"] = Names(Needs(node).SelectMany(id => groups.Contains(id) ? groups[id] : [id]).Distinct());
+            if (node.Remove(VisualBlock)) node.Remove("block");
+        }
     }
 
     private static void InsertNodes(JsonObject draft, JsonObject[] items, string identity, string? after)
@@ -441,18 +545,22 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         Nodes(draft).FirstOrDefault(node => Text(node, "id") == id)
         ?? throw new InvalidOperationException("Этап не найден.");
 
-    private static string FreeId(JsonObject draft, string prefix)
+    private static string NewStageId(JsonObject draft, string kind)
     {
+        var prefix = KindId(kind);
+        var numbered = kind is "v8.test.va" or "exec";
         var used = Nodes(draft).SelectMany(node => new[] { Text(node, "id"), Text(node, "block") }).ToHashSet();
-        if (!used.Contains(prefix)) return prefix;
-        for (var index = 2; ; index++)
+        if (!numbered && !used.Contains(prefix)) return prefix;
+        for (var index = numbered ? 1 : 2; ; index++)
             if (!used.Contains($"{prefix}-{index}")) return $"{prefix}-{index}";
     }
 
     private static string KindId(string kind) => kind switch
     {
-        "v8.prepare" => "prep", "v8.syntax" => "syntax", "v8.test.yaxunit" => "unit",
-        "v8.test.va" => "stream", "v8.cleanup" => "cleanup", _ => kind.Replace('.', '-'),
+        "v8.prepare" => "prepare", "v8.syntax" => "syntax", "v8.test.yaxunit" => "yaxunit",
+        "v8.test.va" => "vanessa", "sonar.scan" => "sonar", "notify.send" => "notify",
+        "v8.make.cf" => "make-cf", "v8.make.cfe" => "make-cfe", "v8.cleanup" => "cleanup",
+        _ => kind.Replace('.', '-'),
     };
     private static string GroupId(JsonObject node) => Text(node, "block") ?? Text(node, "id")!;
     private static string? Text(JsonObject node, string key) => node[key]?.GetValue<string>();

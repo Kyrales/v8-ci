@@ -1644,6 +1644,8 @@ pub enum ConfigError {
     InvalidDatabaseAssignments,
     #[error("stage {stage}: {reason}")]
     StepDatabaseAssignment { stage: String, reason: &'static str },
+    #[error("stage {stage}: database is already assigned to stage {first}")]
+    DuplicateStageDatabase { stage: String, first: String },
     #[error("pipeline {pipeline} has {groups} VA groups but databases.va has {databases} names")]
     VaDatabaseCount {
         pipeline: String,

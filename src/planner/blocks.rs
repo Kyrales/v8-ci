@@ -28,8 +28,6 @@ pub(super) fn expand_needs(
                 return Err(PlannerError::VaNeedsMismatch);
             }
             members.push(id.to_owned());
-        } else if step.step == "v8.test.va" {
-            return Err(PlannerError::InvalidVaGroup);
         }
         steps.push((id, needs));
     }
@@ -150,18 +148,35 @@ pub(super) fn layout<E>(
         .map(|(_, id)| id.clone())
         .collect::<Vec<_>>();
     let mut groups: BTreeMap<&str, Vec<StepId>> = BTreeMap::new();
+    let consumers = ids.iter().map(|id| {
+        (id.as_str(), edges.iter().filter(|(_, parents)| parents.iter().any(|parent| parent == id.as_str()))
+            .map(|(consumer, _)| consumer.as_str()).collect::<Vec<_>>())
+    }).collect::<BTreeMap<_, _>>();
+    let mut membership = BTreeMap::new();
+    let mut previous = None::<(&str, &str)>;
     for (step, id) in specs.iter().zip(&ids) {
-        if let Some(block) = &step.block {
-            groups.entry(block).or_default().push(id.clone());
+        if step.step != "v8.test.va" {
+            previous = None;
+            continue;
         }
+        let name = id.as_str();
+        let same_edges = |other: &str| {
+            edges[other].iter().collect::<BTreeSet<_>>() == edges[name].iter().collect::<BTreeSet<_>>()
+                && consumers[other] == consumers[name]
+        };
+        let block = step.block.as_deref().unwrap_or_else(|| {
+            previous.filter(|(other, _)| same_edges(other)).map_or(name, |(_, group)| group)
+        });
+        groups.entry(block).or_default().push(id.clone());
+        membership.insert(name.to_owned(), block);
+        previous = step.block.is_none().then_some((name, block));
     }
 
     let mut nodes = Vec::new();
     let mut va_index = 0;
-    for (position, ((spec, raw), id)) in pipeline
+    for (position, (spec, id)) in pipeline
         .steps
         .iter()
-        .zip(&specs)
         .zip(ids.iter().cloned())
         .enumerate()
     {
@@ -220,7 +235,7 @@ pub(super) fn layout<E>(
             );
         }
         nodes.push(node);
-        if let Some(block) = raw.block.as_deref()
+        if let Some(block) = membership.get(id.as_str()).copied()
             && groups[block].last() == Some(&id)
         {
             let ordinal = StepOrdinal::new(

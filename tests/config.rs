@@ -2252,7 +2252,7 @@ fn server_va_assignments_match_selected_pipeline_and_reject_collisions() {
     for (names, expected) in [
         ("va_one, va_two", true),
         ("va_one", false),
-        ("va_one,va_two,va_three", false),
+        ("va_one,va_two,va_three", true),
         ("va_one,VA_ONE", false),
         ("prepare_ci,va_two", false),
         ("va_one,", false),
@@ -2287,7 +2287,7 @@ fn server_va_assignments_match_selected_pipeline_and_reject_collisions() {
 }
 
 #[tokio::test]
-async fn runtime_probes_each_va_database_in_csv_order() {
+async fn runtime_does_not_probe_spare_va_databases() {
     let mut config = resolved("server.yaml");
     let InfobaseConfig::Server(server) = &mut config.infobase else {
         panic!("server fixture")
@@ -2299,11 +2299,7 @@ async fn runtime_probes_each_va_database_in_csv_order() {
         .unwrap();
     assert_eq!(
         &probe.calls()[3..],
-        &[
-            ProbeCall::ServerRef("va_first".to_owned()),
-            ProbeCall::ServerRef("va_second".to_owned()),
-            ProbeCall::ServerRef("va_third".to_owned()),
-        ]
+        &[ProbeCall::ServerRef("va_first".to_owned())]
     );
 }
 
@@ -2597,33 +2593,21 @@ fn server_assignments() {
     use v8_ci::config::{assignments, decode_pipeline};
 
     let fixture = include_str!("fixtures/config/pipeline-blocks.yaml");
-    let source = fixture
-        .replace("id: unit, step: v8.test.yaxunit, needs: [prep]", "id: unit, step: v8.test.yaxunit, needs: [prep], database: demo_unit")
-        .replace("database: null", "database: demo_buy");
-    let decode = |yaml: &str| {
-        let doc: Value = serde_yaml::from_str(yaml).unwrap();
-        decode_pipeline(doc["pipelines"]["ci"].clone()).unwrap()
-    };
-    let pipeline = decode(&source);
+    let yaml: Value = serde_yaml::from_str(fixture).unwrap();
+    let pipeline = decode_pipeline(yaml["pipelines"]["ci"].clone()).unwrap();
     let mut server = resolved("server.yaml").infobase;
     let InfobaseConfig::Server(config) = &mut server else { unreachable!() };
-    config.databases.va = "legacy_first, legacy_second".into();
+    config.databases.syntax = Some("profile_syntax".into());
+    config.databases.va = "profile_smoke,profile_sales,profile_buy,spare".into();
     assert!(assignments(&pipeline, &resolved("minimal-file.yaml").infobase).unwrap().is_empty());
-    assert_eq!(assignments(&pipeline, &server).unwrap()["buy"], "demo_buy");
-    let duplicate = decode(&source.replace("database: demo_buy", "database: ' DEMO_SALES '"));
-    assert!(assignments(&duplicate, &server).is_err());
-    let mut legacy_second = decode(&source.replace("database: demo_buy", "legacy_va_index: 2"));
-    legacy_second.steps.retain(|step| !matches!(step, v8_ci::config::RawStepSpec::Extended(step) if step.id.as_deref() == Some("sales")));
-    assert_eq!(assignments(&legacy_second, &server).unwrap()["buy"], "legacy_second");
+    let bound = assignments(&pipeline, &server).unwrap();
+    assert_eq!(bound["syntax"], "profile_syntax");
+    assert_eq!(bound["buy"], "profile_buy");
 
     let InfobaseConfig::Server(config) = &mut server else { unreachable!() };
-    config.databases.va = "legacy_first".into();
-    assert!(assignments(&pipeline, &server).is_ok());
-    assert!(assignments(&legacy_second, &server).is_err());
-    for name in ["demo_prepare", "demo_syntax", "demo_unit", "demo_buy"] {
-        let cleared = decode(&source.replace(&format!("database: {name}"), "database: null"));
-        assert!(assignments(&cleared, &server).is_err());
-    }
+    config.databases.va = "profile_smoke,profile_sales, PROFILE_SALES ".into();
+    assert!(matches!(assignments(&pipeline, &server),
+        Err(ConfigError::DuplicateStageDatabase { stage, first }) if stage == "buy" && first == "sales"));
 }
 
 #[test]
@@ -2636,9 +2620,16 @@ fn expanded_catalog_resolves_database_for_selected_profile() {
     let server: serde_yaml::Value = serde_yaml::from_str(include_str!("fixtures/config/server.yaml")).unwrap();
     for profile in ["server", "alternate", "missing"] {
         document["profiles"][profile] = server["profiles"]["server"].clone();
+        let databases = &mut document["profiles"][profile]["infobase"]["databases"];
+        databases["syntax"] = "profile_syntax".into();
+        databases["va"] = match profile {
+            "server" => "first,second,server_buy",
+            "alternate" => "alt_first,alt_second,alternate_buy",
+            _ => "first,second",
+        }.into();
     }
     let raw: RawConfig = serde_yaml::from_value(document).unwrap();
-    for (profile, expected) in [("server", "demo_buy"), ("alternate", "alt_buy")] {
+    for (profile, expected) in [("server", "server_buy"), ("alternate", "alternate_buy")] {
         let selection = Selection { pipeline: Some("ci".into()), ..Selection::profile(profile) };
         let structure = validate_structure(&raw, &selection).unwrap();
         let catalog = Planner::catalog(&structure).unwrap();
@@ -2680,15 +2671,16 @@ fn expanded_catalog_resolves_server_references() {
         .replace("database: null", "legacy_va_index: 2");
     let mut expanded: Value = serde_yaml::from_str(&yaml).unwrap();
     let mut raw = to_value(load_config(&fixture("server.yaml"), &env_for_fixtures()).unwrap()).unwrap();
-    raw["profiles"]["server"]["infobase"]["databases"]["va"] = Value::String("first, second".into());
+    raw["profiles"]["server"]["infobase"]["databases"]["va"] = Value::String("first, second, third".into());
+    raw["profiles"]["server"]["infobase"]["databases"]["syntax"] = Value::String("profile_syntax".into());
     expanded["infobase"] = raw["profiles"]["server"]["infobase"].clone();
     let raw: RawConfig = serde_yaml::from_value(expanded).unwrap();
     let selection = Selection { pipeline: Some("ci".into()), ..Selection::default() };
     let structure = validate_structure(&raw, &selection).unwrap();
     let catalog = Planner::catalog(&structure).unwrap();
     let assigned = |id| catalog.nodes.iter().find(|node| node.id == StepId::new(id)).unwrap().database_reference.as_deref();
-    assert_eq!(assigned("prep"), Some("demo_prepare"));
-    assert_eq!(assigned("buy"), Some("second"));
+    assert_eq!(assigned("prep"), Some("example-project_ci_prepare"));
+    assert_eq!(assigned("buy"), Some("third"));
 }
 
 #[test]
@@ -2733,5 +2725,46 @@ fn legacy_server_catalog_checks_only_selected_pipeline_assignments() {
     let raw: RawConfig = serde_yaml::from_value(yaml).unwrap();
     let request = Selection { pipeline: Some("parallel".into()), ..Selection::default() };
     assert!(validate_structure(&raw, &request).is_ok());
-    assert!(matches!(validate_structure(&raw, &Selection::default()), Err(ConfigError::VaDatabaseCount { .. })));
+    let structure = validate_structure(&raw, &Selection::default()).unwrap();
+    let catalog = v8_ci::planner::Planner::catalog(&structure).unwrap();
+    let va = catalog.nodes.iter().find(|node| node.id.as_str() == "v8.test.va").unwrap();
+    assert_eq!(va.database_reference.as_deref(), Some("first"));
+}
+
+
+#[test]
+fn missing_first_va_does_not_move_second_va_database_in_selected_run() {
+    use v8_ci::config::{RawConfig, resolve_config_for_selection, validate_structure};
+    use v8_ci::domain::{StageSelection, StepId};
+    use v8_ci::planner::Planner;
+    for expanded in [false, true] {
+        let mut yaml: serde_yaml::Value = serde_yaml::from_str(include_str!("fixtures/config/server.yaml")).unwrap();
+        yaml["version"] = 2.into();
+        yaml["profiles"]["server"]["infobase"]["databases"]["va"] = ", second, spare".into();
+        yaml["pipelines"]["ci"] = serde_yaml::from_str(if expanded {
+            "steps: [{id: prep, step: v8.prepare}, {id: first, step: v8.test.va, needs: [prep]}, {id: second, step: v8.test.va, needs: [prep]}]"
+        } else {
+            "[v8.prepare, v8.test.va, v8.test.va, v8.cleanup]"
+        }).unwrap();
+        let folder = tempfile::tempdir_in(fixture("server.yaml").parent().unwrap()).unwrap();
+        let path = folder.path().join("v8ci.yaml");
+        std::fs::write(&path, serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        let raw: RawConfig = load_config(&path, &env_for_fixtures()).unwrap();
+        let request = Selection::default();
+        let (prepare, first, second) = if expanded {
+            ("prep", "first", "second")
+        } else {
+            ("v8.prepare", "v8.test.va.1", "v8.test.va.2")
+        };
+        let full = validate_structure(&raw, &request);
+        assert!(matches!(&full,            Err(ConfigError::StepDatabaseAssignment { stage, .. }) if stage == first), "{full:?}");
+        // The pure catalog stays available while resolving the selected stages.
+        let structure = v8_ci::config::selection_structure(&raw, &request).unwrap();
+        let catalog = Planner::catalog(&structure).unwrap();
+        let selection = StageSelection { ids: [prepare, second].into_iter().map(StepId::new).collect() };
+        let config = resolve_config_for_selection(raw, request, &catalog, &selection, &policy()).unwrap();
+        let plan = Planner::build(&config, "ci").unwrap();
+        assert_eq!(plan.node(&StepId::new(second)).unwrap().database_reference(), Some("second"));
+        assert!(plan.node(&StepId::new(first)).is_none());
+    }
 }

@@ -38,7 +38,7 @@ pub fn resolve_config_for_selection(
     selected: &crate::domain::StageSelection,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    let structure = validate_structure(&raw, &request)?;
+    let structure = selection_structure(&raw, &request)?;
     let actual = crate::planner::Planner::catalog(&structure).map_err(|error| {
         ConfigError::InvalidGraphInput {
             step: structure.pipeline.clone(),
@@ -59,6 +59,9 @@ pub fn resolve_config_for_selection(
             step: structure.pipeline.clone(),
             required: error.to_string(),
         })?;
+    if structure.databases.is_some() {
+        validate_stage_databases(catalog, Some(selected))?;
+    }
     let mut positions = BTreeSet::new();
     let mut kinds = BTreeSet::new();
     for (position, node) in catalog
@@ -291,66 +294,13 @@ fn resolve_config_with_scope(
             .map(|pipeline| (name.clone(), pipeline))
         })
         .collect::<Result<_, _>>()?;
-    if let InfobaseConfig::Server(server) = &infobase {
+    if matches!(infobase, InfobaseConfig::Server(_)) && scope.is_none() && segment_steps.is_none() {
         let selected = request.pipeline.as_ref().or(raw.default_pipeline.as_ref());
-        for (name, pipeline) in &pipelines {
-            if selected.is_some_and(|selected| selected != name) {
-                continue;
-            }
-            let definition = &raw.pipelines[name];
-            if definition.expanded {
-                super::assignments_for_profile(definition, &infobase, selected_profile.as_deref())?;
-                continue;
-            }
-            server.databases.validate_names()?;
-            if pipeline.steps.iter().any(|step| {
-                matches!(
-                    step,
-                    StepSpec::BuiltIn {
-                        step: StepKind::Syntax,
-                        ..
-                    }
-                )
-            }) {
-                let syntax = server
-                    .databases
-                    .syntax
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .ok_or(ConfigError::InvalidDatabaseAssignments)?;
-                if [
-                    server.databases.prepare.as_str(),
-                    server.databases.yaxunit.as_str(),
-                ]
-                .into_iter()
-                .chain(server.databases.va_names())
-                .any(|name| name.trim().to_lowercase() == syntax.to_lowercase())
-                {
-                    return Err(ConfigError::InvalidDatabaseAssignments);
-                }
-            }
-            let groups = pipeline
-                .steps
-                .iter()
-                .filter(|step| {
-                    matches!(
-                        step,
-                        StepSpec::BuiltIn {
-                            step: StepKind::Va,
-                            ..
-                        }
-                    )
-                })
-                .count();
-            let databases = server.databases.va_names().len();
-            if scope.is_none() && groups > 0 && groups != databases {
-                return Err(ConfigError::VaDatabaseCount {
-                    pipeline: name.clone(),
-                    groups,
-                    databases,
-                });
-            }
+        for name in pipelines.keys().filter(|name| selected.is_none_or(|selected| selected == *name)) {
+            super::structure::validate_normalized_structure(&raw, &Selection {
+                profile: selected_profile.clone(),
+                pipeline: Some(name.clone()),
+            })?;
         }
     }
     let allure = raw
@@ -1594,9 +1544,6 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
         }
     }
     if let InfobaseConfig::Server(server) = &config.infobase {
-        if config.expanded_pipelines.is_empty() {
-            server.databases.validate_names()?;
-        }
         validate_resolved_lock(&server.locks, &config.policy)?;
     }
     if let Some(allure) = &config.allure {
@@ -1871,9 +1818,6 @@ pub async fn validate_runtime(
     }
 
     if let InfobaseConfig::Server(server) = &config.infobase {
-        if config.expanded_pipelines.is_empty() {
-            server.databases.validate_names()?;
-        }
         verify_shared_lock_root_runtime(&server.locks, &config.policy)?;
     }
     if let Some(allure) = &config.allure {
@@ -1885,9 +1829,8 @@ pub async fn validate_runtime(
     }
 
     if let InfobaseConfig::Server(server) = &config.infobase {
-        let expanded = config.execution_scope.as_ref().map(|scope| scope.pipeline.as_str())
-            .or(config.default_pipeline.as_deref())
-            .filter(|name| config.expanded_pipelines.contains_key(*name));
+        let pipeline = config.execution_scope.as_ref().map(|scope| scope.pipeline.as_str())
+            .or(config.default_pipeline.as_deref());
         let plan;
         let references = if config.assignments_from_plan {
             [
@@ -1900,40 +1843,11 @@ pub async fn validate_runtime(
             .chain(server.databases.va_names())
             .filter(|reference| !reference.is_empty())
             .collect()
-        } else if let Some(name) = expanded {
+        } else if let Some(name) = pipeline {
             plan = crate::planner::Planner::build(config, name).map_err(|error| ConfigError::InvalidGraphInput {
                 step: name.to_owned(), required: error.to_string(),
             })?;
             plan.nodes().iter().filter_map(|node| node.database_reference()).collect::<Vec<_>>()
-        } else if let Some(scope) = &config.execution_scope {
-            let mut references = Vec::new();
-            for node in scope
-                .catalog
-                .nodes
-                .iter()
-                .filter(|node| scope.selection.ids.contains(&node.id))
-            {
-                let crate::domain::StageDescriptor::BuiltIn { kind } = node.step else {
-                    continue;
-                };
-                let reference = match kind {
-                    StepKind::Prepare => Some(server.databases.prepare.as_str()),
-                    StepKind::Syntax => server.databases.syntax.as_deref(),
-                    StepKind::Yaxunit => Some(server.databases.yaxunit.as_str()),
-                    StepKind::Va => node
-                        .va_group
-                        .as_ref()
-                        .and_then(|group| group.database.as_deref())
-                        .or(Some(server.databases.va.as_str())),
-                    _ => None,
-                };
-                if let Some(reference) = reference
-                    && !references.contains(&reference.trim())
-                {
-                    references.push(reference.trim());
-                }
-            }
-            references
         } else {
             [
                 server.databases.prepare.trim(),

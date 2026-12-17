@@ -503,7 +503,7 @@ public sealed class DocumentSet
         {
             IEnumerable<(string Key, JsonNode? Before, JsonNode? After)> children;
             if (before is JsonObject oldMap && after is JsonObject newMap &&
-                oldMap.Count == newMap.Count && oldMap.All(pair => newMap.ContainsKey(pair.Key)))
+                oldMap.Select(pair => pair.Key).SequenceEqual(newMap.Select(pair => pair.Key), StringComparer.Ordinal))
                 children = oldMap.Select(pair => (pair.Key, pair.Value, newMap[pair.Key]));
             else if (before is JsonArray oldList && after is JsonArray newList && oldList.Count == newList.Count)
                 children = oldList.Select((item, index) => (index.ToString(CultureInfo.InvariantCulture), item, newList[index]));

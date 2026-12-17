@@ -2080,7 +2080,7 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
 }
 
 #[test]
-fn public_expanded_run_uses_explicit_server_assignments() {
+fn public_expanded_run_uses_profile_server_assignments() {
     run_server_provider(true);
 }
 
@@ -2100,9 +2100,8 @@ fn run_server_provider(expanded: bool) {
     if expanded {
         let mut yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&config).unwrap()).unwrap();
         yaml["version"] = 2.into();
-        yaml["infobase"].as_mapping_mut().unwrap().remove("databases");
         yaml["pipelines"]["ci"] = serde_yaml::from_str(
-            "steps:\n  - {id: prep, step: v8.prepare, database: ci_prepare}\n  - {id: unit, step: v8.test.yaxunit, needs: [prep], database: ci_yaxunit}\n  - {id: finish, step: v8.cleanup}",
+            "steps:\n  - {id: prep, step: v8.prepare}\n  - {id: unit, step: v8.test.yaxunit, needs: [prep]}\n  - {id: finish, step: v8.cleanup}",
         ).unwrap();
         fs::write(&config, serde_yaml::to_string(&yaml).unwrap()).unwrap();
     }

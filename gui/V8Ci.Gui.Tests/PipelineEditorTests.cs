@@ -158,6 +158,7 @@ public sealed class PipelineDraftTests
             var form = new ConfigurationForm(documents, path, "orchestrator");
             var draft = new PipelineDraft(form, "ci");
             var va = draft.Insert("v8.test.va", "syntax");
+            Assert.Equal("vanessa-1", va);
             Assert.Equal("syntax", draft.Predecessor(va));
             Assert.Equal(va, draft.Predecessor("sonar"));
             Assert.Equal("prep", draft.Predecessor("unit"));
@@ -166,11 +167,11 @@ public sealed class PipelineDraftTests
             draft.Redo();
             Assert.True(draft.Contains(va));
             var stream = draft.AddStream(va);
-            draft.SetDatabase(stream, "sales");
+            Assert.Equal("vanessa-2", stream);
             draft.Remove(va);
             Assert.Equal("syntax", draft.Predecessor("sonar"));
             draft.Undo();
-            Assert.Contains(draft.Steps, item => item.Id == stream && item.Database == "sales");
+            Assert.Contains(draft.Steps, item => item.Id == stream);
             draft.SetDescription("Проверки");
             Assert.False(draft.CanRedo);
         }
@@ -178,7 +179,7 @@ public sealed class PipelineDraftTests
     }
 
     [Fact]
-    public async Task PipelineDraftReadsLegacySlotAndKeepsNewAssignmentsEmpty()
+    public async Task PipelineDraftUsesProfileSlotsAndPreservesEmptyPositions()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8ci-draft-databases-" + Guid.NewGuid());
         Directory.CreateDirectory(root);
@@ -195,7 +196,8 @@ public sealed class PipelineDraftTests
                   ci:
                     steps:
                       - {id: prep, step: v8.prepare}
-                      - {id: sales, step: v8.test.va, block: checks, needs: [prep], legacy_va_index: 2}
+                      - {id: smoke, step: v8.test.va, needs: [prep], tag: smoke}
+                      - {id: sales, step: v8.test.va, needs: [prep], tag: sales, legacy_va_index: 1, databases_by_profile: {second: stale}}
                       - {id: finish, step: v8.cleanup}
                   new: {steps: []}
                 """);
@@ -207,21 +209,97 @@ public sealed class PipelineDraftTests
             Assert.DoesNotContain(PipelineSchemeChecks.Inspect(form, existing), issue => issue.Message.Contains("без тегов"));
             Assert.Null(existing.DatabaseForProfile(sales, "second"));
             Assert.Contains("third_sales", existing.KnownDatabases());
+            var pipelineBefore = form.ReadValue(["pipelines", "ci"]);
             existing.SetProfileDatabase(sales.Id, "second", "third_sales");
+            Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(pipelineBefore, form.ReadValue(["pipelines", "ci"])));
+            var smoke = existing.Steps.Single(step => step.Id == "smoke");
+            existing.SetProfileDatabase(smoke.Id, "second", null);
+            Assert.Null(existing.DatabaseForProfile(smoke, "second"));
             Assert.Equal("third_sales", existing.DatabaseForProfile(sales, "second"));
             Assert.Equal("sales", existing.DatabaseForProfile(sales, ""));
             existing.Undo();
+            Assert.Equal("smoke", existing.DatabaseForProfile(smoke, "second"));
+            existing.Undo();
             Assert.Null(existing.DatabaseForProfile(sales, "second"));
-            var stream = existing.AddStream("checks");
+            existing.Redo();
+            Assert.Equal("third_sales", existing.DatabaseForProfile(sales, "second"));
+            form.SetValue(["profiles", "second", "infobase", "databases", "va"],
+                System.Text.Json.Nodes.JsonValue.Create("changed, third_sales"));
+            Assert.Throws<InvalidOperationException>(existing.Undo);
+            Assert.Equal("changed", existing.DatabaseForProfile(smoke, "second"));
+            var stream = existing.AddStream("smoke");
             Assert.Contains(PipelineSchemeChecks.Inspect(form, existing), issue => issue.Message.Contains("без тегов"));
             Assert.Null(existing.EffectiveDatabase(existing.Steps.Single(step => step.Id == stream)).Value);
             Assert.Equal("sales", existing.DatabaseForProfile(sales, ""));
             var next = new PipelineDraft(form, "new");
             var prepare = next.Insert("v8.prepare", null);
-            Assert.Equal((null, null), next.EffectiveDatabase(next.Steps.Single(step => step.Id == prepare)));
+            Assert.Equal("previous", next.DatabaseForProfile(next.Steps.Single(step => step.Id == prepare), ""));
             var storedStep = Assert.IsType<System.Text.Json.Nodes.JsonObject>(form.ReadValue(["pipelines", "new", "steps", "0"]));
-            Assert.True(storedStep.ContainsKey("database"));
-            Assert.Null(storedStep["database"]);
+            Assert.False(storedStep.ContainsKey("database"));
+            Assert.DoesNotContain("block", form.ReadValue(["pipelines", "ci", "steps", "3"])!.ToJsonString());
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task PipelineDraftKeepsDirectDependenciesAfterReopening()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-draft-needs-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, """
+                version: 2
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: smoke, step: v8.test.va, needs: [prep]}
+                      - {id: sales, step: v8.test.va, needs: [prep]}
+                      - {id: further, step: v8.test.va, needs: [smoke]}
+                      - {id: cleanup, step: v8.cleanup}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var form = new ConfigurationForm(documents, path, "orchestrator");
+            new PipelineDraft(form, "ci").SetDescription("Проверки");
+            var reopened = new PipelineDraft(form, "ci");
+            Assert.Equal("smoke", reopened.Predecessor("further"));
+            Assert.Equal("prep", reopened.Predecessor("sales"));
+            Assert.DoesNotContain("block:", form.Document.Draft);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false, "Проверки")]
+    [InlineData(true, "Проверки")]
+    [InlineData(true, "Новое описание")]
+    public async Task PipelineDescriptionStaysAboveSteps(bool existingDescription, string description)
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-draft-description-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            var yaml = "version: 2\npipelines:\n  ci:\n    steps:\n      - {id: prep, step: v8.prepare}\n";
+            if (existingDescription) yaml += "    description: Проверки\n";
+            await File.WriteAllTextAsync(path, yaml);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var form = new ConfigurationForm(documents, path, "orchestrator");
+            var draft = new PipelineDraft(form, "ci");
+            draft.SetDescription(description);
+            Assert.Equal(description, draft.Description);
+            Assert.True(form.Document.Draft.IndexOf("description:", StringComparison.Ordinal) <
+                form.Document.Draft.IndexOf("steps:", StringComparison.Ordinal));
+            draft.Undo();
+            if (existingDescription)
+                Assert.True(form.Document.Draft.IndexOf("steps:", StringComparison.Ordinal) <
+                    form.Document.Draft.IndexOf("description:", StringComparison.Ordinal));
+            else
+                Assert.DoesNotContain("description:", form.Document.Draft);
+            draft.Redo();
+            Assert.True(form.Document.Draft.IndexOf("description:", StringComparison.Ordinal) <
+                form.Document.Draft.IndexOf("steps:", StringComparison.Ordinal));
+            Assert.Equal(yaml, await File.ReadAllTextAsync(path));
         }
         finally { Directory.Delete(root, true); }
     }

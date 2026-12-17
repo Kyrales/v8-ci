@@ -1,78 +1,92 @@
-use super::{ConfigError, InfobaseConfig, PipelineDefinition, Presence, RawStepSpec, StepKind};
-use std::collections::{BTreeMap, BTreeSet};
+use super::{ConfigError, DatabaseAssignments, InfobaseConfig, PipelineDefinition, RawStepSpec, StepKind};
+use std::collections::BTreeMap;
+
+pub(crate) struct ProfileDatabases<'a> {
+    profile: &'a DatabaseAssignments,
+    va: Vec<&'a str>,
+}
+
+impl<'a> ProfileDatabases<'a> {
+    pub(crate) fn new(profile: &'a DatabaseAssignments) -> Self {
+        Self { profile, va: profile.va_names() }
+    }
+
+    pub(crate) fn name(&self, kind: StepKind, va_index: usize) -> Option<&'a str> {
+        match kind {
+            StepKind::Prepare => Some(self.profile.prepare.as_str()),
+            StepKind::Syntax => self.profile.syntax.as_deref(),
+            StepKind::Yaxunit => Some(self.profile.yaxunit.as_str()),
+            StepKind::Va => self.va.get(va_index).copied(),
+            _ => None,
+        }
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.contains([';', ',']) && !name.chars().any(char::is_control))
+    }
+}
+
+pub(crate) fn needs_database(kind: StepKind) -> bool {
+    matches!(kind, StepKind::Prepare | StepKind::Syntax | StepKind::Yaxunit | StepKind::Va)
+}
+
+fn check_references<'a>(
+    references: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<(), ConfigError> {
+    let mut used = BTreeMap::new();
+    for (stage, reference) in references {
+        let name = reference.ok_or_else(|| ConfigError::StepDatabaseAssignment {
+            stage: stage.to_owned(),
+            reason: "database is missing for the selected profile",
+        })?;
+        if let Some(first) = used.insert(name.to_lowercase(), stage) {
+            return Err(ConfigError::DuplicateStageDatabase {
+                stage: stage.to_owned(),
+                first: first.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_stage_databases(
+    catalog: &crate::domain::SelectionCatalog,
+    selection: Option<&crate::domain::StageSelection>,
+) -> Result<(), ConfigError> {
+    use crate::domain::StageDescriptor;
+    check_references(catalog.nodes.iter().filter_map(|node| {
+        if selection.is_none_or(|selected| selected.ids.contains(&node.id))
+            && matches!(node.step, StageDescriptor::BuiltIn { kind } if needs_database(kind))
+        {
+            Some((node.id.as_str(), node.database_reference.as_deref()))
+        } else {
+            None
+        }
+    }))
+}
 
 /// Resolve the assignments for an expanded pipeline against the selected profile.
 pub fn assignments(
     pipeline: &PipelineDefinition,
     base: &InfobaseConfig,
 ) -> Result<BTreeMap<String, String>, ConfigError> {
-    assignments_for_profile(pipeline, base, None)
-}
-
-pub(crate) fn assignments_for_profile(
-    pipeline: &PipelineDefinition,
-    base: &InfobaseConfig,
-    profile: Option<&str>,
-) -> Result<BTreeMap<String, String>, ConfigError> {
     let InfobaseConfig::Server(server) = base else {
         return Ok(BTreeMap::new());
     };
-    assign_server(pipeline, &server.databases, profile)
-}
-
-pub(super) fn assign_server(
-    pipeline: &PipelineDefinition,
-    databases: &super::DatabaseAssignments,
-    profile: Option<&str>,
-) -> Result<BTreeMap<String, String>, ConfigError> {
     if !pipeline.expanded {
         return Ok(BTreeMap::new());
     }
-
-    let legacy_va = databases.va_names();
-    let mut resolved = BTreeMap::new();
-    let mut used = BTreeSet::new();
-    for step in &pipeline.steps {
-        let RawStepSpec::Extended(step) = step else {
-            continue;
-        };
-        let kind = StepKind::from_identity(&step.step);
-        let fallback = match kind {
-            Some(StepKind::Prepare) => Some(databases.prepare.as_str()),
-            Some(StepKind::Syntax) => databases.syntax.as_deref(),
-            Some(StepKind::Yaxunit) => Some(databases.yaxunit.as_str()),
-            Some(StepKind::Va) => step
-                .legacy_va_index
-                .and_then(|index| index.checked_sub(1))
-                .and_then(|index| legacy_va.get(index).copied()),
-            _ => continue,
-        };
-        let stage = step.id.as_deref().unwrap_or(&step.step);
-        let name = match step.databases_by_profile.get(profile.unwrap_or_default()) {
-            Some(name) => name.as_deref(),
-            None => match &step.database {
-                Presence::Value(name) => Some(name.as_str()),
-                Presence::Null => None,
-                Presence::Missing => fallback,
-            },
+    let databases = ProfileDatabases::new(&server.databases);
+    let mut va_index = 0;
+    let references = pipeline.steps.iter().filter_map(|step| {
+        let RawStepSpec::Extended(step) = step else { return None };
+        let kind = StepKind::from_identity(&step.step).filter(|kind| needs_database(*kind))?;
+        let name = databases.name(kind, va_index);
+        if kind == StepKind::Va {
+            va_index += 1;
         }
-        .map(str::trim)
-        .filter(|name| {
-            !name.is_empty() && !name.contains([';', ',']) && !name.chars().any(char::is_control)
-        })
-        .ok_or_else(|| ConfigError::StepDatabaseAssignment {
-            stage: stage.to_owned(),
-            reason: "database is missing for the selected profile",
-        })?;
-        if !used.insert(name.to_lowercase()) {
-            return Err(ConfigError::StepDatabaseAssignment {
-                stage: stage.to_owned(),
-                reason: "database is assigned to more than one stage",
-            });
-        }
-        resolved.insert(stage.to_owned(), name.to_owned());
-    }
-    Ok(resolved)
+        Some((step.id.as_deref().unwrap_or(&step.step), name))
+    }).collect::<Vec<_>>();
+    check_references(references.iter().copied())?;
+    Ok(references.into_iter().filter_map(|(id, name)| Some((id.to_owned(), name?.to_owned()))).collect())
 }
 
 #[cfg(test)]
@@ -120,8 +134,7 @@ mod selected_assignment_tests {
 }
 
 pub(crate) fn databases_for_plan(plan: &crate::domain::Plan) -> Option<super::DatabaseAssignments> {
-    if !plan.execution().expanded
-        || !plan.nodes().iter().any(|node| node.database_reference().is_some())
+    if !plan.nodes().iter().any(|node| node.database_reference().is_some())
     {
         return None;
     }
