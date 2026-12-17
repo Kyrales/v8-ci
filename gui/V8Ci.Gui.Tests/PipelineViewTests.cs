@@ -365,9 +365,10 @@ public sealed class PipelineViewTests
 public sealed class PipelineDesignerViewTests
 {
     [Theory]
-    [InlineData("{step: v8.prepare}")]
-    [InlineData("{id: '', step: v8.prepare}")]
-    public async Task ExpandedPipelineWithMissingStageIdShowsDiagnostic(string step)
+    [InlineData("{step: v8.prepare}", "должен быть указан идентификатор id")]
+    [InlineData("{id: '', step: v8.prepare}", "должен быть указан идентификатор id")]
+    [InlineData("{id: same, step: v8.prepare}, {id: same, step: v8.syntax}", "должны быть уникальны")]
+    public async Task ExpandedPipelineWithInvalidStageIdShowsDiagnostic(string step, string diagnostic)
     {
         var root = Directory.CreateTempSubdirectory("v8ci-designer-invalid-id-").FullName;
         try
@@ -379,7 +380,7 @@ public sealed class PipelineDesignerViewTests
             {
                 var view = new PipelineDesigner(new ConfigurationForm(documents, path, "orchestrator"));
                 Assert.Contains(Descendants(view).OfType<TextBlock>(), text =>
-                    text.Text.Contains("должен быть указан идентификатор id", StringComparison.Ordinal));
+                    text.Text.Contains(diagnostic, StringComparison.Ordinal));
                 Assert.False(documents.IsDirty);
             });
         }

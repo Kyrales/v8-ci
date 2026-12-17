@@ -355,6 +355,8 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             var nodes = Nodes(copy).ToArray();
             if (nodes.Any(node => string.IsNullOrWhiteSpace(Text(node, "id"))))
                 throw new InvalidOperationException("У каждого этапа конвейера должен быть указан идентификатор id. Исправьте YAML в файлах настроек.");
+            if (nodes.Select(node => Text(node, "id")).Distinct(StringComparer.Ordinal).Count() != nodes.Length)
+                throw new InvalidOperationException("Идентификаторы id этапов должны быть уникальны. Исправьте YAML в файлах настроек.");
             var groups = VisualGroups(nodes);
             foreach (var node in nodes)
             {
