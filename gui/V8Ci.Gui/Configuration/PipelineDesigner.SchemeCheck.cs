@@ -16,7 +16,8 @@ public partial class PipelineDesigner
 
     private SchemeInput? CurrentSchemeInput() => form is not null && draft is not null
         ? new(form.Document, form.Document.DraftHash, draft.Name,
-            RunContext?.SelectedProfile?.Name ?? form.ReadValue(["default_profile"])?.ToString(),
+            databaseProfile is { Length: > 0 } profile && draft.ServerProfiles().Contains(profile) ? profile :
+                RunContext?.SelectedProfile?.Name ?? form.ReadValue(["default_profile"])?.ToString(),
             RunContext?.ExecutablePath)
         : null;
 
@@ -34,7 +35,7 @@ public partial class PipelineDesigner
         content.Children.Add(icon);
         content.Children.Add(new TextBlock { Text = "Проверить схему", VerticalAlignment = VerticalAlignment.Center });
         checkSchemeButton = new Button { Content = content, Height = 28, Padding = new Thickness(8, 0, 8, 0), Margin = new Thickness(0, 0, 5, 0) };
-        checkSchemeButton.ToolTip = "Проверить текущий черновик с профилем из раздела «Запуск».";
+        checkSchemeButton.ToolTip = "Проверить текущий черновик с выбранным серверным профилем или профилем из раздела «Запуск».";
         AutomationProperties.SetName(checkSchemeButton, "Проверить схему");
         checkSchemeButton.Click += async (_, _) => await CheckSchemeAsync();
         graphViewport.AddToolbarAction(checkSchemeButton);

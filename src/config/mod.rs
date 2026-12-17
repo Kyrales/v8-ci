@@ -8,7 +8,7 @@ mod structure;
 mod validate;
 
 pub use database_assignments::assignments;
-pub(crate) use database_assignments::databases_for_plan;
+pub(crate) use database_assignments::{assignments_for_profile, databases_for_plan};
 pub use load::load_config;
 pub(crate) use load::load_config_text;
 pub use model::*;

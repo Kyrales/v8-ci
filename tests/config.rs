@@ -2627,6 +2627,29 @@ fn server_assignments() {
 }
 
 #[test]
+fn expanded_catalog_resolves_database_for_selected_profile() {
+    use v8_ci::config::{RawConfig, validate_structure};
+    use v8_ci::planner::Planner;
+    let fixture = include_str!("fixtures/config/pipeline-blocks.yaml");
+    let mut document: serde_yaml::Value = serde_yaml::from_str(&fixture
+        .replace("database: null", "database: demo_buy, databases_by_profile: {alternate: alt_buy, missing: null}")).unwrap();
+    let server: serde_yaml::Value = serde_yaml::from_str(include_str!("fixtures/config/server.yaml")).unwrap();
+    for profile in ["server", "alternate", "missing"] {
+        document["profiles"][profile] = server["profiles"]["server"].clone();
+    }
+    let raw: RawConfig = serde_yaml::from_value(document).unwrap();
+    for (profile, expected) in [("server", "demo_buy"), ("alternate", "alt_buy")] {
+        let selection = Selection { pipeline: Some("ci".into()), ..Selection::profile(profile) };
+        let structure = validate_structure(&raw, &selection).unwrap();
+        let catalog = Planner::catalog(&structure).unwrap();
+        let node = catalog.nodes.iter().find(|node| node.id.as_str() == "buy").unwrap();
+        assert_eq!(node.database_reference.as_deref(), Some(expected));
+    }
+    let missing = Selection { pipeline: Some("ci".into()), ..Selection::profile("missing") };
+    assert!(matches!(validate_structure(&raw, &missing), Err(ConfigError::StepDatabaseAssignment { stage, .. }) if stage == "buy"));
+}
+
+#[test]
 fn expanded_catalog_preserves_stage_identity() {
     use v8_ci::config::{RawConfig, validate_structure};
     use v8_ci::domain::StepId;

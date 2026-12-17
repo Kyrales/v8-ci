@@ -26,6 +26,7 @@ public sealed record RemoteImageInputs
     public string? ProjectName { get; init; }
     public string? BaseProjectName { get; init; }
     public const string DefaultRunnerRepository = "https://github.com/Kyrales/v8-runner-rust.git";
+    public const string DefaultRunnerRevision = "develop";
     public RemoteBaseFormat BaseFormat { get; init; }
     public RemoteImageInput Base { get; init; } = new("");
     public ServerBaseUploadTarget? BaseUploadTarget { get; init; }
@@ -34,7 +35,7 @@ public sealed record RemoteImageInputs
     public string PlatformVersion { get; init; } = "8.5.1.1522";
     public string EdtVersion { get; init; } = "2026.1.2";
     public string RunnerRepository { get; init; } = DefaultRunnerRepository;
-    public string RunnerRevision { get; init; } = "develop";
+    public string RunnerRevision { get; init; } = DefaultRunnerRevision;
     public string BaseLogin { get; init; } = "";
     public string? BaseName { get; init; }
     public string? TargetRepository { get; init; }

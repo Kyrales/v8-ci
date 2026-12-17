@@ -140,36 +140,69 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         else node[key] = value.DeepClone();
     }, keepLegacy: true);
 
+    private JsonObject? ProfileBase(string profile) =>
+        form.ReadValue(["profiles", profile, "infobase"]) as JsonObject ?? form.ReadValue(["infobase"]) as JsonObject;
+
+    internal string[] ServerProfiles()
+    {
+        var profiles = (form.ReadValue(["profiles"]) as JsonObject)?.Select(pair => pair.Key) ?? [];
+        return profiles.Prepend("").Where(profile => ProfileBase(profile)?["type"]?.ToString() == "server").ToArray();
+    }
+
+    internal string[] KnownDatabases()
+    {
+        var profiles = ServerProfiles();
+        var profileValues = profiles.SelectMany(profile => (ProfileBase(profile)?["databases"] as JsonObject)?
+            .SelectMany(pair => (pair.Value?.ToString() ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)) ?? []);
+        var pipelineValues = (form.ReadValue(["pipelines"]) as JsonObject)?.SelectMany(pair =>
+            (pair.Value as JsonObject)?["steps"] as JsonArray ?? []).OfType<JsonObject>()
+            .SelectMany(step => (step["databases_by_profile"] as JsonObject)?
+                .Where(pair => profiles.Contains(pair.Key)).Select(pair => pair.Value?.ToString()).OfType<string>() ?? []) ?? [];
+        return profileValues.Concat(pipelineValues).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    internal void SetProfileDatabase(string id, string profile, string? name) => Change(draft =>
+    {
+        var node = FindStep(draft, id);
+        if (node["databases_by_profile"] is not JsonObject values)
+            node["databases_by_profile"] = values = new JsonObject();
+        values[profile] = string.IsNullOrWhiteSpace(name) ? null : name.Trim();
+    });
+
+    internal string? DatabaseForProfile(PipelineDraftStep step, string profile)
+    {
+        return ResolveDatabase(step, FindStep(Preview(), step.Id), ProfileBase(profile), profile);
+    }
+
+    private static string? ResolveDatabase(PipelineDraftStep step, JsonObject node, JsonObject? baseConfig, string profile)
+    {
+        if (node["databases_by_profile"] is JsonObject values && values.TryGetPropertyValue(profile, out var value))
+            return value?.ToString();
+        if (node.ContainsKey("database")) return step.Database;
+        var databases = baseConfig?["databases"] as JsonObject;
+        if (step.Kind == "v8.test.va" && node["legacy_va_index"] is JsonValue index && index.TryGetValue<int>(out var slot))
+        {
+            var old = databases?["va"]?.ToString().Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries) ?? [];
+            return slot > 0 && slot <= old.Length ? old[slot - 1] : null;
+        }
+        var key = step.Kind switch
+        {
+            "v8.prepare" => "prepare", "v8.syntax" => "syntax", "v8.test.yaxunit" => "yaxunit", _ => null,
+        };
+        return key is null ? null : databases?[key]?.ToString();
+    }
+
     public (string? Value, string? Tooltip) EffectiveDatabase(PipelineDraftStep step)
     {
         var node = FindStep(Preview(), step.Id);
         if (node.ContainsKey("database")) return (step.Database, null);
-        var profiles = form.ReadValue(["profiles"]) as JsonObject;
-        var root = form.ReadValue(["infobase"]) as JsonObject;
-        var values = (profiles?.Select(pair => (Key: pair.Key, Base: (pair.Value as JsonObject)?["infobase"] as JsonObject ?? root))
-            ?? Enumerable.Empty<(string Key, JsonObject? Base)>()).Prepend((Key: "Проект", Base: root))
-            .Where(item => item.Base?["type"]?.ToString() == "server")
-            .Select(item => (item.Key, Database: FromLegacy(item.Base!))).ToArray();
+        var values = ServerProfiles().Select(profile =>
+            (Key: profile.Length == 0 ? "Проект" : profile, Database: ResolveDatabase(step, node, ProfileBase(profile), profile))).ToArray();
         if (values.Length == 0) return (null, null);
         if (values[0].Database is { } first && values.All(item => string.Equals(item.Database, first, StringComparison.OrdinalIgnoreCase)))
             return (first, null);
         return (null, "Зависит от профиля\n" + string.Join("\n", values.Select(item => item.Key + " — " + (item.Database ?? "не задана"))));
-
-        string? FromLegacy(JsonObject baseConfig)
-        {
-            var databases = baseConfig["databases"] as JsonObject;
-            if (step.Kind == "v8.test.va" && node["legacy_va_index"] is JsonValue index &&
-                int.TryParse(index.ToString(), System.Globalization.CultureInfo.InvariantCulture, out var slot))
-            {
-                var old = databases?["va"]?.ToString().Split(',').Select(value => value.Trim()).ToArray() ?? [];
-                return slot > 0 && slot <= old.Length ? old[slot - 1] : null;
-            }
-            var key = step.Kind switch
-            {
-                "v8.prepare" => "prepare", "v8.syntax" => "syntax", "v8.test.yaxunit" => "yaxunit", _ => null,
-            };
-            return key is null ? null : databases?[key]?.ToString();
-        }
     }
 
     public void Undo() => Restore(undo, redo);

@@ -77,7 +77,8 @@ impl Planner {
             InfobaseConfig::File(_) => None,
         };
         let references = expanded
-            .map(|definition| crate::config::assignments(definition, &resolved.infobase))
+            .map(|definition| crate::config::assignments_for_profile(
+                definition, &resolved.infobase, resolved.selected_profile.as_deref()))
             .transpose()
             .map_err(|_| PlannerError::InvalidExecution)?
             .unwrap_or_default();

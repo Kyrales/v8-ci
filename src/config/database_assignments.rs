@@ -6,15 +6,24 @@ pub fn assignments(
     pipeline: &PipelineDefinition,
     base: &InfobaseConfig,
 ) -> Result<BTreeMap<String, String>, ConfigError> {
+    assignments_for_profile(pipeline, base, None)
+}
+
+pub(crate) fn assignments_for_profile(
+    pipeline: &PipelineDefinition,
+    base: &InfobaseConfig,
+    profile: Option<&str>,
+) -> Result<BTreeMap<String, String>, ConfigError> {
     let InfobaseConfig::Server(server) = base else {
         return Ok(BTreeMap::new());
     };
-    assign_server(pipeline, &server.databases)
+    assign_server(pipeline, &server.databases, profile)
 }
 
 pub(super) fn assign_server(
     pipeline: &PipelineDefinition,
     databases: &super::DatabaseAssignments,
+    profile: Option<&str>,
 ) -> Result<BTreeMap<String, String>, ConfigError> {
     if !pipeline.expanded {
         return Ok(BTreeMap::new());
@@ -39,10 +48,13 @@ pub(super) fn assign_server(
             _ => continue,
         };
         let stage = step.id.as_deref().unwrap_or(&step.step);
-        let name = match &step.database {
-            Presence::Value(name) => Some(name.as_str()),
-            Presence::Null => None,
-            Presence::Missing => fallback,
+        let name = match step.databases_by_profile.get(profile.unwrap_or_default()) {
+            Some(name) => name.as_deref(),
+            None => match &step.database {
+                Presence::Value(name) => Some(name.as_str()),
+                Presence::Null => None,
+                Presence::Missing => fallback,
+            },
         }
         .map(str::trim)
         .filter(|name| {

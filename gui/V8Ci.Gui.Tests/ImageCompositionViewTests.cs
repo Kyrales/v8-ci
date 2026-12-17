@@ -9,6 +9,33 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ImageCompositionViewTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FileBuildKeepsTheRepositoryChoiceAndRecoversLegacyDefaults(bool ssh)
+    {
+        Sta.Run(() =>
+        {
+            var legacy = new RemoteImageInputs { RunnerFilePath = "C:/runner/v8-runner", RunnerRevision = "local-file" };
+            var view = new ImageCompositionView(new ServersView(), legacy, ssh);
+            ComboBox Mode() => Walk(view).OfType<ComboBox>().Single(item => AutomationProperties.GetName(item) == "Источник v8-runner");
+            Mode().SelectedIndex = 1;
+            Assert.Equal("https://github.com/Kyrales/v8-runner-rust", view.ReadInputs().RunnerRepository);
+            Assert.Equal("develop", view.ReadInputs().RunnerRevision);
+            Assert.Null(view.ReadInputs().RunnerFilePath);
+            Walk(view).OfType<TextBox>().Single(item => AutomationProperties.GetName(item) == "Репозиторий").Text = "https://example.test/runner";
+            Walk(view).OfType<TextBox>().Single(item => AutomationProperties.GetName(item) == "Версия / ветка").Text = "stable";
+            Mode().SelectedIndex = 2;
+            var fileBuild = view.ReadInputs();
+            Assert.Equal(legacy.RunnerFilePath, fileBuild.RunnerFilePath);
+            view = new ImageCompositionView(new ServersView(), fileBuild, ssh);
+            Mode().SelectedIndex = 1;
+            Assert.Equal("https://example.test/runner", view.ReadInputs().RunnerRepository);
+            Assert.Equal("stable", view.ReadInputs().RunnerRevision);
+            Assert.Null(view.ReadInputs().RunnerFilePath);
+        });
+    }
+
     [Fact]
     public void LocalCompositionHasNoServerPathsAndKeepsValuesAcrossModes()
     {

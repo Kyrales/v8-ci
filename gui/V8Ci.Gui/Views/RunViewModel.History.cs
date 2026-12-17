@@ -6,7 +6,13 @@ using V8Ci.Gui.Execution;
 namespace V8Ci.Gui.Views;
 
 public sealed record RunTestRow(string Id, string Name, string Details, string Status, string State,
-    long? Total, long? Passed, long? Failed, long? Skipped, long? Errors, bool IsSyntax);
+    long? Total, long? Passed, long? Failed, long? Skipped, long? Errors, bool IsSyntax)
+{
+    internal bool IsVanessa { get; init; }
+    internal int? VanessaGroupNumber { get; init; }
+    internal bool IsVanessaTotal { get; init; }
+    internal bool IsLastVanessaGroup { get; init; }
+}
 
 public sealed record ResultArtifact(string Name, string RelativePath, int FileCount, bool Available, string Status);
 public sealed record ResultArtifactSection(string Name, string Kind, string Details, IReadOnlyList<ResultArtifact> Folders);
@@ -31,9 +37,14 @@ public sealed partial class RunViewModel
         ? BuildResultRows(run).Select(row => row with { Name = MaskResult(row.Name), Details = MaskResult(row.Details) }).ToArray()
         : [];
 
-    internal static IReadOnlyList<RunTestRow> BuildResultRows(RunObservation run) => run.Plan
-        .Where(plan => !plan.IsVaBarrier && (plan.Kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" ||
-            plan.Id is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va" || plan.VaGroupIndex is not null))
+    private static bool IsVanessaStage(PlannedStage plan) => plan.VaGroupIndex is not null ||
+        plan.Kind == "v8.test.va" || plan.Id == "v8.test.va" || plan.Id.StartsWith("v8.test.va.", StringComparison.Ordinal);
+
+    internal static IReadOnlyList<RunTestRow> BuildResultRows(RunObservation run)
+    {
+        var rows = run.Plan
+        .Where(plan => !plan.IsVaBarrier && (plan.Kind is "v8.syntax" or "v8.test.yaxunit" ||
+            plan.Id is "v8.syntax" or "v8.test.yaxunit" || IsVanessaStage(plan)))
         .Where(plan => run.Selection is not { Mode: "subset" } selection || selection.Ids.Contains(plan.Id))
         .OrderBy(plan => plan.Kind == "v8.syntax" || plan.Id == "v8.syntax" ? 0 : 1)
         .ThenBy(plan => plan.Order)
@@ -48,8 +59,38 @@ public sealed partial class RunViewModel
             var details = stage?.Executions.LastOrDefault()?.EmptySelection == true ? "Отбор пуст · " + plan.GroupDetails : plan.GroupDetails;
             return new RunTestRow(plan.Id, plan.Name, details, status, state,
                 counts?.Total, counts?.Passed, isSyntax ? null : counts?.Failed, syntax?.Excluded ?? counts?.Skipped,
-                isSyntax ? syntax?.Remaining ?? (counts is null ? null : counts.Failed + counts.Errors) : counts?.Errors, isSyntax);
+                isSyntax ? syntax?.Remaining ?? (counts is null ? null : counts.Failed + counts.Errors) : counts?.Errors, isSyntax)
+                { IsVanessa = IsVanessaStage(plan) };
         }).ToArray();
+
+        var groups = rows.Where(row => row.IsVanessa).ToArray();
+        if (groups.Length <= 1) return rows;
+
+        var state = groups.All(row => row.State == "succeeded") ? "succeeded" :
+            new[] { "infra-failed", "test-failed", "running", "interrupted", "cancelled", "waiting", "pending", "ready", "skipped" }
+                .FirstOrDefault(candidate => groups.Any(row => row.State == candidate)) ?? "waiting";
+        long? Sum(Func<RunTestRow, long?> count)
+        {
+            var values = groups.Select(count).ToArray();
+            return values.Any(value => value is null) ? null : values.Sum();
+        }
+        var countLabel = groups.Length % 100 is >= 11 and <= 14 ? "групп" :
+            (groups.Length % 10) switch { 1 => "группа", 2 or 3 or 4 => "группы", _ => "групп" };
+        var total = new RunTestRow("", "Vanessa", $"{groups.Length} {countLabel}",
+            new StageNode("", null, "Vanessa", state, 0, null).StatusText, state,
+            Sum(row => row.Total), Sum(row => row.Passed), Sum(row => row.Failed), Sum(row => row.Skipped), Sum(row => row.Errors), false)
+            { IsVanessaTotal = true };
+        return [
+            .. rows.TakeWhile(row => !row.IsVanessa),
+            total,
+            .. groups.Select((row, index) => row with
+            {
+                VanessaGroupNumber = run.Plan.First(plan => plan.Id == row.Id).VaGroupIndex + 1 ?? index + 1,
+                IsLastVanessaGroup = index == groups.Length - 1
+            }),
+            .. rows.SkipWhile(row => !row.IsVanessa).Where(row => !row.IsVanessa)
+        ];
+    }
 
     internal string? GetStageFailure(string id) =>
         ResultIssues.LastOrDefault(issue => !issue.Warning && issue.Step == id)?.Message;

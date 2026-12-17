@@ -67,6 +67,7 @@ impl<'de> Deserialize<'de> for PipelineDefinition {
                 )));
             }
             if matches!(step.database, Presence::Value(ref name) if name.trim().is_empty())
+                || step.databases_by_profile.values().flatten().any(|name| name.trim().is_empty())
                 || step.legacy_va_index == Some(0)
                 || (step.database.is_present() && step.legacy_va_index.is_some())
             {
@@ -83,6 +84,7 @@ pub(super) fn validate_legacy_steps(steps: &[RawStepSpec]) -> Result<(), &'stati
             && (step.id.is_some()
                 || step.block.is_some()
                 || step.database.is_present()
+                || !step.databases_by_profile.is_empty()
                 || step.legacy_va_index.is_some())
         {
             return Err("step assignments require expanded pipeline syntax");

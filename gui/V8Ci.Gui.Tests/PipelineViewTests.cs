@@ -860,7 +860,10 @@ public sealed class PipelineDesignerViewTests
                     view.SelectStage(secondBlock);
                     Pump();
                     var graph = Descendants(view).OfType<ScrollViewer>().Single(candidate => candidate.Content is Canvas);
-                    var footer = Descendants(view).OfType<CheckBox>().Single();
+                    Assert.DoesNotContain(Descendants(view).OfType<CheckBox>(),
+                        item => item.Content?.ToString()?.Contains("Очистка после сборки", StringComparison.Ordinal) == true);
+                    var footer = Descendants(view).OfType<TextBox>().Single(item =>
+                        System.Windows.Automation.AutomationProperties.GetName(item) == "Лимит параллельных задач");
                     var shortTop = footer.TranslatePoint(new Point(), page).Y;
                     page.Height = 1250;
                     Pump();
@@ -924,7 +927,9 @@ public sealed class PipelineDesignerViewTests
                     Assert.Equal(Visibility.Collapsed, PropertiesScroll().ComputedVerticalScrollBarVisibility);
                     Assert.InRange(PropertiesScroll().ActualHeight, resizedHeight - 1, resizedHeight + 1);
                     StageHeader("Синтаксис");
-                    Assert.InRange(Descendants(view).OfType<CheckBox>().Single().TranslatePoint(new Point(), page).Y, 0, page.ViewportHeight);
+                    Assert.InRange(Descendants(view).OfType<TextBox>().Single(item =>
+                        System.Windows.Automation.AutomationProperties.GetName(item) == "Лимит параллельных задач")
+                        .TranslatePoint(new Point(), page).Y, 0, page.ViewportHeight);
 
                     ScrollViewer PropertiesScroll() => Descendants(view).OfType<ScrollViewer>().Single(item =>
                         System.Windows.Automation.AutomationProperties.GetName(item) == "Свойства этапа");

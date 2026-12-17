@@ -43,6 +43,7 @@ public partial class MainWindow : Window
         Model.Error = catalog.LoadDiagnostic ?? Model.Operations.Diagnostic;
         InitializeComponent();
         DataContext = model;
+        Model.PropertyChanged += RememberProjectSelection;
         Model.ResolveDirty = (documents, _) => Task.FromResult(ChooseDirtyAction(documents));
         Model.ConfirmPlaintext = paths => Task.FromResult(MessageBox.Show(OwnedWindows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this,
             "Значения, включая пароли, будут сохранены открытым текстом:\n\n" + string.Join("\n", paths),
@@ -59,7 +60,25 @@ public partial class MainWindow : Window
             await Model.RefreshOperationsAsync(CancellationToken.None);
             operationTimer.Start();
         };
-        Closed += (_, _) => { operationTimer.Stop(); Model.DisposeOperations(); };
+        Closed += (_, _) =>
+        {
+            Model.PropertyChanged -= RememberProjectSelection;
+            operationTimer.Stop();
+            Model.DisposeOperations();
+        };
+    }
+
+    private void RememberProjectSelection(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName == nameof(Model.SelectedProject) && Model.SelectedProject is { } project)
+            RememberProjectSelection(project);
+    }
+
+    private void RememberProjectSelection(ProjectIdentity project)
+    {
+        try { catalog.RememberSelection(project); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { Model.Error = "Не удалось сохранить порядок недавних проектов."; }
     }
 
     private async void ChooseProject(object sender, RoutedEventArgs e)
@@ -67,7 +86,11 @@ public partial class MainWindow : Window
         var picker = new OpenFolderDialog { Title = "Локальный репозиторий", Multiselect = false };
         if (Model.SelectedProject is { } current) picker.InitialDirectory = current.RepositoryPath;
         if (picker.ShowDialog(this) != true) return;
-        try { await Model.SelectProjectAsync(catalog.Open(picker.FolderName), CancellationToken.None); }
+        try
+        {
+            var project = catalog.Open(picker.FolderName);
+            if (await Model.SelectProjectAsync(project, CancellationToken.None)) RememberProjectSelection(project);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { Model.Error = "Не удалось открыть проект."; }
     }

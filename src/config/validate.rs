@@ -299,7 +299,7 @@ fn resolve_config_with_scope(
             }
             let definition = &raw.pipelines[name];
             if definition.expanded {
-                super::assignments(definition, &infobase)?;
+                super::assignments_for_profile(definition, &infobase, selected_profile.as_deref())?;
                 continue;
             }
             server.databases.validate_names()?;

@@ -50,10 +50,12 @@ public sealed class RunSummaryTable : UserControl
         AddRow(grid, ["Тесты", "", "Всего", "Прошли", "Упали", "Пропущены", "Ошибки"], header: true);
         foreach (var row in tests)
         {
+            var nested = row.VanessaGroupNumber is not null;
             var name = new DockPanel { Margin = new Thickness(12, 0, 4, 0) };
-            name.Children.Add(RunAppearance.Icon(this, row.Name.Contains("YAxUnit", StringComparison.OrdinalIgnoreCase) ? "v8.test.yaxunit" : "v8.test.va"));
+            name.Children.Add(nested ? GroupBranch(row.IsLastVanessaGroup) :
+                RunAppearance.Icon(this, row.Name.Contains("YAxUnit", StringComparison.OrdinalIgnoreCase) ? "v8.test.yaxunit" : "v8.test.va"));
             var caption = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
-            caption.Children.Add(Text(row.Name, true));
+            caption.Children.Add(Text(nested ? $"Группа {row.VanessaGroupNumber}" : row.Name, !nested));
             foreach (var detail in row.Details.Split(" · ", StringSplitOptions.RemoveEmptyEntries))
             {
                 var label = Text(detail, ink: RunAppearance.Muted);
@@ -66,22 +68,35 @@ public sealed class RunSummaryTable : UserControl
             name.Children.Add(caption);
             AddRow(grid, [name, Status(row, focused), Text(Label(row.Total), true), Text(Label(row.Passed), row.Passed > 0, row.Passed > 0 ? RunAppearance.Good : RunAppearance.Muted),
                 Count(row, row.Failed, "failed", focused), Text(Label(row.Skipped), row.Skipped > 0, row.Skipped > 0 ? RunAppearance.Amber : RunAppearance.Muted),
-                Count(row, row.Errors, "errors", focused)], row.State);
+                Count(row, row.Errors, "errors", focused)], row.IsVanessaTotal ? null : row.State, nested: nested);
         }
+    }
+
+    private static Grid GroupBranch(bool last)
+    {
+        var branch = new Grid { Width = 36, Margin = new Thickness(13, 0, 0, 0) };
+        branch.RowDefinitions.Add(new RowDefinition());
+        branch.RowDefinitions.Add(new RowDefinition());
+        var stem = new Border { Width = 1, Background = RunAppearance.Line, HorizontalAlignment = HorizontalAlignment.Left };
+        Grid.SetRowSpan(stem, last ? 1 : 2);
+        branch.Children.Add(stem);
+        branch.Children.Add(new Border { Width = 16, Height = 1, Background = RunAppearance.Line,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom });
+        return branch;
     }
 
     private FrameworkElement Status(RunTestRow row, object? focused)
     {
         var (ink, mark) = RunAppearance.Status(row.State);
         var caption = mark + "  " + row.Status;
-        return row.State == "infra-failed"
+        return row.State == "infra-failed" && !row.IsVanessaTotal
             ? Link(row, caption, "infrastructure", focused)
             : Text(caption, ink: ink);
     }
 
     private static IInputElement? KeyboardFocus() => System.Windows.Input.Keyboard.FocusedElement;
 
-    private static void AddRow(Grid grid, IEnumerable<object> cells, string? state = null, bool header = false)
+    private static void AddRow(Grid grid, IEnumerable<object> cells, string? state = null, bool header = false, bool nested = false)
     {
         var index = grid.RowDefinitions.Count;
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto, MinHeight = header ? 32 : 41 });
@@ -89,11 +104,19 @@ public sealed class RunSummaryTable : UserControl
         var background = new Border
         {
             Background = state == "infra-failed" ? RunAppearance.InfraFill : failed ? RunAppearance.FailureFill : RunAppearance.Panel, BorderBrush = RunAppearance.Line,
-            BorderThickness = new Thickness(0, 1, 0, 0),
+            BorderThickness = new Thickness(0, nested ? 0 : 1, 0, 0),
         };
         Grid.SetRow(background, index);
         Grid.SetColumnSpan(background, grid.ColumnDefinitions.Count);
         grid.Children.Add(background);
+        if (nested)
+        {
+            var rule = new Border { Background = RunAppearance.Line, Height = 1,
+                VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(64, 0, 0, 0) };
+            Grid.SetRow(rule, index);
+            Grid.SetColumnSpan(rule, grid.ColumnDefinitions.Count);
+            grid.Children.Add(rule);
+        }
         if (failed)
         {
             var stripe = new Border { Background = RunAppearance.Status(state!).Ink, Width = 3, HorizontalAlignment = HorizontalAlignment.Left };
@@ -105,7 +128,7 @@ public sealed class RunSummaryTable : UserControl
         {
             var element = cell as FrameworkElement ?? Text(cell.ToString() ?? "", ink: RunAppearance.Muted);
             if (header && column == 0) element.Margin = new Thickness(16, 3, 5, 3);
-            element.VerticalAlignment = VerticalAlignment.Center;
+            element.VerticalAlignment = nested && column == 0 ? VerticalAlignment.Stretch : VerticalAlignment.Center;
             if (column == 1) element.HorizontalAlignment = HorizontalAlignment.Left;
             else if (column > 1) element.HorizontalAlignment = HorizontalAlignment.Center;
             Grid.SetRow(element, index);
@@ -115,7 +138,8 @@ public sealed class RunSummaryTable : UserControl
     }
 
     private FrameworkElement Count(RunTestRow row, long? count, string category, object? focused) =>
-        count > 0 ? Link(row, Label(count), category, focused) : Text(Label(count), ink: RunAppearance.Muted);
+        count > 0 && !row.IsVanessaTotal ? Link(row, Label(count), category, focused) :
+            Text(Label(count), count > 0, count > 0 ? RunAppearance.Bad : RunAppearance.Muted);
 
     private Button Link(RunTestRow row, string label, string category, object? focused)
     {

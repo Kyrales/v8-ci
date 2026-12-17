@@ -39,6 +39,7 @@ public partial class PipelineDesigner : UserControl
     private readonly Dictionary<string, PipelineDraft> drafts = new(StringComparer.Ordinal);
     private PipelineDraft? draft;
     private string? selected;
+    private string? databaseProfile;
     private string? insertion;
     private string? moving;
     private bool draggingFromScheme;
@@ -87,6 +88,7 @@ public partial class PipelineDesigner : UserControl
             schemeCheck = null;
             drafts.Clear();
             selected = null;
+            databaseProfile = null;
             draft = null;
         }
         form = configuration;
@@ -141,14 +143,6 @@ public partial class PipelineDesigner : UserControl
         if (!drafts.TryGetValue(name, out var item))
             drafts[name] = item = new PipelineDraft(form!, name);
         return item;
-    }
-
-    private bool HasServerProfile()
-    {
-        if (form is null) return false;
-        if (form.ReadValue(["infobase", "type"])?.ToString() == "server") return true;
-        return (form.ReadValue(["profiles"]) as JsonObject)?.Any(pair =>
-            pair.Value?["infobase"]?["type"]?.ToString() == "server") == true;
     }
 
     private void Render()
@@ -796,7 +790,12 @@ public partial class PipelineDesigner : UserControl
         }
         identity.Children.Add(feedback);
         line.Children.Add(identity);
-        var server = HasServerProfile();
+        var profiles = draft!.ServerProfiles();
+        var preferredProfile = form!.ReadValue(["default_profile"])?.ToString() ?? "";
+        var profile = databaseProfile is { } current && profiles.Contains(current) ? current :
+            profiles.Contains(preferredProfile) ? preferredProfile : profiles.FirstOrDefault();
+        var server = profile is not null;
+        var databaseToolbar = new WrapPanel { Margin = new Thickness(0, 7, 0, 9) };
         if (PipelineDraft.Phase(stage.Kind) == 1)
         {
             var choices = cards.Where(card => card.Id != stage.Id && PipelineDraft.Phase(card.Kind) <= 1)
@@ -825,11 +824,41 @@ public partial class PipelineDesigner : UserControl
                 var target = cards.Any(card => card.Id == id && card.Kind == "v8.prepare") ? PipelineDraft.BranchBefore : id;
                 Change(() => draft!.Move(stage.Id, target));
             };
-            var dependency = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 9) };
+            var dependency = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 24, 0) };
             dependency.Children.Add(new TextBlock { Text = "Запускать блок после", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 9, 0) });
             dependency.Children.Add(after);
-            panel.Children.Add(dependency);
+            databaseToolbar.Children.Add(dependency);
         }
+        if (profile is not null && stage.Kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit" or "v8.test.va")
+        {
+            var profilePicker = new ComboBox
+            {
+                ItemsSource = profiles.Select(key => new KeyValuePair<string, string>(key, key.Length == 0 ? "Проект" : key)),
+                DisplayMemberPath = "Value", SelectedValuePath = "Key", SelectedValue = profile, MinWidth = 160
+            };
+            System.Windows.Automation.AutomationProperties.SetName(profilePicker, "Серверный профиль");
+            System.Windows.Automation.AutomationProperties.SetAutomationId(profilePicker, "check-database-profile");
+            profilePicker.SelectionChanged += (_, _) =>
+            {
+                if (profilePicker.SelectedValue is not string key || key == profile) return;
+                databaseProfile = key;
+                Render();
+                RestoreEditorFocusLater("check-database-profile");
+            };
+            var profileRow = new StackPanel { Orientation = Orientation.Horizontal };
+            profileRow.Children.Add(new TextBlock { Text = "Серверный профиль", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 9, 0) });
+            profileRow.Children.Add(profilePicker);
+            var assigned = stage.Steps.Count(step => !string.IsNullOrWhiteSpace(draft.DatabaseForProfile(step, profile)));
+            if (stage.Kind == "v8.test.va")
+            {
+                var count = new TextBlock { Text = $"Назначено баз: {assigned} из {stage.Steps.Length}",
+                    VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
+                count.SetResourceReference(ForegroundProperty, assigned == stage.Steps.Length ? "MutedBrush" : "AccentBrush");
+                profileRow.Children.Add(count);
+            }
+            databaseToolbar.Children.Add(profileRow);
+        }
+        if (databaseToolbar.Children.Count > 0) panel.Children.Add(databaseToolbar);
         if (stage.Kind == "v8.test.va")
         {
             var streams = new Grid();
@@ -857,7 +886,7 @@ public partial class PipelineDesigner : UserControl
                     Setting(stream.Id, "tag", "Включить теги"),
                     Setting(stream.Id, "untag", "Исключить теги"),
                 };
-                if (server) fields.Add(Database(stream));
+                if (profile is not null) fields.Add(Database(stream, profile, $"VA {streamNumber} · Серверная база"));
                 fields.Add(TimeoutEditor(stream.Id));
                 fields.Add(RetryEditor(stream.Id));
                 foreach (var input in fields.OfType<TextBox>())
@@ -925,9 +954,9 @@ public partial class PipelineDesigner : UserControl
             var step = stage.Steps[0];
             var inputs = new WrapPanel();
             if (HasStepTimeout(stage.Kind)) inputs.Children.Add(Field("Таймаут, мин", TimeoutEditor(step.Id)));
-            if (server && stage.Kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit")
+            if (profile is not null && stage.Kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit")
             {
-                var database = Database(step);
+                var database = Database(step, profile, "Серверная база");
                 database.MinWidth = 280;
                 inputs.Children.Add(Field("Серверная база", database));
             }
@@ -957,13 +986,9 @@ public partial class PipelineDesigner : UserControl
     private FrameworkElement Footer()
     {
         var row = new DockPanel { Margin = new Thickness(12, 8, 12, 8) };
-        var cleanup = new CheckBox { Content = "Очистка после сборки    Для всех конвейеров", IsChecked = form!.ReadValue(["cleanup", "enabled"])?.GetValue<bool>() ?? true, VerticalAlignment = VerticalAlignment.Center };
-        cleanup.Click += (_, _) => Change(() => form.SetValue(["cleanup", "enabled"], JsonValue.Create(cleanup.IsChecked == true)));
-        DockPanel.SetDock(cleanup, Dock.Right);
-        row.Children.Add(cleanup);
         var limit = new StackPanel { Orientation = Orientation.Horizontal };
         limit.Children.Add(new TextBlock { Text = "Лимит параллельных задач", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0,0,8,0) });
-        var count = TextEditor("Лимит параллельных задач", form.ReadValue(["scheduling", "max_parallel"])?.ToString() ?? "", value =>
+        var count = TextEditor("Лимит параллельных задач", form!.ReadValue(["scheduling", "max_parallel"])?.ToString() ?? "", value =>
         {
             if (value.Length == 0) form.Remove(["scheduling", "max_parallel"]);
             else if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number < 1)
@@ -998,18 +1023,56 @@ public partial class PipelineDesigner : UserControl
         else draft!.SetSetting(id, "retry", JsonValue.Create((int)count));
     });
 
-    private TextBox Database(PipelineDraftStep step)
+    private FrameworkElement Database(PipelineDraftStep step, string profile, string label)
     {
-        var effective = draft!.EffectiveDatabase(step);
-        var input = TextEditor("Серверная база", effective.Value ?? "", value => draft.SetDatabase(step.Id, value));
-        input.ToolTip = effective.Tooltip;
-        if (effective.Tooltip is not null)
-            System.Windows.Automation.AutomationProperties.SetHelpText(input, effective.Tooltip);
+        var currentDraft = draft!;
+        var value = currentDraft.DatabaseForProfile(step, profile);
+        var input = TextEditor(label, value ?? "", name => currentDraft.SetProfileDatabase(step.Id, profile, name));
+        System.Windows.Automation.AutomationProperties.SetAutomationId(input, $"check-{step.Id}-database");
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            input.ToolTip = "Выберите или введите имя базы для этого профиля.";
+            input.SetResourceReference(BorderBrushProperty, "AccentBrush");
+        }
         var clear = new MenuItem { Header = "Очистить назначение" };
-        clear.Click += (_, _) => Change(() => draft.SetDatabase(step.Id, null));
+        clear.Click += (_, _) => Change(() => currentDraft.SetProfileDatabase(step.Id, profile, null));
         input.ContextMenu = new ContextMenu();
         input.ContextMenu.Items.Add(clear);
-        return input;
+        var picker = new Button { Content = "⌄", Width = 32, Padding = new Thickness(0) };
+        var menu = new ContextMenu { PlacementTarget = input, Placement = PlacementMode.Bottom, MaxHeight = 320 };
+        foreach (var name in currentDraft.KnownDatabases())
+        {
+            var item = new MenuItem { Header = name };
+            item.Click += (_, _) =>
+            {
+                if (!string.Equals(value, name, StringComparison.Ordinal))
+                    Change(() => currentDraft.SetProfileDatabase(step.Id, profile, name));
+            };
+            menu.Items.Add(item);
+        }
+        if (menu.Items.Count == 0)
+            menu.Items.Add(new MenuItem { Header = "Нет сохранённых имён баз", IsEnabled = false });
+        picker.ContextMenu = menu;
+        picker.Click += (_, _) => menu.IsOpen = true;
+        System.Windows.Automation.AutomationProperties.SetName(picker, label + " · выбрать из списка");
+        var row = new DockPanel();
+        DockPanel.SetDock(picker, Dock.Right);
+        row.Children.Add(picker);
+        var field = new Grid();
+        field.Children.Add(input);
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            var hint = new TextBlock { Text = "Выберите базу", Margin = new Thickness(7, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
+            hint.SetResourceReference(ForegroundProperty, "MutedBrush");
+            field.Children.Add(hint);
+            void RefreshHint() => hint.Visibility = input.Text.Length == 0 && !input.IsKeyboardFocusWithin
+                ? Visibility.Visible : Visibility.Collapsed;
+            input.TextChanged += (_, _) => RefreshHint();
+            input.IsKeyboardFocusWithinChanged += (_, _) => RefreshHint();
+        }
+        row.Children.Add(field);
+        return row;
     }
     private TextBox Setting(string id, string key, string label) =>
         TextEditor(label, draft!.ReadSetting(id, key)?.ToString() ?? "", value => draft!.SetSetting(id, key, value.Length == 0 ? null : JsonValue.Create(value)));

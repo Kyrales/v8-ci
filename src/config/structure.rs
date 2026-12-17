@@ -97,7 +97,8 @@ pub fn validate_structure(
             expanded: pipeline_definition.expanded.then(|| pipeline_definition.clone()),
             database_references: match infobase {
                 Some(RawInfobaseConfig::Server { databases, .. }) if name == &pipeline =>
-                    super::database_assignments::assign_server(pipeline_definition, databases)?,
+                    super::database_assignments::assign_server(
+                        pipeline_definition, databases, profile.as_deref())?,
                 _ => Default::default(),
             },
             va_databases: if name == &pipeline { va_databases.clone() } else { None },

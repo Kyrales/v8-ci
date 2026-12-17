@@ -100,10 +100,19 @@ internal sealed class ImageCompositionView : StackPanel
         var runnerSection = ImageSection("v8-runner");
         static string DisplayRepository(string value) => value.TrimEnd('/').EndsWith(".git", StringComparison.OrdinalIgnoreCase)
             ? value.TrimEnd('/')[..^4] : value;
+        static bool HasRepositoryChoice(RemoteImageInputs? inputs) => inputs is not null &&
+            !string.IsNullOrWhiteSpace(inputs.RunnerRepository) &&
+            !string.IsNullOrWhiteSpace(inputs.RunnerRevision) && inputs.RunnerRevision != "local-file";
+        var repositoryChoice = HasRepositoryChoice(current) ? current :
+            HasRepositoryChoice(saved) ? saved! : new RemoteImageInputs
+            {
+                RunnerRepository = string.IsNullOrWhiteSpace(current.RunnerRepository)
+                    ? RemoteImageInputs.DefaultRunnerRepository : current.RunnerRepository
+            };
         var runnerMode = SourceOptions(runnerSection, "Источник v8-runner", ["Оставить текущий", "Изменить репозиторий или версию", "Выбрать файл на ПК"],
             hasRunner, draft is not null ? (current.RunnerFilePath is null ? 1 : 2) : hasRunner ? 0 : 1);
         var runnerEditor = new StackPanel();
-        var runner = Input(runnerEditor, "Репозиторий", DisplayRepository(current.RunnerRepository));
+        var runner = Input(runnerEditor, "Репозиторий", DisplayRepository(repositoryChoice.RunnerRepository));
         var openRepository = Button("↗", () =>
         {
             var url = (runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text).Trim();
@@ -123,7 +132,7 @@ internal sealed class ImageCompositionView : StackPanel
         runnerFields.Children.Add(runnerEditor);
         repositoryRow.Children.Add(runnerFields);
         runnerSection.Children.Add(repositoryRow);
-        var revision = Input(runnerEditor, "Версия / ветка", current.RunnerRevision);
+        var revision = Input(runnerEditor, "Версия / ветка", repositoryChoice.RunnerRevision);
         var runnerFileEditor = new StackPanel();
         var runnerFile = FileInput(runnerFileEditor, "Путь на ПК", current.RunnerFilePath ?? "",
             "Бинарник или архив v8-runner|v8-runner*;*.tar.gz|Все файлы|*");
@@ -139,6 +148,14 @@ internal sealed class ImageCompositionView : StackPanel
         RemoteImageInputs Read()
         {
             var format = BaseFormat();
+            var keepingStoredRunner = runnerMode.SelectedIndex == 0 && saved!.RunnerFilePath is null;
+            var repository = runner.Text.Trim();
+            var branch = revision.Text.Trim();
+            if (runnerMode.SelectedIndex != 1 && (repository.Length == 0 || branch.Length == 0 || branch == "local-file"))
+            {
+                repository = DisplayRepository(repositoryChoice.RunnerRepository);
+                branch = repositoryChoice.RunnerRevision;
+            }
             return new RemoteImageInputs
             {
                 BaseFormat = format, Base = baseMode.SelectedIndex == 0 ? saved!.Base : new(baseFile.Text.Trim()),
@@ -151,8 +168,8 @@ internal sealed class ImageCompositionView : StackPanel
                     edtFile.Text==remoteEdt.Edt!.LocalPath&&edtVersion.Text==remoteEdt.EdtVersion?remoteEdt.Edt:new(edtFile.Text.Trim()),
                 PlatformVersion = platformMode.SelectedIndex == 0 ? saved!.PlatformVersion : platformVersion.Text.Trim(),
                 EdtVersion = edtMode.SelectedIndex == 0 ? saved!.EdtVersion : edtVersion.Text.Trim(),
-                RunnerRepository = runnerMode.SelectedIndex == 0 ? saved!.RunnerRepository : runner.Text.Trim(),
-                RunnerRevision = runnerMode.SelectedIndex == 0 ? saved!.RunnerRevision : runnerMode.SelectedIndex == 2 ? "local-file" : revision.Text.Trim(),
+                RunnerRepository = keepingStoredRunner ? saved!.RunnerRepository : repository,
+                RunnerRevision = keepingStoredRunner ? saved!.RunnerRevision : branch,
                 RunnerServerPath = RunnerSource()?.RunnerServerPath,
                 RunnerLocalPath = RunnerSource()?.RunnerLocalPath,
                 RunnerFilePath = runnerMode.SelectedIndex == 2 ? runnerFile.Text.Trim() : RunnerSource()?.RunnerFilePath,

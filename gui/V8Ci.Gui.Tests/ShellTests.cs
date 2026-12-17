@@ -601,6 +601,7 @@ public sealed class ShellTests
                 Pump();
                 var pathBox = (TextBox)window.FindName("ProjectPathBox");
                 var tabs = (TabControl)window.FindName("NavigationTabs");
+                var recent = (ComboBox)window.FindName("RecentProjects");
                 Assert.Equal(9, tabs.Items.Count);
                 Assert.Equal("Запуск", tabs.Items[0]);
                 Assert.Equal("Серверы", tabs.Items[ShellViewModel.ServersSection]);
@@ -618,6 +619,8 @@ public sealed class ShellTests
                 Pump();
                 Assert.Equal(7, tabs.SelectedIndex);
                 Assert.Equal(second.RepositoryPath, pathBox.Text);
+                Assert.Equal(new[] { second, first }, catalog.Projects);
+                Assert.Equal(second, recent.SelectedItem);
                 for (var i = 0; i < 3; i++) model.ActiveBuilds.Add(new(first, Guid.NewGuid(), "ci", "Выполняется", "Тесты", "00:42"));
                 Assert.Equal(2, model.VisibleBuilds.Count());
                 Assert.Equal("Все 3", model.AllBuildsLabel);
@@ -625,6 +628,7 @@ public sealed class ShellTests
                 Pump();
                 Assert.Equal(0, tabs.SelectedIndex);
                 Assert.Equal(first.RepositoryPath, pathBox.Text);
+                Assert.Equal(first, recent.SelectedItem);
                 Assert.Equal(model.ActiveBuilds[2].OperationId, model.SelectedOperationId);
                 Assert.True(model.ActiveBuilds[2].IsSelected);
                 Assert.False(model.ActiveBuilds[0].IsSelected);
@@ -644,7 +648,7 @@ public sealed class ShellTests
                     encoder.Save(stream);
                 }
                 var reloaded = new ProjectCatalog(Path.Combine(root, "projects.json"));
-                Assert.Equal(2, reloaded.Projects.Count);
+                Assert.Equal(new[] { first, second }, reloaded.Projects);
             }
             finally { window?.Close(); Directory.Delete(root, true); }
         });

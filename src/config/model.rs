@@ -594,6 +594,8 @@ pub struct RawExtendedStep {
     pub block: Option<String>,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
     pub database: Presence<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub databases_by_profile: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_va_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]

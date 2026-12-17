@@ -164,6 +164,9 @@ public sealed class PipelineDraftTests
             await File.WriteAllTextAsync(path, """
                 version: 2
                 infobase: {type: server, databases: {prepare: previous, va: 'smoke, sales'}}
+                profiles:
+                  second: {infobase: {type: server, databases: {va: 'smoke'}}}
+                  third: {infobase: {type: server, databases: {va: 'third_smoke, third_sales'}}}
                 pipelines:
                   ci:
                     steps:
@@ -175,10 +178,18 @@ public sealed class PipelineDraftTests
             var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
             var form = new ConfigurationForm(documents, path, "orchestrator");
             var existing = new PipelineDraft(form, "ci");
-            Assert.Equal("sales", existing.EffectiveDatabase(existing.Steps.Single(step => step.Id == "sales")).Value);
+            var sales = existing.Steps.Single(step => step.Id == "sales");
+            Assert.Equal("sales", existing.DatabaseForProfile(sales, ""));
+            Assert.Null(existing.DatabaseForProfile(sales, "second"));
+            Assert.Contains("third_sales", existing.KnownDatabases());
+            existing.SetProfileDatabase(sales.Id, "second", "third_sales");
+            Assert.Equal("third_sales", existing.DatabaseForProfile(sales, "second"));
+            Assert.Equal("sales", existing.DatabaseForProfile(sales, ""));
+            existing.Undo();
+            Assert.Null(existing.DatabaseForProfile(sales, "second"));
             var stream = existing.AddStream("checks");
             Assert.Null(existing.EffectiveDatabase(existing.Steps.Single(step => step.Id == stream)).Value);
-            Assert.Equal(("sales", null), existing.EffectiveDatabase(existing.Steps.Single(step => step.Id == "sales")));
+            Assert.Equal("sales", existing.DatabaseForProfile(sales, ""));
             var next = new PipelineDraft(form, "new");
             var prepare = next.Insert("v8.prepare", null);
             Assert.Equal((null, null), next.EffectiveDatabase(next.Steps.Single(step => step.Id == prepare)));
