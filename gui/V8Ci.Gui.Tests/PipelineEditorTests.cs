@@ -303,4 +303,37 @@ public sealed class PipelineDraftTests
         }
         finally { Directory.Delete(root, true); }
     }
+    [Fact]
+    public async Task EditingInheritedServerBaseOnlyChangesTheSelectedProfile()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-draft-inherited-base-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, """
+                version: 2
+                infobase: {type: server, server: inherited-host, databases: {va: common_va}}
+                profiles: {server-a: {}, server-b: {}}
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: vanessa-1, step: v8.test.va, needs: [prep]}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var form = new ConfigurationForm(documents, path, "orchestrator");
+            var draft = new PipelineDraft(form, "ci");
+            var stream = draft.Steps.Single(step => step.Kind == "v8.test.va");
+            draft.SetProfileDatabase(stream.Id, "server-a", "dedicated_va");
+            Assert.Equal("dedicated_va", draft.DatabaseForProfile(stream, "server-a"));
+            Assert.Equal("common_va", draft.DatabaseForProfile(stream, "server-b"));
+            Assert.Equal("inherited-host", form.ReadValue(["profiles", "server-a", "infobase", "server"])?.ToString());
+            draft.Undo();
+            Assert.Null(form.ReadValue(["profiles", "server-a", "infobase"]));
+            Assert.Equal("common_va", draft.DatabaseForProfile(stream, "server-a"));
+            draft.Redo();
+            Assert.Equal("dedicated_va", draft.DatabaseForProfile(stream, "server-a"));
+        }
+        finally { Directory.Delete(root, true); }
+    }
 }

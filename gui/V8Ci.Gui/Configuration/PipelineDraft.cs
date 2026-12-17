@@ -194,7 +194,8 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     internal void SetProfileDatabase(string id, string profile, string? name)
     {
         if (!CanEdit) throw new InvalidOperationException("Для изменения схемы нужна конфигурация версии 2.");
-        if (ProfileBase(profile)?["type"]?.ToString() != "server")
+        var infobase = ProfileBase(profile);
+        if (infobase?["type"]?.ToString() != "server")
             throw new InvalidOperationException("Выберите серверный профиль.");
         var node = FindStep(Preview(), id);
         var key = DatabaseKey(Text(node, "step")!) ?? throw new InvalidOperationException("Этап не использует серверную базу.");
@@ -212,7 +213,17 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             value = string.Join(", ", names);
         }
         else if ((before?.ToString() ?? "") == value) return;
-        var updated = JsonValue.Create(value);
+        JsonNode? updated = JsonValue.Create(value);
+        if (profile.Length > 0 && field[0] == "infobase")
+        {
+            // A named profile may inherit its connection until the first profile-specific edit.
+            var assignments = infobase["databases"] as JsonObject ?? new JsonObject();
+            infobase["databases"] ??= assignments;
+            assignments[key] = updated;
+            field = ["profiles", profile, "infobase"];
+            before = form.ReadValue(field);
+            updated = infobase;
+        }
         Save(field, updated);
         undo.Push((field, before, form.ReadValue(field)));
         redo.Clear();
