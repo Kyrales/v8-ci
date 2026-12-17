@@ -144,6 +144,29 @@ public sealed class CliClientTests
             return Task.CompletedTask;
         });
     }
+    [Theory]
+    [InlineData("v8.make.cf")]
+    [InlineData("v8.make.cfe")]
+    public async Task SelectedServerBuildLocksPreparationDatabase(string kind)
+    {
+        await WithProject((project, documents) =>
+        {
+            documents.SetDraft(documents.ConfigurationPath, $$"""
+                version: 2
+                infobase: {type: server, server: host, dbms: {server: dbms}, databases: {prepare: ci_prepare} }
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: build, step: {{kind}}}
+                """);
+            var snapshot = new CommandBuilder(TestExecutable).Create(project, documents,
+                new RunRequest(new(null, "ci", false), OnlyStageIds: ["build"]), new Dictionary<string, string>());
+            Assert.Single(snapshot.ResourceKeys, key => key.StartsWith("server-db|", StringComparison.Ordinal));
+            Assert.Single(snapshot.ResourceKeys, key => key.StartsWith("dbms-db|", StringComparison.Ordinal));
+            return Task.CompletedTask;
+        });
+    }
+
     [Fact]
     public async Task ExpandedServerScopeLocksSelectedProfileBases()
     {

@@ -206,7 +206,7 @@ public sealed class CommandBuilder(string executable, V8Ci.Gui.Servers.LocalImag
                     var va = (databases?["va"]?.ToString() ?? "").Split(',', StringSplitOptions.TrimEntries);
                     selectedDatabases = pipelineSteps.Select(step => step.Kind switch
                     {
-                        "v8.prepare" => databases?["prepare"]?.ToString() ?? "",
+                        "v8.prepare" or "v8.make.cf" or "v8.make.cfe" => databases?["prepare"]?.ToString() ?? "",
                         "v8.syntax" => databases?["syntax"]?.ToString() ?? "",
                         "v8.test.yaxunit" => databases?["yaxunit"]?.ToString() ?? "",
                         "v8.test.va" when step.VanessaIndex is { } index => va.ElementAtOrDefault(index) ?? "",
