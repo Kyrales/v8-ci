@@ -488,7 +488,7 @@ public sealed class StageSettingsTests : IDisposable
             owner.Show();
             try
             {
-                Click(Find<Button>(view).Single(b => Equals(b.Tag, "unit")));
+                Click(Find<Button>(view).Single(b => Equals(b.Tag, "yaxunit")));
                 owner.Dispatcher.BeginInvoke(() =>
                 {
                     var modal = owner.OwnedWindows.OfType<StageSettingsWindow>().Single();
