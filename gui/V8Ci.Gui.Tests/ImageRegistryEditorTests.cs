@@ -9,6 +9,26 @@ namespace V8Ci.Gui.Tests;
 public sealed class ImageRegistryEditorTests
 {
     [Fact]
+    public async Task WorkingTagLocksPublicationAndExplainsWhy()
+    {
+        await Sta.RunAsync(() =>
+        {
+            var view=new ImageRegistryEditor("Образ","registry.example","/project:tag",_=>Task.CompletedTask);
+            view.SetReference("registry.example","/project:tag",requirePublication:true);
+            Assert.True(view.Publication.IsChecked);
+            Assert.False(view.Publication.IsEnabled);
+            var reason=Assert.IsType<TextBlock>(Assert.IsType<DockPanel>(view.Children[^1]).Children[1]);
+            Assert.Equal(Visibility.Visible,reason.Visibility);
+            Assert.Contains("Тег используется в GitLab CI",reason.Text);
+            view.SetReference("registry.example","/project:other");
+            Assert.True(view.Publication.IsEnabled);
+            Assert.False(view.Publication.IsChecked);
+            Assert.Equal(Visibility.Collapsed,reason.Visibility);
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
     public async Task PublicationIsDisabledForLocalAndResetWhenDestinationChanges()
     {
         await Sta.RunAsync(()=>

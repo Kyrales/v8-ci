@@ -13,7 +13,11 @@ internal sealed class RegistryPullView : UserControl
     internal readonly ComboBox Repository=new(){IsEditable=true};
     internal readonly ComboBox TagSelector=new(){IsEditable=true};
     internal readonly TextBlock Status=new(){TextWrapping=TextWrapping.Wrap,Margin=new(0,8,0,8)};
-    private readonly TextBlock authentication=new(){Text="Сохранённый вход на сервере используется автоматически. Можно выполнить вход заново.",TextWrapping=TextWrapping.Wrap,Margin=new(0,6,0,10)};
+    private readonly TextBlock authentication=new(){TextWrapping=TextWrapping.Wrap,Margin=new(0,6,0,2)};
+    private readonly Expander loginForm=new(){Header="Войти в registry",Margin=new(0,4,0,8)};
+    private string? lastLogin, accessibleRepository;
+    private bool catalogAccessible, catalogDenied;
+    private bool loginOpenedOnDenial;
     internal readonly Button SignIn=new(){Content="Войти",HorizontalAlignment=HorizontalAlignment.Left};
     internal readonly Button Pull=new(){Content="Получить образ"};
     private readonly Func<string,CancellationToken,Task<IReadOnlyList<string>>> listRepositories;
@@ -46,14 +50,23 @@ internal sealed class RegistryPullView : UserControl
         var saved=connectionKey is null?null:history?.List(connectionKey).FirstOrDefault();
         if(saved is not null)host=saved.Host;
         this.pull=pull;this.listRepositories=listRepositories;this.listTags=listTags;this.login=login;this.local=local;
-        if(local)authentication.Text="Используется локальный вход Docker Desktop. Можно выполнить вход заново.";
         lifetime=CancellationTokenSource.CreateLinkedTokenSource(ct);
         var panel=new StackPanel();Content=panel;
         Address.Text=host=="local"?"":host;
-        Username.Text=saved?.Username??"";
+        Username.Text=lastLogin=saved?.Username??"";
         Add(panel,"Адрес registry",Address);
-        Add(panel,"Логин",Username);Add(panel,"Пароль или токен",Password);panel.Children.Add(SignIn);
         panel.Children.Add(authentication);
+        authentication.SetResourceReference(TextBlock.ForegroundProperty,"MutedBrush");
+        AutomationProperties.SetLiveSetting(authentication,AutomationLiveSetting.Polite);
+        var credentials=new StackPanel();
+        Add(credentials,"Логин",Username);
+        Add(credentials,"Пароль или токен",Password);
+        SignIn.Margin=new(0,8,0,0);
+        credentials.Children.Add(SignIn);
+        loginForm.Content=credentials;
+        loginForm.Collapsed+=(_,_)=>loginOpenedOnDenial=false;
+        panel.Children.Add(loginForm);
+        RefreshAuthentication();
         Add(panel,"Образ",Repository);Add(panel,"Тег",TagSelector);panel.Children.Add(Status);
         var actions=new WrapPanel();actions.Children.Add(Pull);
         var cancel=new Button {Content="Назад",Margin=new(8,0,0,0)};actions.Children.Add(cancel);panel.Children.Add(actions);
@@ -70,16 +83,25 @@ internal sealed class RegistryPullView : UserControl
         Address.TextChanged+=(_,_)=>
         {
             ++revision;Repository.ItemsSource=null;TagSelector.ItemsSource=null;Password.Clear();
-            if(connectionKey is not null)
-            {
-                var address=Address.Text.Trim().TrimEnd('/');
-                Username.Text=history?.List(connectionKey).FirstOrDefault(entry=>entry.Host.Equals(address,StringComparison.OrdinalIgnoreCase))?.Username??"";
-            }
-            authentication.Text=local?"Используется локальный вход Docker Desktop. Можно выполнить вход заново.":"Сохранённый вход на сервере используется автоматически. Можно выполнить вход заново.";
+            var address=Address.Text.Trim().TrimEnd('/');
+            lastLogin=connectionKey is null?null:history?.List(connectionKey).FirstOrDefault(entry=>entry.Host.Equals(address,StringComparison.OrdinalIgnoreCase))?.Username;
+            Username.Text=lastLogin??"";
+            catalogAccessible=catalogDenied=false;
+            accessibleRepository=null;
+            loginForm.IsExpanded=false;
+            RefreshAuthentication();
             Status.Text="";
         };
         Address.LostKeyboardFocus+=async(_,_)=>await LoadCatalogAsync();
         Repository.DropDownOpened+=async(_,_)=>await LoadCatalogAsync();
+        Repository.AddHandler(TextBox.TextChangedEvent,new TextChangedEventHandler((_,_)=>
+        {
+            if(settingItems)return;
+            ++tagsRequest;
+            loadingTags=false;
+            accessibleRepository=null;
+            RefreshAuthentication();
+        }));
         TagSelector.DropDownOpened+=async(_,_)=>await LoadTagsAsync();
         Repository.SelectionChanged+=async(_,_)=>
         {
@@ -106,13 +128,17 @@ internal sealed class RegistryPullView : UserControl
         {
             await login(CurrentHost(),Username.Text.Trim(),Password.Password,lifetime.Token);
             Password.Clear();if(!Current(version))return;
-            try {if(connectionKey is not null)history?.Remember(connectionKey,CurrentHost(),Username.Text.Trim());}
+            lastLogin=Username.Text.Trim();
+            catalogAccessible=catalogDenied=false;
+            accessibleRepository=null;
+            loginForm.IsExpanded=false;
+            RefreshAuthentication();
+            try {if(connectionKey is not null)history?.Remember(connectionKey,CurrentHost(),lastLogin);}
             catch(Exception error) when(error is System.IO.IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
             {
                 authentication.Text="Вход выполнен, но адрес и логин не удалось запомнить. Проверьте доступ к пользовательским настройкам.";
                 await LoadCatalogAsync();return;
             }
-            authentication.Text="Вход выполнен: "+Username.Text.Trim()+".";
             await LoadCatalogAsync();if(Repository.Text.Length>0)await LoadTagsAsync();
         }
         catch(Exception error) when(Expected(error)){if(Current(version))Status.Text=error.Message;}
@@ -129,11 +155,20 @@ internal sealed class RegistryPullView : UserControl
             if(!Current(version) || request!=catalogRequest)return;
             var previous=Repository.Text;settingItems=true;
             try {Repository.ItemsSource=values;Repository.Text=previous;} finally {settingItems=false;}
+            catalogAccessible=true;
+            catalogDenied=false;
+            RefreshAuthentication();
             Status.Text=values.Count==0?"Каталог пуст. Можно указать имя образа вручную.":"Выберите образ или укажите его имя.";
         }
         catch(Exception error) when(Expected(error))
         {
-            if(Current(version))Status.Text=error is ServerRegistryException {HttpStatus:401 or 403}?
+            if(!Current(version)||request!=catalogRequest)return;
+            catalogAccessible=false;
+            catalogDenied=error is ServerRegistryException {HttpStatus:401 or 403};
+            if(catalogDenied&&string.IsNullOrWhiteSpace(Repository.Text))OfferLogin();
+            RefreshAuthentication();
+            if(accessibleRepository==Repository.Text.Trim())return;
+            Status.Text=catalogDenied?
                 "Для доступа к каталогу выполните вход. Если каталог закрыт для вашей учётной записи, укажите имя образа вручную.":
                 error is ServerRegistryException {HttpStatus:404}?"Каталог недоступен. Укажите имя образа вручную.":error.Message;
         }
@@ -152,13 +187,38 @@ internal sealed class RegistryPullView : UserControl
             if(!Current(version) || request!=tagsRequest || Repository.Text.Trim()!=repository)return;
             var previous=TagSelector.Text;TagSelector.ItemsSource=values;
             TagSelector.Text=previous.Length>0?previous:values.Contains("latest",StringComparer.Ordinal)?"latest":values.FirstOrDefault()??"";
+            accessibleRepository=repository;
+            if(loginOpenedOnDenial)loginForm.IsExpanded=false;
+            RefreshAuthentication();
+            Status.Text=catalogDenied?"Каталог ограничен. Можно указать имя образа вручную.":
+                values.Count==0?"Тегов нет. Можно указать тег вручную.":"Выберите тег или укажите его вручную.";
         }
         catch(Exception error) when(Expected(error))
         {
-            if(Current(version) && Repository.Text.Trim()==repository)Status.Text=error is ServerRegistryException {HttpStatus:401 or 403}
-                ?"Для получения списка тегов выполните вход и проверьте доступ к образу.":error.Message;
+            if(!Current(version)||request!=tagsRequest||Repository.Text.Trim()!=repository)return;
+            accessibleRepository=null;
+            var denied=error is ServerRegistryException {HttpStatus:401 or 403};
+            if(denied)OfferLogin();
+            RefreshAuthentication();
+            Status.Text=denied?"Для получения списка тегов выполните вход и проверьте доступ к образу.":error.Message;
         }
         finally {if(request==tagsRequest)loadingTags=false;}
+    }
+    private void RefreshAuthentication()
+    {
+        var docker=local?"Docker Desktop":"Docker на сервере";
+        var tagsAccessible=accessibleRepository is not null&&accessibleRepository==Repository.Text.Trim();
+        var access=catalogAccessible?$"Каталог доступен через {docker}.":
+            tagsAccessible?$"Теги доступны через {docker}.":$"Для получения образа используется {docker}.";
+        authentication.Text=string.IsNullOrWhiteSpace(lastLogin)?access:access+" Последний вход: "+lastLogin+".";
+        loginForm.Header=string.IsNullOrWhiteSpace(lastLogin)?"Войти в registry":"Войти заново";
+    }
+
+    private void OfferLogin()
+    {
+        if(loginForm.IsExpanded)return;
+        loginOpenedOnDenial=true;
+        loginForm.IsExpanded=true;
     }
     private async Task PullAsync()
     {

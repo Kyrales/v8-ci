@@ -116,20 +116,59 @@ public partial class ServersView
         steps.FontWeight = FontWeights.SemiBold;
         steps.Margin = new Thickness(0, 10, 0, 6);
         ContentPanel.Children.Add(steps);
-        if(store.Load().Any(item=>item.Id==profile.Id))
+        var loading = new StackPanel
         {
-            await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
+            MaxWidth = 480,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 8, 0, 12)
+        };
+        const string loadingMessage = "Подготавливаем настройки CI-образа…";
+        var loadingText = Text(loadingMessage + "   00:00");
+        var meter = new ProgressBar { Height = 6, IsIndeterminate = true, Margin = new Thickness(0, 8, 0, 0) };
+        AutomationProperties.SetName(meter, loadingMessage);
+        loading.Children.Add(loadingText);
+        loading.Children.Add(meter);
+        loading.MinWidth = 360;
+        ContentPanel.Children.Add(loading);
+
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        timer.Tick += (_, _) =>
+            loadingText.Text = $"{loadingMessage}   {(long)elapsed.Elapsed.TotalMinutes:00}:{elapsed.Elapsed.Seconds:00}";
+        timer.Start();
+
+        string? baseProjectName;
+        IReadOnlyList<string> serverRegistryChoices = [];
+        try
+        {
+            if (store.Load().Any(item => item.Id == profile.Id))
+            {
+                await using var inputLease = await AcquireServerInputLeaseAsync(profile, ct);
+                try
+                {
+                    if (!profile.DoNotStoreDistributions) await ServerSoftwareMigration.RunAsync(transport, store, profile, ct);
+                    else await ServerRunnerStorage.NormalizeAsync(transport, store, profile, ct);
+                }
+                catch (Exception error) when (error is IOException or TimeoutException or ArgumentException or Renci.SshNet.Common.SshException)
+                { StatusText.Text = "Не удалось проверить сохранённые дистрибутивы. Выберите доступные исходные файлы. " + error.Message; }
+                profile = CurrentProfile(profile);
+            }
+            baseProjectName = ServerImageBuild.RepositoryName(await GitRemoteAsync(Shell.Documents?.Project.RepositoryPath, ct))
+                ?? ServerImageBuild.RepositoryName(profile.ProjectUrl) ?? Shell.Documents?.Project.Name;
             try
             {
-                if(!profile.DoNotStoreDistributions)await ServerSoftwareMigration.RunAsync(transport,store,profile,ct);
-                else await ServerRunnerStorage.NormalizeAsync(transport,store,profile,ct);
+                var registryConfig = await RegistryDockerConfig.ForServerAsync(transport, profile, ct);
+                serverRegistryChoices = KnownRegistries(RegistryDockerConfig.ServerKey(profile, registryConfig));
             }
-            catch(Exception error) when(error is IOException or TimeoutException or ArgumentException or Renci.SshNet.Common.SshException)
-            { StatusText.Text="Не удалось проверить сохранённые дистрибутивы. Выберите доступные исходные файлы. "+error.Message; }
-            profile=CurrentProfile(profile);
+            catch (Exception error) when (TransferError(error))
+            { StatusText.Text = "Список сохранённых registry недоступен. Адрес можно ввести вручную."; }
+            if (ct.IsCancellationRequested || !ContentPanel.Children.Contains(loading)) return;
         }
-        var baseProjectName=ServerImageBuild.RepositoryName(await GitRemoteAsync(Shell.Documents?.Project.RepositoryPath,ct))
-            ??ServerImageBuild.RepositoryName(profile.ProjectUrl)??Shell.Documents?.Project.Name;
+        finally
+        {
+            timer.Stop();
+            ContentPanel.Children.Remove(loading);
+        }
         var composition = new ImageCompositionView(this, profile.ImageInputs, true, imageDrafts.GetValueOrDefault(profile.Id));
         ContentPanel.Children.Add(composition);
         var basePassword = composition.BasePassword;
@@ -138,14 +177,6 @@ public partial class ServersView
         ImageRegistryEditor? destination = null;
         Button? check = null;
         CheckBox? buildHere = null;
-        IReadOnlyList<string> serverRegistryChoices=[];
-        try
-        {
-            var registryConfig=await RegistryDockerConfig.ForServerAsync(transport,profile,ct);
-            serverRegistryChoices=KnownRegistries(RegistryDockerConfig.ServerKey(profile,registryConfig));
-        }
-        catch(Exception error) when(TransferError(error))
-        { StatusText.Text="Список сохранённых registry недоступен. Адрес можно ввести вручную."; }
         var validation = Text("");
         validation.SetResourceReference(TextBlock.ForegroundProperty,"ErrorBrush");
         AutomationProperties.SetName(validation,"Ошибка состава CI-образа");
@@ -163,7 +194,8 @@ public partial class ServersView
             {
                 var layout = service.Describe(id, ReadInputs());
                 var slash = layout.Reference.IndexOf('/');
-                destination?.SetReference(layout.Reference[..slash], layout.Reference[slash..]);
+                destination?.SetReference(layout.Reference[..slash], layout.Reference[slash..],
+                    IsGitLabWorkingTag(profile,layout.Reference));
                 composition.SetServerPaths(layout,buildHere?.IsChecked!=true);
                 buildLocation.Text=profile.Name+(buildHere?.IsChecked==true?" · Сборка на ПК и передача на сервер":" · Сборка на сервере");
                 validation.Text="";
@@ -211,14 +243,14 @@ public partial class ServersView
         check = Button("Проверить состав", async () =>
         {
             var inputs = ReadInputs();
-            var preview = service.Preview(id, inputs);
             imageDrafts[profile.Id] = inputs;
             var form = ContentPanel.Children.Cast<UIElement>().ToArray();
             if (buildHere.IsChecked == true)
             { await ShowLocalTransferPreviewAsync(profile,transport,inputs,basePassword,form,ct,
                 ()=>buildHere.IsChecked==true&&ReadInputs()==inputs); return; }
             inputs=await CheckRegistryPublicationAsync(inputs,profile,transport,null,ct);
-            if(buildHere.IsChecked==true||ReadInputs()!=inputs with{RegistryDockerConfigDirectory=null,RegistryDockerEndpoint=null,RegistryDockerEngineId=null})
+            var preview = service.Preview(id, inputs);
+            if(buildHere.IsChecked==true||ReadInputs()!=inputs with{PublishWorkingTag=false,RegistryDockerConfigDirectory=null,RegistryDockerEndpoint=null,RegistryDockerEngineId=null})
                 throw new IOException("Настройки изменились во время проверки registry. Проверьте состав повторно.");
             ContentPanel.Children.Clear();
             ContentPanel.Children.Add(Text(profile.Name + " · Проверка состава"));
@@ -427,7 +459,7 @@ public partial class ServersView
                 return profile;
             }
             (profile,result)=await FinalizeImageCandidateAsync(profile,transport,composition,result,Update,ct);
-            if(composition.UpdateRegistry==true&&result.Verified&&result.Reference==target)
+            if(finalizer.Preview(operation,composition).PublishAfterBuild&&result.Verified&&result.Reference==target)
             {
                 var publication=await finalizer.ReadPublicationAsync(operation,ct);
                 if(publication is null && profile.ImageOperationId==operation &&
@@ -511,7 +543,7 @@ public partial class ServersView
                     // including older runner storage paths when the same runner was reselected locally.
                     var savedInputs = result.Stage=="reused"&&profile.ImageInputs is {} original
                         ? ServerImageBuild.RememberLocalPaths(original,pending) : previous.Promote(pending);
-                    savedInputs=savedInputs with{UpdateRegistry=pending.UpdateRegistry,
+                    savedInputs=savedInputs with{UpdateRegistry=pending.UpdateRegistry,PublishWorkingTag=pending.PublishWorkingTag,
                         RegistryDockerConfigDirectory=pending.RegistryDockerConfigDirectory,
                         RegistryDockerEndpoint=pending.RegistryDockerEndpoint,RegistryDockerEngineId=pending.RegistryDockerEngineId};
                     SaveProfile(profile=profile with {ImageInputs=savedInputs,

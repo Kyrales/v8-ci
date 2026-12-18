@@ -20,6 +20,7 @@ public sealed record ServerBaseUploadTarget(string Path, string? StorageScope);
 public sealed record RemoteImageInputs
 {
     public bool? UpdateRegistry {get;init;}
+    public bool PublishWorkingTag {get;init;}
     public string? RegistryDockerConfigDirectory {get;init;}
     public string? RegistryDockerEndpoint {get;init;}
     public string? RegistryDockerEngineId {get;init;}
@@ -144,10 +145,11 @@ public sealed partial class ServerImageBuild
             basePath,
             Destination(inputs.Platform,"platform","platform.run","platform/"+ReadableSegment(inputs.PlatformVersion)+"/platform.run"),
             inputs.Edt is { } edt ? Destination(edt,"edt","edt.tar.gz","edt/"+ReadableSegment(inputs.EdtVersion)+"/edt.tar.gz") : null,
-            inputs.UpdateRegistry is null && repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
+            (inputs.UpdateRegistry is null || inputs.UpdateRegistry==true&&inputs.PublishWorkingTag) &&
+                repository != "v8-ci-remote" && !repository.StartsWith("local/", StringComparison.Ordinal))
             { CandidateReference=Reference(operationId,repository),StorageScope=InputStorageScope,
                 RetainedBaseUploadTarget=retainedBase,
-                PublishAfterBuild=inputs.UpdateRegistry==true&&!repository.StartsWith("local/",StringComparison.Ordinal),
+                PublishAfterBuild=inputs.UpdateRegistry==true&&!inputs.PublishWorkingTag&&!repository.StartsWith("local/",StringComparison.Ordinal),
                 RunnerPath=Destination(new RemoteImageInput("",inputs.RunnerServerPath){StorageScope=inputs.RunnerStorageScope,ContentSha256=inputs.RunnerSha256},"v8-runner","v8-runner","v8-runner/"+ReadableSegment(inputs.RunnerRevision)+"/v8-runner") };
     }
 
@@ -231,7 +233,7 @@ public sealed partial class ServerImageBuild
             inputs=await ResolveSoftwareHashesAsync(inputs,ct);
             preview=Preview(operationId,inputs);
             files=Files(inputs,preview).ToArray();
-            var reusable=await FindReusableImageAsync(inputs,ct,runner?.LocalPath);
+            var reusable=inputs.PublishWorkingTag?null:await FindReusableImageAsync(inputs,ct,runner?.LocalPath);
             if(inputs.UpdateRegistry is not null&&reusable is not null)reusable=reusable with{Digest=null};
             plan = reusable is null?preview with {Reference=preview.CandidateReference}:preview;
             using var offline=reusable is null&&inputs.ServerWithoutInternet

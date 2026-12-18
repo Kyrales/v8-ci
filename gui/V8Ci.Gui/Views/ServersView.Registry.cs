@@ -125,8 +125,14 @@ public partial class ServersView
             var(project,token)=await OpenProviderAsync(provider,profile,ct);
             var working=await provider.ReadImageVariableAsync(project,token,"*",ct);
             var reference=new ServerImageBuild(transport!,profile).Preview(Guid.NewGuid(),inputs).Reference;
-            if(SameImageTag(working.Value,reference))
-                throw new IOException("Этот тег используется GitLab. Выберите другой итоговый путь перед сборкой.");
+            var replacesWorkingTag=IsGitLabWorkingTag(profile,reference);
+            if(SameImageTag(working.Value,reference)!=replacesWorkingTag)
+                throw new IOException("Рабочий тег GitLab изменился. Обновите подключение и проверьте состав повторно.");
+            if(replacesWorkingTag)
+            {
+                inputs=inputs with{PublishWorkingTag=true};
+                desktop=null;
+            }
         }
         string config;
         if(desktop is not null)
@@ -148,6 +154,7 @@ public partial class ServersView
         IServerSsh? transport,LocalDesktopInfo? desktop,CancellationToken ct)
     {
         if(inputs.UpdateRegistry!=true)return;
+        if(inputs.PublishWorkingTag)desktop=null;
         if(desktop is not null)
         {
             var owner=LocalOwner(Shell.Documents!);

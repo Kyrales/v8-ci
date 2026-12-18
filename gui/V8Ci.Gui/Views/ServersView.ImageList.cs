@@ -40,7 +40,8 @@ public partial class ServersView
         var panel=(DockPanel)row.Child;((StackPanel)panel.Children[panel.Children.Count-1]).Children.Insert(0,badge);
         return row;
     }
-    internal void RenderImageSearch(string target,IReadOnlyList<ServerImage> images,Func<ServerImage,Border> render,Func<ServerImage,bool>? primary=null,Func<ServerImage,bool>? project=null)
+    internal void RenderImageSearch(string target,IReadOnlyList<ServerImage> images,Func<ServerImage,Border> render,Func<ServerImage,bool>? primary=null,Func<ServerImage,bool>? project=null,
+        bool hideProjectAliases=false)
     {
         var projectOnly=new CheckBox{Content="Только образы проекта",IsChecked=!allProjectImages.Contains(target),Margin=new Thickness(0,0,0,10)};
         if(project is not null)ContentPanel.Children.Add(projectOnly);
@@ -57,7 +58,14 @@ public partial class ServersView
         void Filter()
         {
             imageSearch[target]=query.Text;list.Children.Clear();viewport.ScrollToTop();
-            var matches=images.Where(image=>(project is null||projectOnly.IsChecked!=true||project(image)||primary is not null&&!primary(image))&&
+            IEnumerable<ServerImage> visible=images;
+            if(project is not null&&projectOnly.IsChecked==true)
+            {
+                var ids=new HashSet<string>(StringComparer.Ordinal);
+                visible=visible.Where(image=>primary is not null&&!primary(image)||
+                    project(image)&&(!hideProjectAliases||string.IsNullOrEmpty(image.Id)||ids.Add(image.Id)));
+            }
+            var matches=visible.Where(image=>
                 (image.Reference.Contains(query.Text.Trim(),StringComparison.OrdinalIgnoreCase)||image.Id.Contains(query.Text.Trim(),StringComparison.OrdinalIgnoreCase))).ToArray();
             if(matches.Length==0){list.Children.Add(Text(images.Count==0?"Нет образов.":project is not null&&projectOnly.IsChecked==true&&query.Text.Trim().Length==0?
                 "Образы проекта не найдены. Снимите «Только образы проекта», чтобы выбрать другой образ.":"По запросу образы не найдены."));return;}

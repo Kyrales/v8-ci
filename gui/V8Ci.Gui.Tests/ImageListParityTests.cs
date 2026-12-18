@@ -11,6 +11,28 @@ namespace V8Ci.Gui.Tests;
 public sealed class ImageListParityTests
 {
     [Fact]
+    public void ServerProjectFilterShowsThePreferredTagOncePerImageId()
+    {
+        Sta.Run(() =>
+        {
+            var view=new ServersView();
+            var working=Image("registry.example/project:working",'a');
+            var alias=Image("registry.example/acceptance/server:temporary",'a');
+            var previous=Image("registry.example/project:previous",'b');
+            view.RenderImageSearch("server",[working,alias,previous],
+                image=>view.RenderImageRow(image,image==working,"Используется в GitLab"),
+                image=>image.IsCiImage,project:_=>true,hideProjectAliases:true);
+            var panel=(StackPanel)view.FindName("ContentPanel");
+            bool Shows(ServerImage image)=>CurrentPcServersViewTests.Walk(panel).OfType<TextBlock>().Any(text=>text.Text==image.Reference);
+            Assert.True(Shows(working));
+            Assert.True(Shows(previous));
+            Assert.False(Shows(alias));
+            CurrentPcServersViewTests.Walk(panel).OfType<CheckBox>().Single().IsChecked=false;
+            Assert.True(Shows(alias));
+        });
+    }
+
+    [Fact]
     public void ProjectFilterKeepsServiceGroupAndSearchDoesNotRevealUnrelatedCiImages()
     {
         Sta.Run(()=>

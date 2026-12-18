@@ -244,8 +244,12 @@ public partial class ServersView
         if (images.Count == 0) ContentPanel.Children.Add(Text("На сервере нет образов."));
         bool Approved(ServerImage image) => !image.IsCiImage && IsProjectCiImage(profile, image);
         var activeReference=EffectiveServerImage(profile);
+        var activeTag=activeReference?.Split('@',2)[0];
+        var activeRepository=activeReference is null?null:ProjectImages.Repository(activeReference);
         RenderImageSearch(profile.Id+":"+Shell.Documents?.Project.Id,
-            images.OrderByDescending(image=>image.Reference==activeReference||image.Digests.Contains(activeReference??"",StringComparer.Ordinal)).ToArray(),image=>ImageRow(profile,image,
+            images.OrderByDescending(image=>image.Reference==activeTag)
+                .ThenByDescending(image=>image.Digests.Contains(activeReference??"",StringComparer.Ordinal))
+                .ThenByDescending(image=>ProjectImages.Repository(image.Reference)==activeRepository).ToArray(),image=>ImageRow(profile,image,
                 async () =>
                 {
                     if(string.IsNullOrWhiteSpace(profile.CiProvider))
@@ -283,7 +287,8 @@ public partial class ServersView
                 await ShowImagesAsync(updated, transport, ct);
                 ShowResult("Образ проверен для текущего проекта.");
             }),image=>image.IsCiImage||Approved(image),
-            image=>Approved(image)||ProjectImages.Matches(image,Shell.Documents?.Project.Name??"",new[]{EffectiveServerImage(profile)}));
+            image=>Approved(image)||ProjectImages.Matches(image,Shell.Documents?.Project.Name??"",new[]{activeReference}),
+            hideProjectAliases:true);
     }
 
     private bool IsProjectCiImage(ServerProfile profile, ServerImage image)

@@ -27,6 +27,8 @@ public partial class ServersView
     }
     internal static bool SameImageTag(string? first,string second)=>first is not null &&
         Docker.DockerResourceIdentity.Key("server",first)==Docker.DockerResourceIdentity.Key("server",second);
+    internal static bool IsGitLabWorkingTag(ServerProfile profile,string reference)=>
+        profile.CiProvider=="GitLab"&&SameImageTag(profile.WorkingImage,reference);
     internal static async Task VerifyUnchangedWorkingImageAsync(CiProviderClient client,CiProjectLink project,string token,
         string? expected,CancellationToken ct)
     {
@@ -60,8 +62,13 @@ public partial class ServersView
         {
             Save(current=>current);
             ServerProjectProfiles.RequireUnsharedBuildTarget(profile,plan.Reference);
-            if(profile.CiProvider=="GitLab"&&SameImageTag(profile.WorkingImage,plan.Reference)&&!plan.RequiresPush)
-                throw new IOException("Рабочий тег GitLab нельзя заменить без публикации и штатного отката. Укажите другой итоговый тег.");
+            var workingTag=IsGitLabWorkingTag(profile,plan.Reference);
+            if(composition.PublishWorkingTag&&!workingTag)
+                throw new IOException("Рабочий тег GitLab изменился. Проверьте состав повторно.");
+            if(workingTag&&!plan.RequiresPush)
+                throw new IOException("Для замены рабочего тега GitLab нужна публикация в registry. Вернитесь к составу образа и подтвердите операцию заново.");
+            if(composition.PublishWorkingTag)
+                await RequirePublicationConnectionAsync(composition,profile,transport,null,token);
             if(profile.CiProvider=="GitLab")
             {
                 var(project,credential)=await OpenProviderAsync(provider,profile,token);
@@ -102,6 +109,12 @@ public partial class ServersView
         else if(result.Verified&&result.Reference==plan.Reference&&SameImageTag(profile.RollbackImage,plan.Reference))
             Save(current=>current with{RollbackImage=null,RollbackImageId=null,RollbackImageDigest=null});
         if(result.Reference!=plan.Reference)result=result with{Status="failed",Stage="publish",Verified=false};
+        if(composition.PublishWorkingTag&&result.Verified&&result.Reference==plan.Reference)
+        {
+            if(result.Digest is not { Length: >0 } digest)
+                throw new IOException("Публикация рабочего тега не подтверждена.");
+            result=result with{Publication=new(RegistryPublicationStatus.Published,digest)};
+        }
         if(result.Verified&&result.Reference==plan.Reference)
             Save(current=>ServerRunImages.WithVerifiedReplacement(current,result,plan.Reference));
         return(profile,result);

@@ -62,6 +62,9 @@ public sealed class RegistryPullViewTests
                 Assert.Equal("registry2.kpkrs.ru",reopened.Address.Text);
                 Assert.Equal("v8-ci",reopened.Username.Text);
                 Assert.Empty(reopened.Password.Password);
+                var panel=Assert.IsType<StackPanel>(reopened.Content);
+                Assert.False(Assert.Single(panel.Children.OfType<Expander>()).IsExpanded);
+                Assert.Contains(panel.Children.OfType<TextBlock>(),text=>text.Text.Contains("Последний вход: v8-ci"));
                 Assert.Equal(new[]{"registry2.kpkrs.ru"},requests);
             });
         }
@@ -95,11 +98,12 @@ public sealed class RegistryPullViewTests
             var window=Window(view);
             try
             {
-                window.Show();await view.InitializeAsync();
+                window.Show();await view.InitializeAsync();await Pump();
                 Assert.Contains("вход",view.Status.Text);
                 Assert.True(view.Username.IsVisible);Assert.True(view.Password.IsVisible);
                 view.Username.Text="user";view.Password.Password="private-canary";
                 await view.LoginAsync();Assert.Equal("",view.Password.Password);
+                Assert.False(Assert.Single(Walk(view).OfType<Expander>()).IsExpanded);
                 Assert.Equal(new[]{"one","two"},view.Repository.ItemsSource.Cast<string>());
                 Assert.Contains("latest",view.TagSelector.ItemsSource.Cast<string>());
                 view.Repository.SelectedItem="two";await Pump();
@@ -128,6 +132,12 @@ public sealed class RegistryPullViewTests
                 window.Show();await view.InitializeAsync();
                 view.Repository.Text="manual/project";await view.LoadTagsAsync();
                 Assert.NotEmpty(view.TagSelector.ItemsSource.Cast<string>());
+                var panel=Assert.IsType<StackPanel>(view.Content);
+                var signIn=Assert.Single(panel.Children.OfType<Expander>());
+                Assert.False(signIn.IsExpanded);
+                Assert.Equal("Войти в registry",signIn.Header);
+                Assert.Contains(panel.Children.OfType<TextBlock>(),text=>text.Text.Contains("Теги доступны"));
+                Assert.DoesNotContain("выполните вход",view.Status.Text);
                 view.TagSelector.Text="custom";await view.LoadTagsAsync();Assert.Equal("custom",view.TagSelector.Text);
                 view.Pull.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));await Pump();
                 Assert.Equal("registry.example/manual/project:custom",pulled);
@@ -135,6 +145,29 @@ public sealed class RegistryPullViewTests
                 Assert.DoesNotContain("Обновить каталог",buttons);Assert.DoesNotContain("Получить теги",buttons);
             }
             finally {window.Close();}
+        });
+    }
+
+    [Fact]
+    public async Task AccessibleTagsClearThePreviousRepositoryLoginError()
+    {
+        await Sta.RunAsync(async()=>
+        {
+            var view=new RegistryPullView("registry.example",null,default,_=>Task.CompletedTask,()=>Task.CompletedTask,
+                (_,_)=>Task.FromResult<IReadOnlyList<string>>(["private","public"]),
+                (_,repo,_)=>repo=="private"
+                    ? Task.FromException<IReadOnlyList<string>>(new ServerRegistryException("Forbidden",403))
+                    : Task.FromResult<IReadOnlyList<string>>(["latest"]),
+                (_,_,_,_)=>Task.CompletedTask);
+            await view.InitializeAsync();
+            view.Repository.Text="private";
+            await view.LoadTagsAsync();
+            Assert.Contains("выполните вход",view.Status.Text);
+            view.Repository.Text="public";
+            await view.LoadTagsAsync();
+            Assert.DoesNotContain("выполните вход",view.Status.Text);
+            var panel=Assert.IsType<StackPanel>(view.Content);
+            Assert.False(Assert.Single(panel.Children.OfType<Expander>()).IsExpanded);
         });
     }
 
