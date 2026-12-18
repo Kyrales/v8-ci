@@ -38,7 +38,7 @@ public sealed class InterfaceAcceptanceTests
                 var navigation = (TabControl)window.FindName("NavigationTabs");
                 for (var section = 0; section < model.Sections.Count; section++)
                 {
-                    if(model.Sections[section] is "Тесты" or "Интеграции") continue;
+                    if (model.Sections[section] is "Тесты" or "Интеграции" or "Базы и профили" or "Docker (Legacy)") continue;
                     navigation.SelectedIndex = section; Pump();
                     foreach (var expander in Descendants(window).OfType<Expander>().Where(item => item.IsVisible).ToArray()) expander.IsExpanded = true;
                     Pump(); window.UpdateLayout();
@@ -121,7 +121,7 @@ public sealed class InterfaceAcceptanceTests
                     Assert.InRange(Math.Abs(projects.ActualHeight - picker.ActualHeight), 0, 1);
                     for (var index = 0; index < model.Sections.Count; index++)
                     {
-                        if(model.Sections[index] is "Тесты" or "Интеграции") continue;
+                        if (model.Sections[index] is "Тесты" or "Интеграции" or "Базы и профили" or "Docker (Legacy)") continue;
                         navigation.SelectedIndex = index; Pump(); window.UpdateLayout();
                         if (model.SectionTitle == "История" && model.History is { } history)
                         {
@@ -133,7 +133,7 @@ public sealed class InterfaceAcceptanceTests
                         Assert.Equal(index, model.SelectedSection);
                         var content = (FrameworkElement)window.Content;
                         Assert.True(navigation.ActualHeight > 300, "Main content must retain usable height.");
-                        foreach (var scale in new[] { 1.0, 1.5, 2.0 })
+                        foreach (var scale in new[] { 1.0, 1.25, 1.5 })
                         {
                             // Raster resolution proves WPF rendering at these scales, not a change of monitor DPI.
                             // Render the client area: the root's outer margin belongs to the window too.

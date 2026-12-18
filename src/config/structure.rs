@@ -7,7 +7,8 @@ pub struct PipelineStructure {
     pub(crate) version: u8,
     pub(crate) max_parallel: usize,
     pub(crate) definition: PipelineConfig<RawExecSpec>,
-    pub(crate) va_databases: Option<Vec<String>>,
+    pub(crate) expanded: Option<super::PipelineDefinition>,
+    pub(crate) databases: Option<super::DatabaseAssignments>,
     pub(crate) fingerprint_source: Vec<u8>,
 }
 
@@ -16,7 +17,37 @@ pub fn validate_structure(
     raw: &RawConfig,
     request: &Selection,
 ) -> Result<PipelineStructure, ConfigError> {
-    let raw = raw.clone().into_normalized();
+    validate_normalized_structure(&raw.clone().into_normalized(), request)
+}
+
+pub(super) fn validate_normalized_structure(
+    raw: &super::NormalizedRawConfig,
+    request: &Selection,
+) -> Result<PipelineStructure, ConfigError> {
+    let structure = normalized_selection_structure(raw, request)?;
+    if structure.databases.is_some() {
+        let catalog = crate::planner::Planner::catalog(&structure)
+            .map_err(|error| ConfigError::InvalidGraphInput {
+                step: structure.pipeline.clone(),
+                required: error.to_string(),
+            })?;
+        super::validate_stage_databases(&catalog, None)?;
+    }
+    Ok(structure)
+}
+
+/// Build the full topology and resolve positions before checking selected database assignments.
+pub fn selection_structure(
+    raw: &RawConfig,
+    request: &Selection,
+) -> Result<PipelineStructure, ConfigError> {
+    normalized_selection_structure(&raw.clone().into_normalized(), request)
+}
+
+fn normalized_selection_structure(
+    raw: &super::NormalizedRawConfig,
+    request: &Selection,
+) -> Result<PipelineStructure, ConfigError> {
     super::validate::validate_syntax_modes(&raw.syntax)?;
     if raw.scheduling.max_parallel == 0 {
         return Err(ConfigError::InvalidScheduling);
@@ -45,54 +76,28 @@ pub fn validate_structure(
     let infobase = selected_profile
         .and_then(|value| value.infobase.as_ref())
         .or(raw.infobase.as_ref());
-    let va_databases = match infobase {
-        Some(RawInfobaseConfig::Server { databases, .. }) => Some(
-            databases
-                .va_names()
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>(),
-        ),
+    let databases = match infobase {
+        Some(RawInfobaseConfig::Server { databases, .. }) => Some(databases),
         _ => None,
     };
     let mut selected = None;
-    for (name, steps) in &raw.pipelines {
-        let definition = super::validate::parse_pipeline(steps, |spec| {
+    for (name, pipeline_definition) in &raw.pipelines {
+        let steps = &pipeline_definition.steps;
+        let definition = super::validate::parse_pipeline_form(steps, pipeline_definition.expanded, |spec| {
             if let Some(timeout) = &spec.timeout {
                 super::validate::parse_duration(timeout)?;
             }
             Ok(spec.clone())
         })?;
-        if let Some(databases) = &va_databases {
-            let groups = definition
-                .steps
-                .iter()
-                .filter(|step| {
-                    matches!(
-                        step,
-                        super::StepSpec::BuiltIn {
-                            step: super::StepKind::Va,
-                            ..
-                        }
-                    )
-                })
-                .count();
-            if groups > 0 && groups != databases.len() {
-                return Err(ConfigError::VaDatabaseCount {
-                    pipeline: name.clone(),
-                    groups,
-                    databases: databases.len(),
-                });
-            }
-        }
         let structure = PipelineStructure {
             profile: profile.clone(),
             pipeline: name.clone(),
             version: raw.version,
             max_parallel: raw.scheduling.max_parallel,
             definition,
-            va_databases: va_databases.clone(),
-            fingerprint_source: serde_json::to_vec(&(raw.version, &profile, name, steps))
+            expanded: pipeline_definition.expanded.then(|| pipeline_definition.clone()),
+            databases: if name == &pipeline { databases.cloned() } else { None },
+            fingerprint_source: serde_json::to_vec(&(raw.version, &profile, name, pipeline_definition))
                 .expect("raw steps are JSON serializable"),
         };
         // Shared planner rules reject duplicates, invalid references, cycles and v2 ordering.

@@ -278,14 +278,15 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
             &format!("results/tests/syntax/attempt-{}/junit.xml", request.attempt),
             &junit,
         )?);
-        if let Some(report) = &report {
+        let remarks = report.as_ref().map(|report| report.remarks_text());
+        if let Some(remarks) = &remarks {
             result.artifacts.push(self.publish(
                 store,
                 &format!(
                     "results/tests/syntax/attempt-{}/syntax-check.txt",
                     request.attempt
                 ),
-                report.remarks_text().as_bytes(),
+                remarks.as_bytes(),
             )?);
         }
         let json = serde_json::json!({
@@ -293,6 +294,7 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
             "excluded": report.as_ref().map(|report| report.excluded),
             "remaining": report.as_ref().map(|report| report.kept.len()),
             "issues": report.as_ref().map(|report| &report.kept),
+            "remarks": remarks,
             "excluded_issues": report.as_ref().map(|report| &report.excluded_issues),
             "completed": !infra, "resources_quiescent": quiescent,
         });

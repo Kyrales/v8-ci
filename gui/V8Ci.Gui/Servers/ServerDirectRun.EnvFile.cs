@@ -2,6 +2,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Servers;
 
@@ -323,26 +324,15 @@ def build_worker_environment(base_env, request, root=None):
             ? effective["profiles"]?[profileName]?["executor"]?["env"] as JsonArray
             : effective["executor"]?["env"] as JsonArray;
         AddEnvArray(executorEnv, names);
-        if ((onlyStages is null || onlyStages.Contains("v8.prepare", StringComparer.Ordinal)) &&
+        var selectedSteps = SelectedPipelineSteps.Read(effective["pipelines"]?[pipeline], onlyStages).ToArray();
+        if ((onlyStages is null || selectedSteps.Any(step => step.Kind == "v8.prepare")) &&
             effective["prepare"]?["after"] is JsonArray prepareAfter)
         {
             foreach (var item in prepareAfter.OfType<JsonObject>())
                 AddEnvArray(item["env"] as JsonArray, names);
         }
-        var pipelineNode = effective["pipelines"]?[pipeline];
-        var steps = pipelineNode as JsonArray ?? (pipelineNode as JsonObject)?["steps"] as JsonArray;
-        if (steps is not null)
-        {
-            for (var position = 0; position < steps.Count; position++)
-            {
-                if (steps[position] is not JsonObject step) continue;
-                var stepName = step["step"] is JsonValue stepVal && stepVal.TryGetValue<string>(out var s) ? s : null;
-                var stageId = stepName == "exec" ? $"exec.{position}" : stepName;
-                if (onlyStages is not null && stageId is not null && !onlyStages.Contains(stageId, StringComparer.Ordinal))
-                    continue;
-                AddEnvArray(step["env"] as JsonArray, names);
-            }
-        }
+        foreach (var (_, settings, _) in selectedSteps)
+            AddEnvArray(settings?["env"] as JsonArray, names);
         return names;
     }
 

@@ -27,12 +27,16 @@ fn main() {
         if SCENARIO == "hang" {
             std::thread::sleep(std::time::Duration::from_secs(30));
         }
-        let version = if SCENARIO == "unsupported-version" { "0.5.5" } else { "0.11.2" };
+        let version = if SCENARIO == "unsupported-version" { "0.5.5" } else if SCENARIO == "modern-infra-detailed" { "0.19.14" } else { "0.11.2" };
         println!("{{\"ok\":true,\"command\":\"version\",\"duration_ms\":1,\"data\":{{\"name\":\"v8-runner\",\"version\":{version:?}}},\"warnings\":[],\"steps\":[],\"error\":null}}");
         return;
     }
     if SCENARIO == "infra" {
         std::process::exit(3);
+    }
+    if args.iter().any(|arg| arg == "--contract-markers") {
+        println!("V8TR_MAINTENANCE_CODE restore-pending retain-junit");
+        return;
     }
     if args == ["exec-probe"] {
         return;
@@ -59,6 +63,10 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "push") {
+        if matches!(SCENARIO, "infra-detailed" | "modern-infra-detailed") {
+            println!("{}", r#"{"ok":false,"command":"push","duration_ms":0,"data":{"message":"config validation failed: tools.va.epf_path is required"},"warnings":[],"steps":[],"error":{"code":"invalid_argument","kind":"validation","message":"config validation failed: tools.va.epf_path is required"}}"#);
+            std::process::exit(2);
+        }
         if SCENARIO == "summary-failure" {
             if let Some(position) = args.iter().position(|arg| arg == "--config") {
                 let effective = std::path::Path::new(&args[position + 1]);

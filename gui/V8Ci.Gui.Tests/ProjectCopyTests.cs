@@ -41,13 +41,23 @@ public sealed class ProjectCopyTests : IDisposable
         Assert.Contains(plan.Issues,i=>i.Code=="syntax");
     }
     [Fact]
+    public async Task CopyDoesNotGenerateLegacyAllureEnvironmentVariable()
+    {
+        var request=Request();
+        Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\npipelines: {publish: [report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}}}}\n");
+        var plan=await new ProjectCopy(State).PrepareAsync(request,default);
+        Assert.DoesNotContain(plan.Adaptations,a=>a.Field=="ALLURE_LOCK_ROOT");
+        Assert.DoesNotContain(plan.Issues,e=>e.Code=="policy-generation");
+    }
+
+    [Fact]
     public async Task ExternalSettingsGetOwnedCopyWhileSharedAllureLockIsPreserved()
     {
         var request=Request();var external=Path.Combine(root,"shared","runner.yaml");
         Put(external,"workPath: work\n");
-        Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\nproject: "+System.Text.Json.JsonSerializer.Serialize(external)+"\nreport: {publish: {allure: {project_id: same, locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}}}}\n");
+        Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\nproject: "+System.Text.Json.JsonSerializer.Serialize(external)+"\nreport: {publish: {allure: {project_id: same, locks: {mode: shared, root: '${CUSTOM_SHARED_PATH}'}}}}\n");
         var lockRoot=Path.Combine(Source,".v8-ci","locks");
-        Put(Path.Combine(Source,".env"),"ALLURE_LOCK_ROOT="+lockRoot.Replace('\\','/')+"\nTOKEN=very-secret\n");
+        Put(Path.Combine(Source,".env"),"CUSTOM_SHARED_PATH="+lockRoot.Replace('\\','/')+"\nTOKEN=very-secret\n");
         var plan=await new ProjectCopy(State).PrepareAsync(request,default);
         Assert.Contains(plan.Files,f=>f.TargetPath.Contains("copied-settings")&&Path.GetFileName(f.TargetPath)=="runner.yaml");
         var env=Encoding.UTF8.GetString(plan.Files.Single(f=>f.TargetPath==Path.Combine(Target,".env")).Desired!);
@@ -58,7 +68,7 @@ public sealed class ProjectCopyTests : IDisposable
     public async Task CopyPersistsDespiteMissingAllureVariableAndReportNeverContainsValues()
     {
         var request=Request();
-        Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\npassword: report-must-not-contain-this\nreport: {publish: {allure: {locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}}}}\n");
+        Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\npassword: report-must-not-contain-this\nreport: {publish: {allure: {locks: {mode: shared, root: '${CUSTOM_SHARED_PATH}'}}}}\n");
         var plan=await new ProjectCopy(State).PrepareAsync(request,default);
         var result=await new ProjectCopyTransaction(State).CommitAsync(plan,default);
         Assert.True(result.Success);Assert.True(File.Exists(request.TargetConfigurationPath));
@@ -70,7 +80,7 @@ public sealed class ProjectCopyTests : IDisposable
         Assert.Empty(Directory.GetDirectories(Path.Combine(State,"service","project-copy",request.Target.Id)));
         var envPath=Path.Combine(State,"preferences","environments",ProjectCopy.Hash(request.Target.Id),"environment.bin");
         var environment=new ConfigurationDocument(envPath,DocumentRole.ProtectedEnvironment,File.ReadAllBytes(envPath));
-        var entry=JsonNode.Parse(environment.Draft)!["Entries"]!.AsArray().Single(e=>e!["Name"]!.ToString()=="ALLURE_LOCK_ROOT")!;
+        var entry=JsonNode.Parse(environment.Draft)!["Entries"]!.AsArray().Single(e=>e!["Name"]!.ToString()=="CUSTOM_SHARED_PATH")!;
         Assert.True(Directory.Exists(entry["Value"]!.ToString()));
         Assert.Contains("report-must-not-contain-this",File.ReadAllText(request.TargetConfigurationPath));
         Assert.Empty(Directory.GetFiles(Path.Combine(State,"service","project-copy"),"pending.bin",SearchOption.AllDirectories));
@@ -293,7 +303,7 @@ public sealed class ProjectCopyTests : IDisposable
     [InlineData(true)]
     public async Task AutomaticLockUsesSelectedPlainEnvironmentWithoutClaimingMalformedFileWasUpdated(bool malformed)
     {
-        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\nreport: {publish: {allure: {locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}}}}\n");
+        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\nreport: {publish: {allure: {locks: {mode: shared, root: '${CUSTOM_SHARED_PATH}'}}}}\n");
         var plain=Path.Combine(Source,"custom.env");if(malformed)Put(plain,"=invalid\n");
         var sourceId=ProjectCatalog.Resolve(Source).Id;
         var protectedPath=Path.Combine(State,"preferences","environments",ProjectCopy.Hash(sourceId),"environment.bin");
@@ -301,17 +311,17 @@ public sealed class ProjectCopyTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(protectedPath)!);
         File.WriteAllBytes(protectedPath,new ConfigurationDocument(protectedPath,DocumentRole.ProtectedEnvironment,null).EncodeText(state.ToJsonString()));
         var plan=await new ProjectCopy(State).PrepareAsync(request,default);
-        Assert.Equal(!malformed,plan.Adaptations.Any(a=>a.Field=="ALLURE_LOCK_ROOT"));
+        Assert.Equal(!malformed,plan.Adaptations.Any(a=>a.Field=="CUSTOM_SHARED_PATH"));
         Assert.True((await new ProjectCopyTransaction(State).CommitAsync(plan,default)).Success);
         var env=V8Ci.Gui.Security.EnvDocument.Parse(File.ReadAllText(Path.Combine(Target,"custom.env")));
         if(malformed)Assert.Equal("=invalid\n",env.Text);
-        else Assert.True(Directory.Exists(env["ALLURE_LOCK_ROOT"]));
+        else Assert.True(Directory.Exists(env["CUSTOM_SHARED_PATH"]));
     }
 
     [Fact]
     public async Task RepeatedCopyWithoutSourcePolicyKeepsGeneratedPermissionsTrusted()
     {
-        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\npipelines: {publish: [report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}}}}\n");
+        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\npipelines: {publish: [report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '${CUSTOM_SHARED_PATH}'}}}}\n");
         var sourcePolicy=Path.Combine(State,"security","policies",ProjectCopy.Hash(ProjectCatalog.Resolve(Source).Id),"host-policy.yaml");
         Put(sourcePolicy,"allowed_env: []\nmount_roots: []\napproved_shared_lock_roots: []\n");
         for(var i=0;i<2;i++)
@@ -352,7 +362,7 @@ public sealed class ProjectCopyTests : IDisposable
     [InlineData(false)]
     public async Task ExternalPolicyAutomaticallyPermitsNewAllureLockDirectory(bool available)
     {
-        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\npipelines: {publish: [report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}}}}\n");
+        var request=Request();Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\npipelines: {publish: [report.publish]}\nreport: {publish: {allure: {locks: {mode: shared, root: '${CUSTOM_SHARED_PATH}'}}}}\n");
         var external=Path.Combine(root,"external-policy.yaml");if(available)Put(external,"allowed_env: []\nmount_roots: []\napproved_shared_lock_roots: []\n");
         Put(Path.Combine(State,"security","policies",ProjectCopy.Hash(ProjectCatalog.Resolve(Source).Id),"settings.json"),System.Text.Json.JsonSerializer.Serialize(new V8Ci.Gui.Security.PolicySettings{ExternalPath=external}));
         var plan=await new ProjectCopy(State).PrepareAsync(request,default);
@@ -363,8 +373,8 @@ public sealed class ProjectCopyTests : IDisposable
         var policy=await V8Ci.Gui.Security.PolicyWorkspace.LoadAsync(docs,env,Path.Combine(State,"security","policies"),default);
         Assert.True(policy.IsTrusted,policy.Diagnostic);
         var rootNode=JsonNode.Parse(File.ReadAllText(policy.EffectivePath))!;
-        Assert.Contains(rootNode["approved_shared_lock_roots"]!.AsArray(),node=>node!.ToString()==env.ReadValue("ALLURE_LOCK_ROOT"));
-        Assert.Contains(rootNode["allowed_env"]!.AsArray(),node=>node!.ToString()=="ALLURE_LOCK_ROOT");
+        Assert.Contains(rootNode["approved_shared_lock_roots"]!.AsArray(),node=>node!.ToString()==env.ReadValue("CUSTOM_SHARED_PATH"));
+        Assert.Contains(rootNode["allowed_env"]!.AsArray(),node=>node!.ToString()=="CUSTOM_SHARED_PATH");
         Assert.Contains("approved_shared_lock_roots: []",File.ReadAllText(external));
     }
 
@@ -473,7 +483,7 @@ public sealed class ProjectCopyTests : IDisposable
     {
         var request=Request();var shared=Path.Combine(Source,"locks");
         Put(Path.Combine(Source,"v8ci.yaml"),"version: 2\nreport: {publish: {allure: {project_id: same, locks: {mode: shared, root: "+System.Text.Json.JsonSerializer.Serialize(shared)+"}}}}\n");
-        Put(Path.Combine(Source,".env"),"ALLURE_LOCK_ROOT=another-lock-root\n");
+        Put(Path.Combine(Source,".env"),"CUSTOM_SHARED_PATH=another-lock-root\n");
         var sourceId=ProjectCatalog.Resolve(Source).Id;
         var policy=Path.Combine(State,"security","policies",ProjectCopy.Hash(sourceId),"host-policy.yaml");
         Put(policy,"approved_shared_lock_roots: ["+System.Text.Json.JsonSerializer.Serialize(shared)+"]\n");

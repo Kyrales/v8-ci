@@ -27,9 +27,9 @@ pub struct DatabaseLockKey {
 
 impl DatabaseLockKey {
     pub fn new(cluster_endpoint: &str, database_ref: &str) -> Result<Self, LockError> {
-        let endpoint = cluster_endpoint.trim().to_ascii_lowercase();
+        let endpoint = Self::normalize_endpoint(cluster_endpoint)?;
         let database = database_ref.trim().to_owned();
-        if endpoint.is_empty() || database.is_empty() {
+        if database.is_empty() {
             return Err(LockError::InvalidKey);
         }
         let mut digest = Sha256::new();
@@ -42,6 +42,14 @@ impl DatabaseLockKey {
             endpoint,
             file_name,
         })
+    }
+
+    pub(crate) fn normalize_endpoint(cluster_endpoint: &str) -> Result<String, LockError> {
+        let endpoint = cluster_endpoint.trim().to_ascii_lowercase();
+        if endpoint.is_empty() {
+            return Err(LockError::InvalidKey);
+        }
+        Ok(endpoint)
     }
 
     pub fn file_name(&self) -> &str {

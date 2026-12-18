@@ -1576,6 +1576,23 @@ fn runner_infrastructure_failure_exits_three() {
 }
 
 #[test]
+fn runner_failure_reason_is_saved_on_the_preparation_stage_for_both_contracts() {
+    for scenario in ["infra-detailed", "modern-infra-detailed"] {
+        let (temp, config) = minimal_config();
+        write_pipeline(&config, true, &["v8.prepare", "v8.test.yaxunit"]);
+        let runner = fake_runner(&temp, scenario);
+        Command::cargo_bin("v8-ci").unwrap().env("V8_CI_RUNNER", &runner)
+            .args(["--config", config.to_str().unwrap(), "run"]).assert().code(3);
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(single_run_root(&temp).join("run.json")).unwrap()).unwrap();
+        let message = record["attempt_history"]["v8.prepare"][0]["reason"]["message"].as_str().unwrap();
+        assert!(message.contains("tools.va.epf_path is required"), "{scenario}: {message}");
+        assert!(record["errors"].as_array().unwrap().iter().any(|error|
+            error["step"] == "v8.prepare" && error["message"].as_str().unwrap().contains("tools.va.epf_path is required")));
+    }
+}
+
+#[test]
 fn run_without_name_requires_an_existing_default() {
     let (temp, config) = minimal_config();
     write_pipeline(&config, false, &["v8.prepare"]);
@@ -2076,6 +2093,15 @@ fn legacy_server_syntax_retry_releases_previous_consumer_lease() {
 
 #[test]
 fn public_run_composes_server_provider_with_rac_and_designer_ports() {
+    run_server_provider(false);
+}
+
+#[test]
+fn public_expanded_run_uses_profile_server_assignments() {
+    run_server_provider(true);
+}
+
+fn run_server_provider(expanded: bool) {
     let (temp, config) = minimal_config();
     let runner = fake_runner(&temp, "success");
     let server_tool = fake_server_tool(&temp);
@@ -2088,6 +2114,14 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
         ),
     )
     .unwrap();
+    if expanded {
+        let mut yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&config).unwrap()).unwrap();
+        yaml["version"] = 2.into();
+        yaml["pipelines"]["ci"] = serde_yaml::from_str(
+            "steps:\n  - {id: prep, step: v8.prepare}\n  - {id: unit, step: v8.test.yaxunit, needs: [prep]}\n  - {id: finish, step: v8.cleanup}",
+        ).unwrap();
+        fs::write(&config, serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    }
     let registry = temp.path().join("registry");
     fs::create_dir(&registry).unwrap();
     let policy = temp.path().join("policy.yaml");
@@ -2109,7 +2143,7 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
     .unwrap();
     Command::cargo_bin("v8-ci")
         .unwrap()
-        .env("V8_CI_RUNNER", runner)
+        .env("V8_CI_RUNNER", &runner)
         .env("V8_CI_RAC", &server_tool)
         .env("V8_CI_DESIGNER", &server_tool)
         .env("IB_PASSWORD", "infobase-secret")
@@ -2165,20 +2199,68 @@ fn public_run_composes_server_provider_with_rac_and_designer_ports() {
             .lines()
             .any(|call| call.contains("/RestoreIB") && !call.contains("/N"))
     );
-    let permission_code = trace
-        .lines()
-        .find(|call| call.contains("--sessions-deny=on"))
-        .and_then(|call| {
-            call.split_whitespace()
-                .find_map(|arg| arg.strip_prefix("--permission-code="))
-        })
-        .expect("RAC session barrier permission code");
-    assert!(
-        trace
-            .lines()
-            .filter(|call| call.contains("DESIGNER"))
-            .all(|call| call.contains(&format!("/UC {permission_code}")))
-    );
+    let permission_codes = trace.lines()
+        .filter(|call| call.contains("--sessions-deny=on"))
+        .filter_map(|call| call.split_whitespace().find_map(|arg| arg.strip_prefix("--permission-code=")))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!permission_codes.is_empty());
+    assert!(trace.lines().filter(|call| call.contains("DESIGNER")).all(|call| {
+        permission_codes.iter().any(|code| call.contains(&format!("/UC {code}")))
+    }));
+    if expanded {
+        assert!(trace.contains("DESIGNER /S 192.0.2.10\\ci_yaxunit"));
+        let run: serde_json::Value = serde_json::from_slice(
+            &fs::read(single_run_root(&temp).join("run.json")).unwrap(),
+        ).unwrap();
+        assert!(run["test_statistics"]["unit"].is_object());
+    }
+    if expanded {
+        for directory in ["state", "exports", "tools", "durable-locks"] {
+            fs::create_dir(temp.path().join(directory)).unwrap();
+        }
+        let binary = temp.path().join("tools").join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
+        fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
+        let text = fs::read_to_string(&policy).unwrap();
+        fs::write(&policy, format!("{text}continuation:\n  managed_state_roots: {{default: state}}\n  ci_export_roots: [exports]\n  durable_lock_root: durable-locks\n  runner_instance_id: test-runner\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: [tools]\n")).unwrap();
+        let context = temp.path().join("context.json");
+        fs::write(&context, r#"{"provider":"gitlab","project":"https://gitlab.example/group/project","pipeline_id":"42","commit_sha":"0123456789abcdef","ref_name":"main","ref_kind":"branch"}"#).unwrap();
+        let export = temp.path().join("exports/first");
+        let managed = Command::new(&binary)
+            .current_dir(temp.path())
+            .env("V8_CI_RUNNER", &runner)
+            .env("V8_CI_RAC", &server_tool)
+            .env("V8_CI_DESIGNER", &server_tool)
+            .env("IB_PASSWORD", "infobase-secret")
+            .env("PG_PASSWORD", "secret")
+            .env("CLUSTER_PASSWORD", "cluster-secret")
+            .arg("--config").arg(&config)
+            .arg("--policy").arg(&policy)
+            .args(["run", "ci", "--through", "unit", "--context"])
+            .arg(&context).arg("--handoff-out").arg(&export)
+            .output().unwrap();
+        let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(run).unwrap()).unwrap();
+        assert!(managed.status.success(), "{} {:?}", String::from_utf8_lossy(&managed.stderr), record["attempt_history"]);
+        assert!(export.is_dir());
+        Command::new(&binary)
+            .current_dir(temp.path())
+            .env("V8_CI_RUNNER", &runner)
+            .env("V8_CI_RAC", &server_tool)
+            .env("V8_CI_DESIGNER", &server_tool)
+            .env("IB_PASSWORD", "infobase-secret")
+            .env("PG_PASSWORD", "secret")
+            .env("CLUSTER_PASSWORD", "cluster-secret")
+            .arg("--policy").arg(&policy)
+            .args(["continue", "--handoff"]).arg(&export)
+            .arg("--context").arg(&context)
+            .args(["--through", "v8.cleanup"])
+            .assert().success();
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(find_file_option(&temp.path().join("state"), "run.json").unwrap()).unwrap(),
+        ).unwrap();
+        assert_eq!(record["states"]["unit"]["state"], "succeeded");
+        assert!(record["test_statistics"]["unit"].is_object());
+    }
     let run_record = fs::read_to_string(single_run_root(&temp).join("run.json")).unwrap();
     assert!(!run_record.contains("cluster-secret"));
     assert!(!run_record.contains("infobase-secret"));

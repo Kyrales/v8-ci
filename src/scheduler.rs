@@ -1462,11 +1462,15 @@ fn outcome_state(outcome: &StepExecutionOutcome) -> StepState {
 }
 
 pub(crate) fn va_block_failure(store: &RunStore) -> StepExecutionOutcome {
+    va_block_failure_for(store, None)
+}
+
+fn va_block_failure_for(store: &RunStore, members: Option<&[StepId]>) -> StepExecutionOutcome {
     let sources = store
         .state_snapshot()
         .into_iter()
         .filter(|(id, state)| {
-            id.as_str().starts_with("v8.test.va.")
+            members.map_or_else(|| id.as_str().starts_with("v8.test.va."), |members| members.contains(id))
                 && matches!(state, StepState::InfraFailed | StepState::TestFailed)
         })
         .map(|(id, state)| {

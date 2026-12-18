@@ -43,6 +43,7 @@ public partial class MainWindow : Window
         Model.Error = catalog.LoadDiagnostic ?? Model.Operations.Diagnostic;
         InitializeComponent();
         DataContext = model;
+        Model.PropertyChanged += RememberProjectSelection;
         Model.ResolveDirty = (documents, _) => Task.FromResult(ChooseDirtyAction(documents));
         Model.ConfirmPlaintext = paths => Task.FromResult(MessageBox.Show(OwnedWindows.OfType<Window>().FirstOrDefault(window => window.IsActive) ?? this,
             "Значения, включая пароли, будут сохранены открытым текстом:\n\n" + string.Join("\n", paths),
@@ -59,7 +60,25 @@ public partial class MainWindow : Window
             await Model.RefreshOperationsAsync(CancellationToken.None);
             operationTimer.Start();
         };
-        Closed += (_, _) => { operationTimer.Stop(); Model.DisposeOperations(); };
+        Closed += (_, _) =>
+        {
+            Model.PropertyChanged -= RememberProjectSelection;
+            operationTimer.Stop();
+            Model.DisposeOperations();
+        };
+    }
+
+    private void RememberProjectSelection(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName == nameof(Model.SelectedProject) && Model.SelectedProject is { } project)
+            RememberProjectSelection(project);
+    }
+
+    private void RememberProjectSelection(ProjectIdentity project)
+    {
+        try { catalog.RememberSelection(project); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { Model.Error = "Не удалось сохранить порядок недавних проектов."; }
     }
 
     private async void ChooseProject(object sender, RoutedEventArgs e)
@@ -67,10 +86,17 @@ public partial class MainWindow : Window
         var picker = new OpenFolderDialog { Title = "Локальный репозиторий", Multiselect = false };
         if (Model.SelectedProject is { } current) picker.InitialDirectory = current.RepositoryPath;
         if (picker.ShowDialog(this) != true) return;
-        try { await Model.SelectProjectAsync(catalog.Open(picker.FolderName), CancellationToken.None); }
+        try
+        {
+            var project = catalog.Open(picker.FolderName);
+            if (await Model.SelectProjectAsync(project, CancellationToken.None)) RememberProjectSelection(project);
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { Model.Error = "Не удалось открыть проект."; }
     }
+
+    private async void RefreshProject(object sender, RoutedEventArgs e) =>
+        await Model.RefreshProjectAsync(CancellationToken.None);
 
     private void ForgetProject(object sender, RoutedEventArgs e)
     {
@@ -120,21 +146,13 @@ public partial class MainWindow : Window
 
     private bool ReviewChanges(DocumentSet documents)
     {
+        documents.PrepareSchemaVersionForSave();
         var proposals = documents.Documents.Where(d => d.NeedsDiffApproval).Select(d => (Document: d, Hash: d.DraftHash, Text: d.Draft)).ToArray();
         foreach (var proposal in proposals)
         {
-            var grid = new Grid { Margin = new Thickness(16) };
-            grid.RowDefinitions.Add(new RowDefinition()); grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition()); grid.ColumnDefinitions.Add(new ColumnDefinition());
-            var before = new TextBox { Text = proposal.Document.ReviewText(proposal.Document.OriginalText), IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
-            var after = new TextBox { Text = proposal.Document.ReviewText(proposal.Text), IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
-            grid.Children.Add(before); Grid.SetColumn(after, 1); grid.Children.Add(after);
-            var confirm = new Button { Content = "Применить замену", Margin = new Thickness(0, 12, 0, 0), Padding = new Thickness(12, 8, 12, 8) };
-            Grid.SetRow(confirm, 1); Grid.SetColumnSpan(confirm, 2); grid.Children.Add(confirm);
-            var dialog = new Window { Owner = this, Title = "Исходный файл → черновик · " + proposal.Document.Path, Width = 900, Height = 600,
-                Content = grid, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-            confirm.Click += (_, _) => dialog.DialogResult = true;
-            if (dialog.ShowDialog() != true) return false;
+            var tabs = UnifiedDiffView.CreateRewriteTabs(proposal.Document, proposal.Text);
+            if (!UnifiedDiffView.Show(this, "Исходный файл → черновик · " + proposal.Document.Path,
+                    tabs, "Применить замену")) return false;
         }
         if (proposals.Any(p => p.Document.DraftHash != p.Hash)) { Model.Error = "Черновик изменился после просмотра различий."; return false; }
         foreach (var proposal in proposals) documents.ApproveRewrite(proposal.Document.Path, proposal.Hash);
@@ -150,28 +168,8 @@ public partial class MainWindow : Window
     private void PreviewChanges(object sender, RoutedEventArgs e)
     {
         if (!Model.CanReviewSave || Model.Documents is not { } documents) return;
-        var tabs = new TabControl();
-        foreach (var document in documents.Documents.Where(d => d.IsDirty))
-        {
-            var grid = new Grid { Margin = new Thickness(8) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition());
-            grid.ColumnDefinitions.Add(new ColumnDefinition());
-            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            grid.RowDefinitions.Add(new RowDefinition());
-            for (var column = 0; column < 2; column++)
-            {
-                var heading = new TextBlock { Text = column == 0 ? "Было" : "Стало", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) };
-                var text = new TextBox { Text = document.ReviewText(column == 0 ? document.OriginalText : document.Draft), IsReadOnly = true,
-                    AcceptsReturn = true, FontFamily = new System.Windows.Media.FontFamily("Consolas"), VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                    HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, column == 0 ? 8 : 0, 0) };
-                Grid.SetColumn(heading, column); grid.Children.Add(heading);
-                Grid.SetColumn(text, column); Grid.SetRow(text, 1); grid.Children.Add(text);
-            }
-            tabs.Items.Add(new TabItem { Header = Path.GetFileName(document.Path), ToolTip = document.Path, Content = grid });
-        }
-        new Window { Owner = this, Title = "Несохранённые изменения · Было → Стало", Width = 1050, Height = 650,
-            MinWidth = 650, MinHeight = 400, Content = tabs, Background = Background, Foreground = Foreground,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
+        var tabs = UnifiedDiffView.CreateTabs(documents.Documents.Where(document => document.IsDirty), Model.EnvironmentSettings?.AffectedProfileChanges);
+        UnifiedDiffView.Show(this, "Несохранённые изменения", tabs);
     }
     private async void SaveDocuments(object sender, RoutedEventArgs e)
     {
@@ -235,11 +233,12 @@ public partial class MainWindow : Window
     private void OpenSourceEditor(object sender, RoutedEventArgs args)
     {
         if (Model.Documents is not { } documents) return;
-        new SourceEditorWindow(documents, async () =>
+        var editor = new SourceEditorWindow(documents, async () =>
         {
             if (!ReviewChanges(documents)) return false;
             return await Model.SaveDocumentsAsync(CancellationToken.None);
-        }, document => { Model.SelectedDocument = document; CompareExternal(this, new RoutedEventArgs()); }) { Owner = this, Resources = Resources }.ShowDialog();
+        }, (owner, document) => CompareExternalAsync(owner, documents, document)) { Owner = this, Resources = Resources };
+        editor.ShowDialog();
     }
     private void DockerEnvironment(object? sender, EventArgs args) => OpenEnvironment(sender ?? this, new RoutedEventArgs());
 
@@ -255,28 +254,14 @@ public partial class MainWindow : Window
         await Model.RestoreDocumentsAsync(CancellationToken.None);
     }
 
-    private async void CompareExternal(object sender, RoutedEventArgs e)
+    private async Task CompareExternalAsync(Window owner, DocumentSet documents, ConfigurationDocument document)
     {
-        if (Model.IsBusy || Model.Documents is not { } documents || Model.SelectedDocument is not { } document) return;
+        if (Model.IsBusy || Model.Documents != documents) return;
         try
         {
             var comparison = await documents.ReadExternalComparisonAsync(document.Path, CancellationToken.None);
-            var grid = new Grid { Margin = new Thickness(16) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition()); grid.ColumnDefinitions.Add(new ColumnDefinition());
-            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            grid.RowDefinitions.Add(new RowDefinition()); grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            var leftLabel = new TextBlock { Text = "Файл на диске", Margin = new Thickness(0, 0, 0, 10) };
-            var rightLabel = new TextBlock { Text = "Черновик", Margin = new Thickness(0, 0, 0, 10) };
-            grid.Children.Add(leftLabel); grid.Children.Add(rightLabel); Grid.SetColumn(rightLabel, 1);
-            var before = new TextBox { Text = comparison.DiskText, IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
-            var after = new TextBox { Text = comparison.DraftText, IsReadOnly = true, AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
-            Grid.SetRow(before, 1); Grid.SetRow(after, 1); Grid.SetColumn(after, 1); grid.Children.Add(before); grid.Children.Add(after);
-            var confirm = new Button { Content = "Оставить черновик для сохранения", Margin = new Thickness(0, 12, 0, 0), Padding = new Thickness(12, 8, 12, 8) };
-            Grid.SetRow(confirm, 2); Grid.SetColumnSpan(confirm, 2); grid.Children.Add(confirm);
-            var dialog = new Window { Owner = this, Title = "Сравнение · " + document.Path, Width = 900, Height = 600,
-                Content = grid, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-            confirm.Click += (_, _) => dialog.DialogResult = true;
-            if (dialog.ShowDialog() != true) return;
+            if (!owner.IsVisible || Model.Documents != documents) return;
+            if (!UnifiedDiffView.Show(owner, "Сравнение с файлом", UnifiedDiffView.CreateTabs(comparison), "Оставить черновик для сохранения")) return;
             if (!await documents.AcceptExternalBaseAsync(comparison, CancellationToken.None))
                 Model.Error = "Файл или черновик изменился. Откройте сравнение повторно.";
             else Model.Error = null;

@@ -24,7 +24,7 @@ public static class FieldLabels
         "close_epf" => "Обработка завершения обновления", "use_hw_licenses" => "Аппаратные лицензии", "after" => "Команды после подготовки",
         "cluster_host" => "Адрес кластера", "ras_port" => "Порт RAS", "dbms" => "СУБД", "kind" => "Вид",
         "cluster_auth" => "Доступ к кластеру", "databases" => "Базы этапов", "locks" => "Блокировки", "mode" => "Режим",
-        "root" => "Каталог", "cleanup" => "Очистка", "enabled" => "Включено", "report" => "Отчёты", "publish" => "Публикация",
+        "root" => "Каталог", "cleanup" => "Очистка", "enabled" => "Включено", "report" => "Отчеты Allure", "publish" => "Публикация",
         "release" => "Релизы", "notify" => "Уведомления", "send" => "Отправка", "title" => "Заголовок",
         "locale" => "Язык", "timezone" => "Часовой пояс", "service_url" => "Адрес сервиса", "api_url" => "Адрес API",
         "project_id" => "ID проекта", "chat_id" => "ID чата", "token" => "Токен · переменная env", "registry_token" => "Токен реестра · переменная env",

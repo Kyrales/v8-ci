@@ -80,6 +80,7 @@ pub struct RunnerClient<'executor, 'context, 'store> {
     resources_quiescent: bool,
     confirmed_empty_selection: bool,
     syntax_report: Option<SyntaxReport>,
+    failure_message: Option<String>,
     log: Option<crate::process::ProcessLogContext>,
 }
 
@@ -106,6 +107,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             resources_quiescent: true,
             confirmed_empty_selection: false,
             syntax_report: None,
+            failure_message: None,
             log: None,
         }
     }
@@ -120,6 +122,10 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
 
     pub(crate) fn resources_quiescent(&self) -> bool {
         self.resources_quiescent
+    }
+
+    pub(crate) fn failure_message(&self) -> Option<&str> {
+        self.failure_message.as_deref()
     }
 
     pub(crate) fn register_temporary_file_database(
@@ -295,8 +301,13 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
     ) -> Result<CommandOutcome, RunnerClientError> {
         let mut argv: Vec<_> = command.argv().iter().map(OsString::from).collect();
         argv.extend_from_slice(args);
-        self.invoke_exact(step, config, command, &argv, None, cancellation)
-            .await
+        let outcome = self.invoke_exact(step, config, command, &argv, None, cancellation).await?;
+        if outcome == CommandOutcome::InfraFailed
+            && let Some(message) = &self.failure_message
+        {
+            return Err(RunnerClientError::ReportedFailure(message.clone()));
+        }
+        Ok(outcome)
     }
 
     async fn invoke(
@@ -332,6 +343,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             self.store
                 .with(|store| store.note_va_container(step, &container))?;
         }
+        self.failure_message = None;
         let diagnostic_step = step.to_owned();
         self.publish_effective_connection(&diagnostic_step, config.path())?;
         let mapped_config = self.executor.map_path(config.path())?;
@@ -506,13 +518,16 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                                         "v8-runner reported test failures",
                                     )
                                 })?,
-                                CommandOutcome::InfraFailed => self.store.with(|store| {
+                                CommandOutcome::InfraFailed => {
+                                    self.failure_message = runner_failure_message(&output.stdout.text, &self.redactions);
+                                    self.store.with(|store| {
                                     store.record_attempt_error(
                                         &diagnostic_step,
                                         "runner.infra-failed",
-                                        "v8-runner reported an infrastructure failure",
+                                        self.failure_message.as_deref().unwrap_or("v8-runner reported an infrastructure failure"),
                                     )
-                                })?,
+                                    })?;
+                                }
                                 CommandOutcome::Cancelled => self.store.with(|store| {
                                     store.record_attempt_error(
                                         &diagnostic_step,
@@ -1148,8 +1163,28 @@ fn external_windows_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+pub(crate) fn runner_failure_message(stdout: &str, redactions: &RedactionSet) -> Option<String> {
+    let reply: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false) {
+        return None;
+    }
+    ["/error/message", "/data/message"].into_iter()
+        .filter_map(|path| reply.pointer(path).and_then(serde_json::Value::as_str))
+        .find(|message| !message.trim().is_empty())
+        .map(|message| {
+            let message = redactions.redact(message).trim().to_owned();
+            if message.chars().count() > 4096 {
+                message.chars().take(4096).chain(['…']).collect()
+            } else {
+                message
+            }
+        })
+}
+
 #[derive(Debug, Error)]
 pub enum RunnerClientError {
+    #[error("{0}")]
+    ReportedFailure(String),
     #[error(transparent)]
     Unsupported(#[from] UnsupportedContract),
     #[error(transparent)]
@@ -1170,6 +1205,24 @@ pub enum RunnerClientError {
 
 #[cfg(test)]
 mod readability_tests {
+    #[test]
+    fn runner_failure_uses_structured_message_and_ignores_success_or_invalid_json() {
+        let failure = |stdout: &str| super::runner_failure_message(stdout, &Default::default());
+        assert_eq!(failure(r#"{"ok":false,"error":{"message":"missing tools.va.epf_path"},"data":{"message":"fallback"}}"#).as_deref(), Some("missing tools.va.epf_path"));
+        assert_eq!(failure(r#"{"ok":false,"data":{"message":"provider failed"}}"#).as_deref(), Some("provider failed"));
+        assert!(failure(r#"{"ok":true,"data":{"message":"success"}}"#).is_none());
+        assert!(failure("not json").is_none());
+        let text = serde_json::json!({"ok":false,"error":{"message":format!("private-token {}", "😀".repeat(70000))}}).to_string();
+        let secrets = crate::config::RedactionSet::from_secrets([crate::config::SecretString::new("private-token")]);
+        let short = super::runner_failure_message(&text, &secrets).unwrap();
+        assert!(!short.contains("private-token"));
+        assert!(short.encode_utf16().count() < 10000);
+        assert!(short.ends_with('…'));
+        let padded = crate::config::RedactionSet::from_secrets([crate::config::SecretString::new("token ")]);
+        let text = r#"{"ok":false,"error":{"message":"provider refused token "}}"#;
+        assert!(!super::runner_failure_message(text, &padded).unwrap().contains("token"));
+    }
+
     #[test]
     fn retained_junit_uses_only_the_current_runner_work_path() {
         use super::retained_report_path as relative;

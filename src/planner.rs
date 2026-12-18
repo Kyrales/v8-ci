@@ -7,6 +7,7 @@ use crate::domain::{
     ArtifactKind, Dependency, Plan, PlanNode, StepId, StepOrdinal, StepPayload, VaGroup,
 };
 use std::collections::BTreeSet;
+mod blocks;
 mod layout;
 mod selection;
 use layout::{Layout, LayoutNode, ShapePayload};
@@ -19,12 +20,19 @@ impl Planner {
     pub fn catalog(
         structure: &crate::config::PipelineStructure,
     ) -> Result<crate::domain::SelectionCatalog, PlannerError> {
-        let layout = Self::build_layout(
-            structure.version,
-            structure.max_parallel,
-            &structure.definition,
-            structure.va_databases.as_deref(),
-        )?;
+        let mut layout = if let Some(expanded) = &structure.expanded {
+            blocks::layout(structure.max_parallel, &structure.definition, expanded)?
+        } else {
+            Self::build_layout(
+                structure.version,
+                structure.max_parallel,
+                &structure.definition,
+                None,
+            )?
+        };
+        if let Some(databases) = &structure.databases {
+            layout.bind_databases(databases);
+        }
         Ok(layout.catalog(&structure.fingerprint_source))
     }
     pub fn build(config: &ResolvedConfig, pipeline: &str) -> Result<Plan, PlannerError> {
@@ -43,35 +51,33 @@ impl Planner {
                 }
             });
         }
+        let expanded = config.expanded_pipelines.get(pipeline);
         let pipeline = config
             .pipeline(pipeline)
             .ok_or_else(|| PlannerError::UnknownPipeline {
                 name: pipeline.to_owned(),
             })?;
-        Self::build_pipeline(config, pipeline)
+        Self::build_pipeline(config, pipeline, expanded)
     }
 
     fn build_pipeline(
         resolved: &ResolvedConfig,
         pipeline: &PipelineConfig,
+        expanded: Option<&crate::config::PipelineDefinition>,
     ) -> Result<Plan, PlannerError> {
-        let databases = match &resolved.infobase {
-            InfobaseConfig::Server(server) => Some(
-                server
-                    .databases
-                    .va_names()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>(),
-            ),
-            InfobaseConfig::File(_) => None,
+        let mut layout = if let Some(definition) = expanded {
+            blocks::layout(resolved.scheduling.max_parallel, pipeline, definition)?
+        } else {
+            Self::build_layout(
+                resolved.version,
+                resolved.scheduling.max_parallel,
+                pipeline,
+                None,
+            )?
         };
-        let layout = Self::build_layout(
-            resolved.version,
-            resolved.scheduling.max_parallel,
-            pipeline,
-            databases.as_deref(),
-        )?;
+        if let InfobaseConfig::Server(server) = &resolved.infobase {
+            layout.bind_databases(&server.databases);
+        }
         let nodes = layout
             .nodes
             .into_iter()
@@ -103,6 +109,7 @@ impl Planner {
                     .built_in_kind()
                     .and_then(|kind| publication_mode(resolved, kind));
                 let origins = node.edges.iter().map(|edge| edge.origin).collect();
+                let reference = node.database_reference;
                 PlanNode::new(
                     node.id,
                     node.ordinal,
@@ -112,6 +119,7 @@ impl Planner {
                 .with_dependency_origins(origins)
                 .with_publish_mode(publish_mode)
                 .with_extensions(extensions)
+                .with_database_reference(reference)
                 .with_group_metadata(node.pipeline_ordinal, node.va_group)
             })
             .collect();
@@ -126,7 +134,7 @@ impl Planner {
     ) -> Result<Layout, PlannerError> {
         validate_payloads(pipeline)?;
         if version == 2 {
-            validate_v2_pipeline(pipeline)?;
+            validate_v2_pipeline(pipeline, true)?;
         } else if pipeline.steps.iter().any(|step| {
             matches!(
                 step,
@@ -253,13 +261,9 @@ impl Planner {
                             .position(|value| *value == position)
                             .ok_or(PlannerError::TooManySteps)?;
                         let database = va_databases
-                            .map(|names| {
-                                names
-                                    .get(index)
-                                    .cloned()
-                                    .ok_or(PlannerError::VaDatabaseCount)
-                            })
-                            .transpose()?;
+                            .and_then(|names| names.get(index))
+                            .filter(|name| !name.is_empty())
+                            .cloned();
                         Some(VaGroup {
                             index,
                             selection: va_selection.clone(),
@@ -336,33 +340,37 @@ impl Planner {
                 }
             }
         }
-        let execs = nodes
-            .iter()
-            .filter(|node| matches!(node.payload(), ShapePayload::Exec))
-            .map(|node| (node.ordinal(), node.id().clone()))
-            .collect::<Vec<_>>();
-        for index in 0..nodes.len() {
-            if matches!(nodes[index].payload(), ShapePayload::Exec) {
-                let preceding = nodes[..index]
-                    .iter()
-                    .map(|node| node.id().clone())
-                    .collect();
-                nodes[index].add_dependency(
-                    Dependency::pipeline_terminal(preceding),
-                    DependencyOrigin::ExecBarrier,
-                );
-            } else {
-                for (ordinal, id) in &execs {
-                    if *ordinal < nodes[index].ordinal() {
-                        nodes[index].add_dependency(
-                            Dependency::pipeline_terminal(vec![id.clone()]),
-                            DependencyOrigin::ExecBarrier,
-                        );
-                    }
+        add_exec_barriers(&mut nodes);
+        Layout::try_new(nodes, pipeline.execution_mode, max_parallel)
+    }
+}
+
+fn add_exec_barriers(nodes: &mut [LayoutNode]) {
+    let execs = nodes
+        .iter()
+        .filter(|node| matches!(node.payload(), ShapePayload::Exec))
+        .map(|node| (node.ordinal(), node.id().clone()))
+        .collect::<Vec<_>>();
+    for index in 0..nodes.len() {
+        if matches!(nodes[index].payload(), ShapePayload::Exec) {
+            let preceding = nodes[..index]
+                .iter()
+                .map(|node| node.id().clone())
+                .collect();
+            nodes[index].add_dependency(
+                Dependency::pipeline_terminal(preceding),
+                DependencyOrigin::ExecBarrier,
+            );
+        } else if !matches!(nodes[index].payload(), ShapePayload::VaBarrier) {
+            for (ordinal, id) in &execs {
+                if *ordinal < nodes[index].ordinal() {
+                    nodes[index].add_dependency(
+                        Dependency::pipeline_terminal(vec![id.clone()]),
+                        DependencyOrigin::ExecBarrier,
+                    );
                 }
             }
         }
-        Layout::try_new(nodes, pipeline.execution_mode, max_parallel)
     }
 }
 
@@ -413,7 +421,7 @@ fn validate_payloads<E>(config: &PipelineConfig<E>) -> Result<(), PlannerError> 
     Ok(())
 }
 
-fn validate_v2_pipeline<E>(config: &PipelineConfig<E>) -> Result<(), PlannerError> {
+fn validate_v2_pipeline<E>(config: &PipelineConfig<E>, require_cleanup: bool) -> Result<(), PlannerError> {
     let built_ins = config
         .steps
         .iter()
@@ -470,9 +478,11 @@ fn validate_v2_pipeline<E>(config: &PipelineConfig<E>) -> Result<(), PlannerErro
         .ok_or(PlannerError::V2MissingPrepare)?;
     let cleanup = built_ins
         .iter()
-        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position))
-        .ok_or(PlannerError::V2MissingCleanup)?;
-    if cleanup != config.steps.len().saturating_sub(1) || cleanup <= prepare {
+        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position));
+    if require_cleanup && cleanup.is_none() {
+        return Err(PlannerError::V2MissingCleanup);
+    }
+    if cleanup.is_some_and(|position| position != config.steps.len().saturating_sub(1) || position <= prepare) {
         return Err(PlannerError::V2CleanupNotTerminal);
     }
     for (position, kind) in &built_ins {

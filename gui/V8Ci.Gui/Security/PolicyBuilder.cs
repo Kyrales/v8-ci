@@ -138,7 +138,7 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
         var usedSteps = new HashSet<string>(StringComparer.Ordinal);
         if (root["pipelines"] is JsonObject pipelines)
             foreach (var pipeline in pipelines)
-                if (pipeline.Value is JsonArray steps) foreach (var step in steps)
+                if ((pipeline.Value is JsonObject expanded ? expanded["steps"] : pipeline.Value) is JsonArray steps) foreach (var step in steps)
                 {
                     if (Text(step) is { } builtIn) usedSteps.Add(builtIn);
                     if (step is JsonObject cmd)
@@ -148,7 +148,9 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
                     }
                 }
         var allure = usedSteps.Contains("report.publish") ? root["report"]?["publish"]?["allure"] as JsonObject : null;
-        Fields(allure, "report.publish.allure", "service_url", "project_id"); Lock(allure?["locks"] as JsonObject, "report.publish.allure.locks");
+        Fields(allure, "report.publish.allure", "service_url", "project_id");
+        if (allure?["locks"] is JsonObject reportLocks && Text(reportLocks["root"]) != "${ALLURE_LOCK_ROOT}")
+            Lock(reportLocks, "report.publish.allure.locks");
         if (usedSteps.Contains("release.publish"))
             foreach (var provider in new[] { "gitflic", "gitlab" })
                 Fields(root["release"]?["publish"]?[provider] as JsonObject, "release.publish." + provider, "api_url", "project", "token", "registry_token");

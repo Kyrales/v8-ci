@@ -38,10 +38,15 @@ public sealed class PipelineGraphView : UserControl
     public IEnumerable<PlannedStage>? Plan { get => (IEnumerable<PlannedStage>?)GetValue(PlanProperty); set => SetValue(PlanProperty, value); }
     public IEnumerable<StageNode>? Stages { get => (IEnumerable<StageNode>?)GetValue(StagesProperty); set => SetValue(StagesProperty, value); }
     public event EventHandler<PipelineStageSelectedEventArgs>? StageSelected;
+    public event EventHandler<RunTestDetailEventArgs>? FailureRequested;
+    private readonly HashSet<string> expandedBarriers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Button> failureLinks = new(StringComparer.Ordinal);
     public string? SelectedStageId { get; private set; }
     public bool ExpandedVa { get; private set; }
+    private const double CardHeight = 74, RowPitch = 99;
     private readonly Canvas canvas = new();
-    private readonly ScrollViewer scroll;
+    private readonly GraphViewport viewport = new(minimumHeight: 350);
+    private readonly Dictionary<string, Point> positions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Button> buttons = new(StringComparer.Ordinal);
     private PipelineGraphModel model = new([], []);
     private string signature = "";
@@ -50,15 +55,30 @@ public sealed class PipelineGraphView : UserControl
     private readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     public PipelineGraphView()
     {
-        scroll = new() { Content = canvas, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 520 };
-        Content = new Border { Child = scroll, CornerRadius = new(8), BorderThickness = new(1), Padding = new(4) };
-        ((Border)Content).SetResourceReference(Border.BackgroundProperty, "RaisedBrush");
+        Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/PipelineIcons.xaml", UriKind.Relative) });
+        viewport.Show(canvas);
+        Content = new Border { Child = viewport, CornerRadius = new(8), BorderThickness = new(1), Padding = new(4) };
+        ((Border)Content).Background = RunAppearance.GridBackground();
         ((Border)Content).SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
         AutomationProperties.SetName(this, "Граф этапов конвейера");
         clock.Tick += (_, _) => UpdateStates();
         Unloaded += (_, _) => { clock.Stop(); Unsubscribe(); };
         Loaded += (_, _) => { Refresh(); clock.Start(); };
     }
+
+    internal void FillAbove(FrameworkElement footer)
+    {
+        viewport.ContentBelow = footer;
+        viewport.EnlargeOnWideViewport = true;
+    }
+
+    internal void CollapseGroups()
+    {
+        if (expandedBarriers.Count == 0) return;
+        expandedBarriers.Clear();
+        Refresh();
+    }
+
     private static void InputsChanged(DependencyObject source, DependencyPropertyChangedEventArgs args) => ((PipelineGraphView)source).Refresh();
     private void Unsubscribe()
     {
@@ -83,12 +103,14 @@ public sealed class PipelineGraphView : UserControl
         { collection.CollectionChanged += CollectionChanged; collections.Add(collection); }
         foreach (var stage in Stages ?? []) { stage.PropertyChanged += StateChanged; watched.Add(stage); }
         var plan = Plan?.ToArray() ?? [];
+        expandedBarriers.IntersectWith(plan.Where(stage => stage.IsVaBarrier).Select(stage => stage.Id));
+        ExpandedVa = expandedBarriers.Count > 0;
         Visibility = plan.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-        var next = System.Text.Json.JsonSerializer.Serialize(new { ExpandedVa, Selecting = Selection is not null, Plan = plan.Select(s => new { s.Id, s.Name, s.Order, s.PredecessorIds, s.VaGroupIndex, s.IsVaBarrier }) });
+        var next = System.Text.Json.JsonSerializer.Serialize(new { Expanded = expandedBarriers.Order().ToArray(), Selecting = Selection is not null, Plan = plan.Select(s => new { s.Id, s.Name, s.Order, s.PredecessorIds, s.VaGroupIndex, s.IsVaBarrier, s.Kind }) });
         if (signature != next)
         {
             signature = next;
-            try { model = PipelineGraphLayout.Build(plan, ExpandedVa); }
+            try { model = PipelineGraphLayout.Build(plan, expandedBarriers); }
             catch (ArgumentException) { canvas.Children.Clear(); canvas.Children.Add(new TextBlock { Text = "Не удалось отобразить граф зависимостей." }); return; }
             Draw();
         }
@@ -97,51 +119,144 @@ public sealed class PipelineGraphView : UserControl
     private void Draw()
     {
         var focused = IsKeyboardFocusWithin;
-        canvas.Children.Clear(); buttons.Clear(); checks.Clear();
-        const double width = 184, height = 112, dx = 230, dy = 140;
-        canvas.Width = model.Nodes.Select(n => n.Layer * dx + width + 32).DefaultIfEmpty(0).Max();
-        canvas.Height = model.Nodes.Select(n => n.Row * dy + height + 32).DefaultIfEmpty(0).Max();
+        canvas.Children.Clear(); buttons.Clear(); checks.Clear(); failureLinks.Clear();
+        var planned = Plan?.ToArray() ?? [];
+        positions.Clear();
+        double CardWidth(PipelineGraphNode node) => node.Layer == 1 ||
+            planned.Any(stage => stage.Id == node.Id && StageKind(stage) == "v8.syntax") ? 226 : 177;
+        var left = 15d;
+        var lastRow = model.Nodes.Select(node => node.Row).DefaultIfEmpty(0).Max();
+        foreach (var column in model.Nodes.GroupBy(node => node.Layer).OrderBy(column => column.Key))
+        {
+            foreach (var node in column)
+            {
+                var parents = model.Edges.Where(edge => edge.TargetId == node.Id)
+                    .Select(edge => model.Nodes.Single(source => source.Id == edge.SourceId)).ToArray();
+                var row = node.Row;
+                if (column.Count() == 1 && parents.Length > 0)
+                    row = (int)Math.Round(parents.Average(parent => (positions[parent.Id].Y - 16) / RowPitch));
+                if (column.Key == 0 && node.Id != "v8.prepare" && model.Edges.Any(edge =>
+                    edge.SourceId == node.Id && model.Nodes.Any(target => target.Id == edge.TargetId && target.Layer > 1)))
+                    row = ++lastRow;
+                positions.Add(node.Id, new Point(left, row * RowPitch + 16));
+            }
+            left += column.Max(CardWidth) + 35;
+        }
+        canvas.Width = Math.Max(0, left - 20);
+        canvas.Height = model.Nodes.Select(node => positions[node.Id].Y + CardHeight + 16 +
+            (planned.Any(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id)) ? 20 : 0)).DefaultIfEmpty(0).Max();
+        viewport.UpdateGraphSize(ExpandedVa);
         foreach (var edge in model.Edges)
         {
-            var source = model.Nodes.Single(n => n.Id == edge.SourceId); var target = model.Nodes.Single(n => n.Id == edge.TargetId);
-            var start = new Point(source.Layer * dx + width + 16, source.Row * dy + height / 2 + 16);
-            var end = new Point(target.Layer * dx + 16, target.Row * dy + height / 2 + 16);
-            var middle = (start.X + end.X) / 2;
+            var source = positions[edge.SourceId]; var target = positions[edge.TargetId];
+            var sourceNode = model.Nodes.Single(node => node.Id == edge.SourceId);
+            var start = new Point(source.X + CardWidth(sourceNode), source.Y + CardHeight / 2);
+            var end = new Point(target.X, target.Y + CardHeight / 2);
+            var bend = end.X - 17;
             var figure = new PathFigure { StartPoint = start };
-            figure.Segments.Add(new BezierSegment(new(middle, start.Y), new(middle, end.Y), end, true));
-            var path = new System.Windows.Shapes.Path { Data = new PathGeometry([figure]), StrokeThickness = 1.5, IsHitTestVisible = false };
-            path.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "MutedBrush");
-            canvas.Children.Add(path);
+            var radius = Math.Min(8, Math.Abs(end.Y - start.Y) / 2);
+            var direction = Math.Sign(end.Y - start.Y);
+            if (radius > 0)
+            {
+                figure.Segments.Add(new LineSegment(new(bend - radius, start.Y), true));
+                figure.Segments.Add(new QuadraticBezierSegment(new(bend, start.Y), new(bend, start.Y + direction * radius), true));
+                figure.Segments.Add(new LineSegment(new(bend, end.Y - direction * radius), true));
+                figure.Segments.Add(new QuadraticBezierSegment(new(bend, end.Y), new(bend + radius, end.Y), true));
+            }
+            figure.Segments.Add(new LineSegment(end, true));
+            canvas.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = new PathGeometry([figure]), StrokeThickness = 1.5, Stroke = RunAppearance.Brush("#62839A"),
+                IsHitTestVisible = false,
+            });
         }
         foreach (var node in model.Nodes)
         {
-            var button = new Button { Width = width, Height = height, Padding = new(10), HorizontalContentAlignment = HorizontalAlignment.Stretch, Tag = node.Id };
-            button.Click += (_, _) => SelectStage(node.Id);
-            Canvas.SetLeft(button, node.Layer * dx + 16); Canvas.SetTop(button, node.Row * dy + 16);
-            buttons[node.Id] = button; canvas.Children.Add(button);
-            if (Selection is not null && node.Id != "v8.test.va.barrier")
+            var point = positions[node.Id];
+            var barrier = planned.FirstOrDefault(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id));
+            var kind = barrier is not null ? node.SourceIds.Count > 1 ? "v8.test.va" : "va-end"
+                : planned.FirstOrDefault(stage => stage.Id == node.Id) is { } stage ? StageKind(stage) : node.Id;
+            var button = new Button { Width = CardWidth(node), Height = CardHeight, Padding = new(7, 5, 5, 3), VerticalContentAlignment = VerticalAlignment.Top, HorizontalContentAlignment = HorizontalAlignment.Stretch, Tag = node.Id };
+            var content = new StackPanel();
+            var name = new TextBlock { Text = node.Name, FontSize = 12, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, MaxHeight = 32 };
+            var details = new TextBlock { FontSize = 10.5, Margin = new(0, 3, 0, 0), TextWrapping = TextWrapping.Wrap };
+            name.SizeChanged += (_, _) =>
             {
-                var check = new CheckBox { Tag = node.Id, IsThreeState = node.Id == "v8.test.va" && node.SourceIds.Count > 1, Width = 20, Height = 24, VerticalContentAlignment = VerticalAlignment.Top };
+                if (failureLinks.TryGetValue(node.Id, out var link))
+                    Canvas.SetTop(link, point.Y + button.Padding.Top + name.ActualHeight + 4);
+            };
+            content.Children.Add(name); content.Children.Add(details);
+            var card = new DockPanel();
+            if (Selection is null) card.Children.Add(RunAppearance.Icon(this, kind));
+            else content.Margin = new Thickness(22, 0, 0, 0);
+            card.Children.Add(content);
+            button.Content = card;
+            button.Click += (_, _) => SelectStage(node.Id);
+            Canvas.SetLeft(button, point.X); Canvas.SetTop(button, point.Y);
+            buttons[node.Id] = button; canvas.Children.Add(button);
+            var aggregate = node.SourceIds.Count > 1;
+            var technical = (Plan ?? []).Any(stage => stage.Id == node.Id && stage.IsVaBarrier);
+            if (Selection is not null && (!technical || aggregate))
+            {
+                var check = new CheckBox { Tag = node.Id, IsThreeState = aggregate, Width = 20, Height = 24, VerticalContentAlignment = VerticalAlignment.Top };
                 AutomationProperties.SetName(check, "Выполнить: " + node.Name);
                 check.Click += (_, args) => {
                     args.Handled = true;
                     if (updatingChecks || !SelectionEditable || Selection is not { } selection) return;
-                    if (node.Id == "v8.test.va" && node.SourceIds.Count > 1) selection.SetVaChecked(node.Id, selection.GetVaSelection(node.Id) != true);
+                    if (node.SourceIds.Count > 1) selection.SetVaChecked(node.Id, selection.GetVaSelection(node.Id) != true);
                     else selection.SetChecked(node.Id, check.IsChecked == true);
                 };
-                checks[node.Id] = check; Canvas.SetLeft(check, node.Layer * dx + 26); Canvas.SetTop(check, node.Row * dy + 28); canvas.Children.Add(check);
+                checks[node.Id] = check; Canvas.SetLeft(check, point.X + 8); Canvas.SetTop(check, point.Y + 12); canvas.Children.Add(check);
             }
-            if (node.SourceIds.Count > 1 || ExpandedVa && node.Id == "v8.test.va.barrier")
+            if (barrier is not null)
             {
-                var expand = new Button { Content = ExpandedVa ? "Свернуть группы" : "Показать группы", FontSize = 11, Padding = new(2), Height = 24, Width = width, Tag = "toggle-va" };
+                var expanded = expandedBarriers.Contains(barrier.Id);
+                var expand = new Button { Content = expanded ? "Свернуть группы" : "Показать группы", FontSize = 11, Padding = new(2), Height = 22, Width = CardWidth(node), Background = RunAppearance.Header, Tag = "toggle-va" };
                 AutomationProperties.SetName(expand, "Группы Vanessa Automation");
-                expand.Click += (_, _) => { ExpandedVa = !ExpandedVa; Refresh(); };
-                Canvas.SetLeft(expand, node.Layer * dx + 16); Canvas.SetTop(expand, node.Row * dy + height - 8);
+                AutomationProperties.SetAutomationId(expand, "groups-" + barrier.Id);
+                expand.Click += (_, _) =>
+                {
+                    var restoreFocus = expand.IsKeyboardFocused;
+                    if (!expandedBarriers.Add(barrier.Id)) expandedBarriers.Remove(barrier.Id);
+                    else if (!ExpandedVa) viewport.PreserveScaleOnExpansion();
+                    ExpandedVa = expandedBarriers.Count > 0;
+                    Refresh();
+                    if (restoreFocus)
+                        canvas.Children.OfType<Button>().FirstOrDefault(candidate =>
+                            AutomationProperties.GetAutomationId(candidate) == "groups-" + barrier.Id)?.Focus();
+                };
+                Canvas.SetLeft(expand, point.X); Canvas.SetTop(expand, point.Y + CardHeight - 2);
                 canvas.Children.Add(expand);
             }
+
         }
         if (focused && SelectedStageId is { } selected) buttons.Values.FirstOrDefault(b => model.Nodes.Single(n => n.Id == (string)b.Tag).SourceIds.Contains(selected))?.Focus();
     }
+    private static string StageKind(PlannedStage stage) => stage.Kind ??
+        (stage.VaGroupIndex is not null ? "v8.test.va" : stage.Id);
+
+    private Button CreateFailureLink(PipelineGraphNode node)
+    {
+        var failure = new Button
+        {
+            Content = new TextBlock { Text = "Ошибка инфраструктуры", TextDecorations = TextDecorations.Underline },
+            Padding = new(0), BorderThickness = new(0), Background = Brushes.Transparent, FontSize = 10.5, MinHeight = 16,
+        };
+        failure.Foreground = RunAppearance.Amber;
+        failure.Template = new ControlTemplate(typeof(Button)) { VisualTree = new FrameworkElementFactory(typeof(ContentPresenter)) };
+        failure.Click += (_, args) =>
+        {
+            args.Handled = true;
+            var sourceIds = node.SourceIds.Concat((Plan ?? [])
+                .Where(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id))
+                .SelectMany(stage => stage.PredecessorIds)).ToHashSet(StringComparer.Ordinal);
+            var source = (Stages ?? []).FirstOrDefault(stage => stage.State == "infra-failed" && sourceIds.Contains(stage.Id));
+            if (source is not null) FailureRequested?.Invoke(this, new(source.SourceId, "infrastructure"));
+        };
+        Canvas.SetLeft(failure, positions[node.Id].X + (Selection is null ? 42 : 29));
+        return failure;
+    }
+
     public void SelectStage(string id)
     {
         var node = model.Nodes.FirstOrDefault(n => n.Id == id || n.SourceIds.Contains(id));
@@ -158,28 +273,48 @@ public sealed class PipelineGraphView : UserControl
         {
             if (!buttons.TryGetValue(node.Id, out var button)) continue;
             var selectedIds = SelectedStageIds ?? Selection?.SelectedIds;
-            var observed = stages.Where(s => node.SourceIds.Contains(s.Id) && (selectedIds is null || selectedIds.Contains(s.Id) || s.Id == "v8.test.va.barrier" && selectedIds.Any(id => id.StartsWith("v8.test.va.", StringComparison.Ordinal)))).ToArray();
-            var state = PipelineGraphLayout.AggregateState(node, observed, selectedIds);
+            var observed = stages.Where(s => node.SourceIds.Contains(s.Id) && (selectedIds is null || selectedIds.Contains(s.Id) || (Plan ?? []).Any(plan => plan.Id == s.Id && plan.IsVaBarrier && plan.PredecessorIds.Any(selectedIds.Contains)))).ToArray();
+            var expected = selectedIds is null ? null : selectedIds.Concat((Plan ?? [])
+                .Where(plan => plan.IsVaBarrier && plan.PredecessorIds.Any(selectedIds.Contains)).Select(plan => plan.Id)).Distinct().ToArray();
+            var state = PipelineGraphLayout.AggregateState(node, stages, expected, Plan?.ToArray());
             var status = new StageNode(node.Id, null, node.Name, state, observed.Select(s => s.Attempt).DefaultIfEmpty(0).Max(), StageGraph.ElapsedMilliseconds(observed, DateTimeOffset.UtcNow));
-            if (button.Content is not StackPanel panel)
+            var card = (DockPanel)button.Content;
+            var panel = (StackPanel)card.Children[^1];
+            var (ink, mark) = RunAppearance.Status(state);
+            var details = (TextBlock)panel.Children[1];
+            details.Foreground = ink;
+            details.Text = state == "infra-failed" && FailureRequested is not null
+                ? "\n" + status.TimingText
+                : string.Join(" · ", new[] { mark + " " + status.StatusText, status.TimingText, status.AttemptText }.Where(value => value.Length > 0));
+            button.Background = state switch
             {
-                panel = new StackPanel();
-                panel.Children.Add(new TextBlock { Margin = new(Selection is not null && node.Id != "v8.test.va.barrier" ? 22 : 0, 0, 0, 0), FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
-                var details = new TextBlock { FontSize = 11, Margin = new(0, 5, 0, node.SourceIds.Count > 1 ? 12 : 0), TextWrapping = TextWrapping.Wrap };
-                details.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush"); panel.Children.Add(details);
-                button.Content = panel;
+                "test-failed" or "interrupted" => RunAppearance.FailureFill,
+                "infra-failed" => RunAppearance.InfraFill,
+                "running" => RunAppearance.ActiveFill,
+                _ => RunAppearance.Panel,
+            };
+            if (state == "infra-failed" && FailureRequested is not null)
+            {
+                if (!failureLinks.ContainsKey(node.Id))
+                {
+                    var failure = CreateFailureLink(node);
+                    Canvas.SetTop(failure, positions[node.Id].Y + button.Padding.Top + Math.Max(14, ((TextBlock)panel.Children[0]).ActualHeight) + 4);
+                    failureLinks.Add(node.Id, failure);
+                    canvas.Children.Add(failure);
+                }
+                failureLinks[node.Id].ToolTip = status.TimingText;
             }
-            ((TextBlock)panel.Children[0]).Text = (Selection is null ? status.Symbol + "  " : "") + node.Name;
-            ((TextBlock)panel.Children[1]).Text = string.Join(" · ", new[] { status.StatusText, status.TimingText, status.AttemptText }.Where(value => value.Length > 0));
-            button.Opacity = state == "not-selected" ? 0.45 : 1;
+            else if (failureLinks.Remove(node.Id, out var oldFailure)) canvas.Children.Remove(oldFailure);
+            button.Opacity = state == "not-selected" ? 0.45 : state == "waiting" ? 0.72 : 1;
             if (checks.TryGetValue(node.Id, out var check))
             {
                 updatingChecks = true;
-                check.IsChecked = node.Id == "v8.test.va" && node.SourceIds.Count > 1 ? Selection?.GetVaSelection(node.Id) : Selection?.IsChecked(node.Id);
+                check.IsChecked = node.SourceIds.Count > 1 ? Selection?.GetVaSelection(node.Id) : Selection?.IsChecked(node.Id);
                 check.IsEnabled = SelectionEditable; updatingChecks = false;
             }
             button.ToolTip = string.Join("\n", observed.Select(s => s.DetailsText + " · " + s.StatusText + " · " + s.AttemptText));
-            button.SetResourceReference(BorderBrushProperty, node.SourceIds.Contains(SelectedStageId ?? "") ? "AccentBrush" : state is "infra-failed" or "test-failed" or "interrupted" ? "ErrorBrush" : "BorderBrush");
+            button.BorderBrush = state is "infra-failed" or "test-failed" or "interrupted" or "running" ? ink
+                : node.SourceIds.Contains(SelectedStageId ?? "") ? RunAppearance.Active : RunAppearance.Line;
             AutomationProperties.SetName(button, node.Name + ": " + status.StatusText + ", " + status.TimingText);
         }
     }

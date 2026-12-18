@@ -285,6 +285,9 @@ pub enum Command {
         only_stage: Vec<String>,
         #[arg(long)]
         catalog_only: bool,
+        /// Read the YAML draft from stdin, resolving paths relative to --config.
+        #[arg(long)]
+        draft_stdin: bool,
     },
     #[command(group(clap::ArgGroup::new("frontier").args(["through", "before"])))]
     Run {

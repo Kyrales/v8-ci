@@ -133,6 +133,34 @@ public sealed class DocumentSaveTests
     }
 
     [Fact]
+    public async Task SavingPipelineDraftAddsMissingSchemaVersion()
+    {
+        using var fixture = new Fixture();
+        const string original = "pipelines: {ci: [v8.prepare]}\n";
+        await File.WriteAllTextAsync(fixture.Config, original);
+        var documents = await fixture.Load();
+        documents.SetDraft(fixture.Config, original + "default_pipeline: ci\n");
+        Assert.Equal(original, await File.ReadAllTextAsync(fixture.Config));
+        var result = await fixture.Saver().SaveAsync(documents, EmptyLocks, CancellationToken.None);
+        Assert.True(result.Success, string.Join(" / ", result.Diagnostics));
+        Assert.StartsWith("version: 2", await File.ReadAllTextAsync(fixture.Config));
+    }
+
+    [Fact]
+    public async Task SavingMovesSchemaVersionAboveOtherKeysAndPreservesComments()
+    {
+        using var fixture = new Fixture();
+        const string original = "# Настройки CI\r\nsyntax: {} # синтаксис\r\nversion: 2 # формат\r\npipelines: {ci: [v8.prepare]}\r\n";
+        await File.WriteAllTextAsync(fixture.Config, original);
+        var documents = await fixture.Load();
+        documents.SetDraft(fixture.Config, original + "default_pipeline: ci\r\n");
+        var result = await fixture.Saver().SaveAsync(documents, EmptyLocks, CancellationToken.None);
+        Assert.True(result.Success, string.Join(" / ", result.Diagnostics));
+        Assert.Equal("# Настройки CI\r\nversion: 2 # формат\r\nsyntax: {} # синтаксис\r\npipelines: {ci: [v8.prepare]}\r\ndefault_pipeline: ci\r\n",
+            await File.ReadAllTextAsync(fixture.Config));
+    }
+
+    [Fact]
     public async Task UnsupportedVersionIsReadOnly()
     {
         using var fixture = new Fixture();

@@ -4,6 +4,7 @@ using System.Text.Json;
 using V8Ci.Gui.Execution;
 using V8Ci.Gui.Projects;
 using V8Ci.Gui.Runs;
+using V8Ci.Gui.Servers;
 
 namespace V8Ci.Gui.Views;
 
@@ -40,6 +41,7 @@ public sealed partial class RunViewModel
         StopTracking(); runReader = new(); trackedRoot = null; trackedRunId = null;
         displayedOperationId = null;
         resultBranch = null;
+        remoteReportFailure = null;
         recoveredOperationId = null; recoveredAlive = false; recoveredState = null; Changed(nameof(CanDetachRecovered));
         CurrentRun = null; InvocationExitCode = null; Stages.Clear();
         AllureReport = null; allurePublicationStatus = null; Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
@@ -130,6 +132,7 @@ public sealed partial class RunViewModel
             var observation = await reader.ReadAsync(root, ct);
             if (disposed || generation != trackingGeneration) return;
             CurrentRun = observation with { RunId = runId!, InvocationExit = InvocationExitCode };
+            string? reportFailure = null;
             if (!observation.IsStale)
             {
                 var publication = await new ReportPublicationReader().ReadAsync(CurrentRun, operationSecrets, ct);
@@ -140,6 +143,12 @@ public sealed partial class RunViewModel
                 {
                     AllureReport = publication.Url; allurePublicationStatus = publication.Status;
                     Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
+                }
+                else if (remoteReportFailure is { } message && !HasAllureReport &&
+                    CurrentRun.Stages.Any(stage => stage.Id == GitLabReportFailure.Stage && stage.State is "pending" or "ready"))
+                {
+                    reportFailure = message;
+                    CurrentRun = GitLabReportFailure.Supplement(CurrentRun, message);
                 }
             }
             else if (ShowSonarControl)
@@ -153,7 +162,8 @@ public sealed partial class RunViewModel
                 if (original.State is "running" or "interrupted" && RunLog.AttemptFor(original.SourceId) is { } timing)
                 { attempt = timing.Number; duration = Math.Max(0, (long)((timing.EndedAt ?? original.FinishedAt ?? DateTimeOffset.UtcNow) - timing.StartedAt).TotalMilliseconds); }
                 var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies), original.StartedAt, original.FinishedAt) { SourceId = original.SourceId };
-                stage.SetGroupDetails(Mask(original.GroupDetails));
+                stage.SetGroupDetails(Mask(original.SourceId == GitLabReportFailure.Stage && reportFailure is not null
+                    ? reportFailure : original.GroupDetails));
                 var existing = Stages.FirstOrDefault(card => card.SourceId == stage.SourceId);
                 if (existing is null) Stages.Insert(index, stage);
                 else { existing.UpdateFrom(stage); var previousIndex = Stages.IndexOf(existing); if (previousIndex != index) Stages.Move(previousIndex, index); }

@@ -179,6 +179,69 @@ public sealed class DirectRunScreenTests
     }
 
     [Fact]
+    public async Task LaunchFailureSurvivesObservationUntilLaunchParametersChange()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            await Sta.RunAsync(async () =>
+            {
+                var project = Path.Combine(root, "project");
+                Directory.CreateDirectory(project);
+                await File.WriteAllTextAsync(Path.Combine(project, "v8ci.yaml"), """
+                    version: 2
+                    default_profile: server
+                    default_pipeline: ci
+                    profiles: {server: {executor: {type: docker}}}
+                    pipelines: {ci: [v8.prepare]}
+                    """);
+                await File.WriteAllTextAsync(Path.Combine(project, "v8project.yaml"),
+                    "source-set: [{name: main, type: CONFIGURATION, path: missing-source}]");
+                var shell = new ShellViewModel(environmentRoot: Path.Combine(root, "settings"));
+                Assert.True(await shell.SelectProjectAsync(ProjectCatalog.Resolve(project), default));
+                var ssh = new LaunchStatusSsh();
+                var profile = ServerRunImages.WithSelection(new ServerProfile { Host = "example.test", StateRoot = "/srv/state" },
+                    LocalProjectKey.From(shell.Documents!), "test/ci:ready", LaunchStatusSsh.ImageId);
+                shell.OpenRemoteSection(new RemoteWorkspace(profile, ssh, default), 0);
+                var view = new DirectRunsView { DataContext = shell };
+                var window = new Window { Content = view, ShowInTaskbar = false, Left = -20000, Top = -20000 };
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+                window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+                try
+                {
+                    window.Show();
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    var start = Assert.IsType<Button>(view.FindName("StartButton"));
+                    var status = Assert.IsType<TextBlock>(view.FindName("Status"));
+                    Assert.True(start.IsEnabled);
+                    Assert.Contains("Выберите профиль", status.Text);
+
+                    var launchFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    start.IsEnabledChanged += (_, _) => { if (start.IsEnabled) launchFinished.TrySetResult(); };
+                    start.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await launchFinished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    var failure = status.Text;
+                    Assert.Contains("missing-source", failure);
+
+                    const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+                    var timer = (DispatcherTimer)typeof(DirectRunsView).GetField("timer", privateInstance)!.GetValue(view)!;
+                    Assert.True(timer.IsEnabled);
+                    var polls = ssh.HistoryReads;
+                    var observe = typeof(DirectRunsView).GetMethod("ObserveAsync", privateInstance)!;
+                    await (Task)observe.Invoke(view, [false])!;
+                    Assert.True(ssh.HistoryReads > polls);
+                    Assert.Equal(failure, status.Text);
+
+                    Assert.IsType<CheckBox>(view.FindName("PartialPipeline")).IsChecked = true;
+                    Assert.Contains("Выберите профиль", status.Text);
+                }
+                finally { window.Close(); shell.DisposeOperations(); }
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public void HistoryFiltersAndSelectionUseBoundedScrollableList()
     {
         Sta.Run(()=>
@@ -246,6 +309,29 @@ public sealed class DirectRunScreenTests
         { Calls++; Entered.TrySetResult(); return Complete.Task; }
         public Task UploadAsync(Stream source,string remotePath,CancellationToken ct)=>throw new NotSupportedException();
         public Task DownloadAsync(string remotePath,Stream target,CancellationToken ct)=>throw new NotSupportedException();
+    }
+
+    private sealed class LaunchStatusSsh : IServerSsh
+    {
+        internal const string ImageId = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        internal int HistoryReads { get; private set; }
+
+        public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct, string? standardInput = null, TimeSpan? timeout = null)
+        {
+            if (command == "python3 -")
+            {
+                HistoryReads++;
+                return Task.FromResult(new ServerCommandResult(0, "[]", ""));
+            }
+            if (command.Contains("--filter label=v8-ci.runtime", StringComparison.Ordinal))
+                return Task.FromResult(new ServerCommandResult(0, ImageId, ""));
+            if (command.Contains("image ls --digests", StringComparison.Ordinal))
+                return Task.FromResult(new ServerCommandResult(0, $"test/ci\tready\t{ImageId}\t<none>", ""));
+            return Task.FromResult(new ServerCommandResult(0, "", ""));
+        }
+
+        public Task UploadAsync(Stream source, string remotePath, CancellationToken ct) => throw new NotSupportedException();
+        public Task DownloadAsync(string remotePath, Stream target, CancellationToken ct) => throw new NotSupportedException();
     }
 
     [Fact]

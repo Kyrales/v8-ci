@@ -423,6 +423,31 @@ report:
 }
 
 #[test]
+fn expanded_exec_subset_requires_its_configured_executor() {
+    let yaml = r#"
+version: 2
+default_pipeline: ci
+executor: {type: docker, image: ci:stable}
+pipelines:
+  ci:
+    steps:
+      - {id: prep, step: v8.prepare}
+      - {id: check, step: exec, command: tools/check}
+"#;
+    let structure = selection_structure(yaml).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let config = v8_ci::config::resolve_config_for_selection(
+        serde_yaml::from_str(yaml).unwrap(),
+        Selection::default(),
+        &catalog,
+        &only(&["check"]),
+        &HostPolicy::deny_all(),
+    )
+    .unwrap();
+    assert!(matches!(config.executor, v8_ci::config::ExecutorConfig::Docker(_)));
+}
+
+#[test]
 fn cleanup_only_does_not_require_infobase_or_executor_credentials() {
     let yaml = "version: 2\ndefault_pipeline: ci\nexecutor: {type: docker, image: '${UNAVAILABLE}'}\npipelines:\n  ci: [v8.prepare, v8.syntax, v8.cleanup]\n";
     let structure = selection_structure(yaml).unwrap();
@@ -1673,4 +1698,103 @@ fn grouped_snapshot_rejects_partial_frontier_and_corrupt_group_identity() {
             .into_plan()
             .is_err()
     );
+}
+
+#[test]
+fn expanded_exec_orders_va_streams_without_changing_their_barrier() {
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/base.1CD");
+    let yaml = r#"
+version: 2
+default_pipeline: ci
+infobase: {type: file, seed: base.1CD}
+pipelines:
+  ci:
+    steps:
+      - {id: prep, step: v8.prepare}
+      - {id: precheck, step: exec, command: tools/check}
+      - {id: smoke, step: v8.test.va, block: checks, needs: [prep]}
+      - {id: report, step: report.publish, needs: [checks]}
+"#;
+    let runtime_yaml = yaml.replace("base.1CD", &seed.to_string_lossy().replace('\\', "/"));
+    let raw = serde_yaml::from_str(&runtime_yaml).unwrap();
+    let config = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    let smoke = plan.node(&id("smoke")).unwrap();
+    assert!(
+        smoke
+            .dependencies()
+            .contains(&Dependency::pipeline_terminal(vec![id("precheck")]))
+    );
+    let barrier = plan.node(&id("v8.test.va.barrier.checks")).unwrap();
+    assert_eq!(
+        barrier.dependencies(),
+        &[Dependency::all_selected_tests_terminal(vec![id("smoke")])]
+    );
+}
+
+#[test]
+fn expanded_executable_plan_keeps_catalog_ids() {
+    use serde_yaml::{Value, to_value};
+    use v8_ci::config::{RawConfig, validate_static};
+    use v8_ci::domain::ExecutablePlanSnapshot;
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+    let seed = fixture_root.join("base.1CD");
+    let env = PlannerEnv(BTreeMap::new());
+    let base = load_config(&fixture_root.join("minimal-file.yaml"), &env).unwrap();
+    let mut source: Value = serde_yaml::from_str(include_str!("fixtures/config/pipeline-blocks.yaml")).unwrap();
+    let legacy = to_value(base).unwrap();
+    source["infobase"] = legacy["infobase"].clone();
+    source["infobase"]["seed"] = Value::String(seed.to_string_lossy().into());
+    source["infobase"].as_mapping_mut().unwrap().remove("password");
+    source["default_pipeline"] = Value::String("ci".into());
+    let raw: RawConfig = serde_yaml::from_value(source).unwrap();
+    let config = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    validate_static(&config).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(plan.node(&StepId::new("prep")).is_some());
+    assert!(plan.node(&StepId::new("v8.test.va.barrier.business")).is_some());
+    assert_eq!(plan.prefix_through(&StepId::new("v8.cleanup")).unwrap().target.as_str(), "cleanup");
+    assert_eq!(plan.prefix_through(&StepId::new("basic")).unwrap().target.as_str(), "v8.test.va.barrier.basic");
+    let before_basic = plan.prefix_before(&id("basic")).unwrap();
+    assert!(!before_basic.nodes.iter().any(|node| node.id() == &id("smoke")));
+    assert!(matches!(plan.prefix_through(&StepId::new("v8.test.va")), Err(PlannerError::UnknownTarget { .. })));
+    assert!(plan.prefix_through(&StepId::new("smoke")).is_err());
+    let catalog = Planner::catalog_for_plan(&plan);
+    let select = v8_ci::domain::StageSelection {
+        ids: ["prep", "syntax", "smoke"].into_iter().map(StepId::new).collect(),
+    };
+    let subset = Planner::select(&plan, &select).unwrap();
+    assert!(subset.node(&StepId::new("v8.test.va.barrier.basic")).is_some());
+    assert!(subset.node(&StepId::new("v8.test.va.barrier.business")).is_none());
+    assert!(catalog.nodes.iter().any(|entry| entry.id == StepId::new("report")));
+    let encoded = serde_json::to_vec(&ExecutablePlanSnapshot::from_plan(&plan)).unwrap();
+    let restored = ExecutablePlanSnapshot::decode_strict(&encoded).unwrap().into_plan().unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), serde_json::to_value(plan).unwrap());
+}
+
+#[test]
+fn expanded_scoped_snapshot_keeps_its_va_barrier() {
+    use serde_yaml::{Value, to_value};
+    use v8_ci::config::{RawConfig, resolve_config_for_selection, validate_structure};
+    use v8_ci::domain::{ExecutablePlanSnapshot, StageSelection};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+    let env = PlannerEnv(BTreeMap::new());
+    let base = load_config(&root.join("minimal-file.yaml"), &env).unwrap();
+    let mut source: Value = serde_yaml::from_str(include_str!("fixtures/config/pipeline-blocks.yaml")).unwrap();
+    source["infobase"] = to_value(base).unwrap()["infobase"].clone();
+    source["infobase"]["seed"] = Value::String(root.join("base.1CD").to_string_lossy().into());
+    source["infobase"].as_mapping_mut().unwrap().remove("password");
+    source["default_pipeline"] = Value::String("ci".into());
+    let raw: RawConfig = serde_yaml::from_value(source).unwrap();
+    let request = Selection::default();
+    let structure = validate_structure(&raw, &request).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let selected = StageSelection { ids: ["prep", "syntax", "smoke"].into_iter().map(StepId::new).collect() };
+    let config = resolve_config_for_selection(raw, request, &catalog, &selected, &HostPolicy::deny_all()).unwrap();
+    let plan = Planner::build_selected(&config, &structure, &selected).unwrap();
+    assert!(plan.node(&StepId::new("v8.test.va.barrier.basic")).is_some());
+    assert!(plan.node(&StepId::new("v8.test.va.barrier.business")).is_none());
+    let encoded = serde_json::to_vec(&ExecutablePlanSnapshot::from_plan(&plan)).unwrap();
+    let restored = ExecutablePlanSnapshot::decode_strict(&encoded).unwrap().into_plan().unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), serde_json::to_value(plan).unwrap());
 }

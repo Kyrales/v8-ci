@@ -167,7 +167,7 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
 
     private async Task<OperationSnapshot> BuildAsync(bool plan, bool catalogOnly = false)
     {
-        var environment = await EnvironmentSettings.CreateSnapshotAsync(inheritedEnvironment(), catalogOnly ? [] : OnlyStageIds);
+        var environment = await EnvironmentSettings.CreateSnapshotAsync(inheritedEnvironment(), catalogOnly ? [] : SelectedStageKinds);
         var sensitive = SensitiveValuesCollector.Collect(documents, EnvironmentSettings, environment);
         CliRequest request;
         if (plan) request = new PlanRequest(pipeline!, profile!.Name, catalogOnly ? null : OnlyStageIds, catalogOnly);
@@ -182,10 +182,10 @@ public sealed partial class RunViewModel : INotifyPropertyChanged, IDisposable
 
     private async Task<bool> AllureProjectIsCurrentAsync(OperationSnapshot prepared)
     {
-        if (!EnvironmentSettings.RequiresAllureFor(OnlyStageIds)) return true;
+        if (!EnvironmentSettings.RequiresAllureFor(SelectedStageKinds)) return true;
         try
         {
-            var current = await EnvironmentSettings.CreateSnapshotAsync(inheritedEnvironment(), OnlyStageIds);
+            var current = await EnvironmentSettings.CreateSnapshotAsync(inheritedEnvironment(), SelectedStageKinds);
             return current.GetValueOrDefault("ALLURE_PROJECT_ID") == prepared.Environment.GetValueOrDefault("ALLURE_PROJECT_ID");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }

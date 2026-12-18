@@ -211,9 +211,10 @@ public sealed partial class ConfigurationFormView
         panel.Children.Add(header);
     }
     private bool Confirm(string text) => MessageBox.Show(Window.GetWindow(this), text, "Профили", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK;
-    private void ProfileNameDialog(ConfigurationForm form, bool copy, bool rename)
+    private void ProfileNameDialog(ConfigurationForm form, bool copy, bool rename, string? targetProfile = null)
     {
-        var name = new TextBox { Text = rename ? editingProfile ?? "" : "", Margin = new Thickness(12) };
+        var sourceProfile = targetProfile ?? editingProfile;
+        var name = new TextBox { Text = rename ? sourceProfile ?? "" : "", Margin = new Thickness(12) };
         var accept = new Button { Content = "Применить", Margin = new Thickness(12), IsDefault = true };
         var body = new StackPanel(); body.Children.Add(name); body.Children.Add(accept);
         var dialog = new Window { Owner = Window.GetWindow(this), Title = rename ? "Имя профиля" : "Новый профиль", Content = body, Width = 380, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner, Resources = Window.GetWindow(this)?.Resources ?? new ResourceDictionary() };
@@ -221,21 +222,31 @@ public sealed partial class ConfigurationFormView
         {
             var next = name.Text.Trim(); var profiles = form.ReadValue(["profiles"]) as JsonObject ?? new JsonObject();
             if (next.Length == 0 || profiles.ContainsKey(next)) { name.ToolTip = "Укажите уникальное имя профиля"; return; }
-            var value = copy || rename ? form.ReadValue(["profiles", editingProfile!]) : new JsonObject();
+            var value = copy || rename ? form.ReadValue(["profiles", sourceProfile!]) : new JsonObject
+            {
+                ["infobase"] = new JsonObject { ["type"] = "file" },
+                ["executor"] = new JsonObject { ["type"] = "local" },
+            };
             Apply(() =>
             {
-                profiles[next] = value; if (rename) profiles.Remove(editingProfile!);
+                profiles[next] = value; if (rename) profiles.Remove(sourceProfile!);
                 form.SetValue(["profiles"], profiles);
-                if (rename && form.ReadValue(["default_profile"])?.ToString() == editingProfile) form.SetValue(["default_profile"], JsonValue.Create(next));
+                if (rename && form.ReadValue(["default_profile"])?.ToString() == sourceProfile) form.SetValue(["default_profile"], JsonValue.Create(next));
                 editingProfile = next;
             }, true);
             dialog.Close();
         };
         dialog.ShowDialog();
     }
-    private void DeleteProfile(ConfigurationForm form)
+    private void DeleteProfile(ConfigurationForm form, string? targetProfile = null)
     {
-        if (editingProfile is null || !Confirm("Удалить профиль «" + editingProfile + "»? Если он выбран по умолчанию, выбор будет сброшен. Файлы баз и результаты сборок не удаляются.")) return;
-        Apply(() => { if (form.ReadValue(["default_profile"])?.ToString() == editingProfile) form.Remove(["default_profile"]); form.Remove(["profiles", editingProfile]); editingProfile = null; }, true);
+        var profile = targetProfile ?? editingProfile;
+        if (profile is null || !Confirm("Удалить профиль «" + profile + "»? Если он выбран по умолчанию, выбор будет сброшен. Файлы баз и результаты сборок не удаляются.")) return;
+        Apply(() =>
+        {
+            if (form.ReadValue(["default_profile"])?.ToString() == profile) form.Remove(["default_profile"]);
+            form.Remove(["profiles", profile]);
+            if (editingProfile == profile) editingProfile = null;
+        }, true);
     }
 }

@@ -120,7 +120,7 @@ public static class FieldValidation
                     "nonnegative-integer" => value.TryGetInt64Safe(out var integer) && integer >= 0,
                     "positive-integer" => value.TryGetInt64Safe(out var positive) && positive > 0,
                     "nonempty-array" => value.ValueKind == JsonValueKind.Array && value.GetArrayLength() > 0,
-                    "va-database-csv" => value.ValueKind == JsonValueKind.String && value.GetString()!.Split(',').All(name => !string.IsNullOrWhiteSpace(name)),
+                    "va-database-csv" => value.ValueKind == JsonValueKind.String && !value.GetString()!.Any(character => character == ';' || char.IsControl(character)),
                     "va-tag-csv" => value.ValueKind == JsonValueKind.String && ValidVaTags(value.GetString()!),
                     "test-retry" => value.TryGetInt32Safe(out var retry) && retry is >= 0 and <= 255,
                     "duration" => value.ValueKind == JsonValueKind.String && IsDuration(value.GetString()!),
@@ -134,39 +134,39 @@ public static class FieldValidation
                     !Regex.IsMatch(secret, @"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$", RegexOptions.CultureInvariant))
                     errors.Add(new(file, path, "укажите ссылку на переменную окружения."));
             }
-        foreach (var pattern in new[] { "infobase.databases", "profiles.*.infobase.databases" })
-            foreach (var (path, databases) in Find(root, pattern.Split('.'), 0, ""))
-            {
-                if (databases.ValueKind != JsonValueKind.Object || !databases.TryGetProperty("va", out var va) || va.ValueKind != JsonValueKind.String) continue;
-                var names = va.GetString()!.Split(',').Select(name => name.Trim()).ToArray();
-                var reserved = new[] { "prepare", "yaxunit" }.Select(name => databases.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()?.Trim() : null)
-                    .Where(name => !string.IsNullOrEmpty(name));
-                if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Length || names.Any(name => reserved.Contains(name, StringComparer.OrdinalIgnoreCase)))
-                    errors.Add(new(file, path + "/va", "имена VA-баз должны быть уникальны и отличаться от баз подготовки и YAxUnit."));
-            }
         if (root.TryGetProperty("pipelines", out var pipelines) && pipelines.ValueKind == JsonValueKind.Object)
             foreach (var pipeline in pipelines.EnumerateObject())
             {
-                if (pipeline.Value.ValueKind != JsonValueKind.Array) continue;
+                var expanded = pipeline.Value.ValueKind == JsonValueKind.Object;
+                var steps = pipeline.Value;
+                if (expanded && (!steps.TryGetProperty("steps", out steps) || steps.ValueKind != JsonValueKind.Array))
+                {
+                    errors.Add(new(file, Pointer(["pipelines", pipeline.Name]), "укажите список этапов."));
+                    continue;
+                }
+                if (steps.ValueKind != JsonValueKind.Array) continue;
                 var index = 0;
                 var seenVa = false;
                 var endedVa = false;
-                foreach (var step in pipeline.Value.EnumerateArray())
+                foreach (var step in steps.EnumerateArray())
                 {
                     var name = step.ValueKind == JsonValueKind.String ? step.GetString() :
                         step.ValueKind == JsonValueKind.Object && step.TryGetProperty("step", out var namedStep) && namedStep.ValueKind == JsonValueKind.String ? namedStep.GetString() : null;
                     if (name == "v8.test.va")
                     {
-                        if (endedVa) errors.Add(new(file, Pointer(["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture)]), "этапы Vanessa Automation должны идти подряд, без других этапов между ними."));
+                        if (!expanded && endedVa) errors.Add(new(file, Pointer(["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture)]), "этапы Vanessa Automation должны идти подряд, без других этапов между ними."));
                         seenVa = true;
                     }
                     else if (seenVa) endedVa = true;
                     if (step.ValueKind == JsonValueKind.Object)
                     {
                         var kindName = step.TryGetProperty("step", out var stepKind) && stepKind.ValueKind == JsonValueKind.String ? stepKind.GetString() : null;
-                        string StepPointer(string field) => Pointer(["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), field]);
+                        string StepPointer(string field) => Pointer(expanded
+                            ? ["pipelines", pipeline.Name, "steps", index.ToString(CultureInfo.InvariantCulture), field]
+                            : ["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), field]);
                         foreach (var property in step.EnumerateObject())
-                            if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "extensions" or "command" or "args" or "cwd" or "env"))
+                            if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "extensions" or  "command" or "args" or "cwd" or "env") &&
+                                !(expanded && property.Name is "id" or "block" or "database" or "legacy_va_index" or "databases_by_profile"))
                                 errors.Add(new(file, StepPointer(property.Name), "неизвестное поле этапа."));
                         if (kindName != "v8.test.va")
                             foreach (var field in new[] {"tag", "untag"})
@@ -181,7 +181,7 @@ public static class FieldValidation
                         }
                         if (kindName == "exec")
                         {
-                            if (step.TryGetProperty("needs", out _)) errors.Add(new(file, StepPointer("needs"), "поле не поддерживается для exec."));
+                            if (!expanded && step.TryGetProperty("needs", out _)) errors.Add(new(file, StepPointer("needs"), "поле не поддерживается для exec."));
                             if (step.TryGetProperty("retry", out _)) errors.Add(new(file, StepPointer("retry"), "поле не поддерживается для exec."));
                             if (!step.TryGetProperty("command", out var command) || command.ValueKind == JsonValueKind.Null)
                                 errors.Add(new(file, StepPointer("command"), "укажите команду."));
@@ -250,7 +250,7 @@ public static class FieldValidation
         }
         At("prepare.after.*", "command");
         At("pipelines.*.*", "step");
-        At("report.publish.allure", "service_url", "project_id", "request_timeout", "locks");
+        At("report.publish.allure", "service_url", "project_id", "request_timeout");
         At("report.publish.allure.locks", "root");
         foreach (var provider in new[] { "gitflic", "gitlab" })
             At("release.publish." + provider, "api_url", "project", "token", "connect_timeout", "request_timeout");

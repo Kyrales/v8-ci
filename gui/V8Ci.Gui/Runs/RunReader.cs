@@ -14,7 +14,10 @@ public sealed record ObservedStageLog(string StepId, string RelativePath, string
 }
 public sealed record ObservedArtifact(string Name, string RelativePath, long Size, string Sha256);
 public sealed record VaGroupExecution(int Attempt, string Database, string? Container, bool EmptySelection);
-public sealed record SyntaxDiagnostics(long Original, long Excluded, long Remaining);
+public sealed record SyntaxDiagnostics(long Original, long Excluded, long Remaining)
+{
+    public string? Remarks { get; init; }
+}
 public sealed record ObservedStage(string Id, string State, IReadOnlyList<StageAttempt> Attempts, TestCounters? Counters)
 {
     public IReadOnlyList<VaGroupExecution> Executions { get; init; } = [];
@@ -178,7 +181,7 @@ public sealed class RunReader
                             hash.Length != 0 && (hash.Length != 64 || !hash.All(char.IsAsciiHexDigit)) || artifacts.Any(artifact => artifact.Name == entry.Name)) throw new JsonException();
                         artifacts.Add(new(entry.Name, path!, size, hash));
                     }
-                var syntaxIndex = stages.FindIndex(stage => stage.Id == "v8.syntax");
+                var syntaxIndex = stages.FindIndex(stage => stage.Id == "v8.syntax" || plan.Any(item => item.Id == stage.Id && item.Kind == "v8.syntax"));
                 if (syntaxIndex >= 0 && stages[syntaxIndex].Attempts.LastOrDefault() is { } syntaxAttempt)
                 {
                     var relative = $"results/diagnostics/syntax/attempt-{syntaxAttempt.Number}/summary.json";
@@ -193,7 +196,8 @@ public sealed class RunReader
                         if (summary.RootElement.GetProperty("completed").GetBoolean())
                         {
                             long Count(string name) { var value = summary.RootElement.GetProperty(name).GetInt64(); if (value is < 0 or > uint.MaxValue) throw new JsonException(); return value; }
-                            var diagnostics = new SyntaxDiagnostics(Count("original"), Count("excluded"), Count("remaining"));
+                            var diagnostics = new SyntaxDiagnostics(Count("original"), Count("excluded"), Count("remaining"))
+                                { Remarks = SyntaxRemarks(summary.RootElement) };
                             if (diagnostics.Excluded + diagnostics.Remaining != diagnostics.Original) throw new JsonException();
                             stages[syntaxIndex] = stages[syntaxIndex] with { Syntax = diagnostics };
                         }
@@ -263,6 +267,25 @@ public sealed class RunReader
     internal static bool SafeRelative(string? path)
         => !string.IsNullOrWhiteSpace(path) && path.Length <= 4096 && !Path.IsPathRooted(path) && !path.Contains(':') && !path.Any(char.IsControl) &&
             path.Split(['/', '\\']).All(part => part.Length != 0 && part is not ("." or "..") && !part.EndsWith('.') && !part.EndsWith(' '));
+
+    private static string? SyntaxRemarks(JsonElement summary)
+    {
+        if (summary.TryGetProperty("remarks", out var remarks) && remarks.ValueKind == JsonValueKind.String)
+            return remarks.GetString();
+        if (!summary.TryGetProperty("issues", out var issues) || issues.ValueKind != JsonValueKind.Array)
+            return null;
+
+        // Previously saved runs only carry the full text of each retained issue.
+        var lines = issues.EnumerateArray()
+            .Where(issue => issue.ValueKind == JsonValueKind.Object &&
+                issue.TryGetProperty("full_text", out var text) && text.ValueKind == JsonValueKind.String)
+            .Select(issue => string.Join(" ", issue.GetProperty("full_text").GetString()!.TrimStart('\uFEFF')
+                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)))
+            .Where(line => line.Length != 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        return lines.Length == 0 ? null : string.Join("\n", lines) + "\n";
+    }
 
     private static async Task<string> ReadBoundedAsync(string root, string name, CancellationToken ct)
     {

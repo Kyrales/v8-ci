@@ -45,7 +45,7 @@ internal sealed partial class ProjectCopy(string? storageRoot = null)
         sharedAllure=((original?["report"] as JsonObject)?["publish"] as JsonObject)?["allure"] is JsonObject allure && (allure["locks"] as JsonObject)?["mode"]?.ToString()=="shared";
         var allureExpression=(((original?["report"] as JsonObject)?["publish"] as JsonObject)?["allure"] as JsonObject)?["locks"] is JsonObject lockSettings?lockSettings["root"]?.ToString():null;
         var lockReference=Regex.Match(allureExpression??"",@"\A\$\{([A-Za-z_][A-Za-z0-9_]*)\}\z");
-        allureLockVariableName=lockReference.Success?lockReference.Groups[1].Value:null;
+        allureLockVariableName=lockReference.Success && allureExpression!="${ALLURE_LOCK_ROOT}"?lockReference.Groups[1].Value:null;
         await CopyConfigurationAsync(sourceConfig,"orchestrator",ct);
         if(original is not null && original["project"] is null)
         {
@@ -193,7 +193,7 @@ internal sealed partial class ProjectCopy(string? storageRoot = null)
                 }
                 continue;
             }
-            var isLock=sharedAllure && PathMatches("report.publish.allure.locks.root",keys);
+            var isLock=sharedAllure && text!="${ALLURE_LOCK_ROOT}" && PathMatches("report.publish.allure.locks.root",keys);
             if(isLock)
             {
                 if(!text.Contains("${"))

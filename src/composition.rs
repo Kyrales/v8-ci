@@ -48,6 +48,8 @@ use crate::steps::test::{TestRequest, TestStep, TestStepExecutor};
 
 #[cfg(test)]
 mod corruption_tests;
+#[cfg(test)]
+mod server_state_tests;
 mod graph;
 mod sonar;
 pub(crate) async fn verify_retained_server_consumers(
@@ -139,10 +141,13 @@ pub(crate) fn server_resources(
         Sha256::digest(server_cluster_identity(&server.server).as_bytes())
     );
     let mut resources = Vec::new();
+    let prepare_reference = plan.nodes().iter()
+        .find(|node| node.payload().built_in_kind() == Some(StepKind::Prepare))
+        .and_then(PlanNode::database_reference);
     for node in plan.nodes() {
-        let reference = match node.payload().built_in_kind() {
+        let reference = node.database_reference().or_else(|| match node.payload().built_in_kind() {
             Some(StepKind::Prepare | StepKind::MakeCf | StepKind::MakeCfe) => {
-                Some(server.databases.prepare.as_str())
+                prepare_reference.or_else(|| (!plan.execution().expanded).then_some(server.databases.prepare.as_str()))
             }
             Some(StepKind::Syntax) => server.databases.syntax.as_deref(),
             Some(StepKind::Yaxunit) => Some(server.databases.yaxunit.as_str()),
@@ -151,7 +156,7 @@ pub(crate) fn server_resources(
                 .and_then(|group| group.database.as_deref())
                 .or(Some(server.databases.va.as_str())),
             _ => None,
-        };
+        });
         if let Some(reference) = reference {
             let resource = ReservationResource::Server {
                 cluster_id: cluster_id.clone(),
@@ -263,6 +268,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                             host: host_name(),
                         },
                         operations,
+                        config.assignments_from_plan,
                     )
                     .map_err(|error| CompositionError::Server(error.to_string()))?,
                 )
@@ -295,12 +301,15 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         executor: &'executor ExecutorContext<'context>,
         run_id: String,
         store: &mut RunStore,
+        plan: &crate::domain::Plan,
     ) -> Result<Self, CompositionError> {
         let mut value = Self::new(config, executor, run_id)?;
         value.test_artifacts = restored_store_test_artifacts(store);
-        if store.state_snapshot().get(&StepId::new("v8.make.cf"))
-            == Some(&crate::domain::StepState::Succeeded)
-        {
+        let states = store.state_snapshot();
+        if plan.nodes().iter().any(|node| {
+            node.payload().built_in_kind() == Some(StepKind::MakeCf)
+                && states.get(node.id()) == Some(&crate::domain::StepState::Succeeded)
+        }) {
             let naming = resolve_cf_naming_context(
                 store,
                 &config.project,
@@ -839,7 +848,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Some(summary) = result.summary
             && let Err(error) = store.with(|store| {
                 store.record_test_statistics(
-                    id,
+                    &log.stage_id,
                     crate::run_store::TestStatistics {
                         total: summary.total,
                         passed: summary.passed,
@@ -935,7 +944,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         if let Some(summary) = result.summary {
             if let Err(error) = store.with(|store| {
                 store.record_test_statistics(
-                    "v8.syntax",
+                    &log.stage_id,
                     crate::run_store::TestStatistics {
                         total: summary.total,
                         passed: summary.passed,
@@ -1735,6 +1744,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
     async fn notify(
         &mut self,
         store: &mut RunStore,
+        stage_id: &StepId,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let Some(config) = &self.config.telegram else {
@@ -1799,7 +1809,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .collect(),
             cf: self.cf_artifact.clone(),
         };
-        let logs = match store.completed_stage_logs_before(&StepId::new("notify.send")) {
+        let logs = match store.completed_stage_logs_before(stage_id) {
             Ok(logs) => logs,
             Err(error) => return infra(&self.config.redactions, "notification.logs", error),
         };
@@ -2302,7 +2312,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
                     .await
                 }
                 StepKind::ReleasePublish => self.release(store, node, cancellation).await,
-                StepKind::NotifySend => self.notify(store, cancellation).await,
+                StepKind::NotifySend => self.notify(store, node.id(), cancellation).await,
                 StepKind::Cleanup => self.cleanup(store).await,
             },
         };
@@ -2690,10 +2700,19 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
         } else {
             runner.push("v8-prepare/push", config, cancellation).await
         };
-        outcome.map_err(|error| PrepareError::Configuration {
+        let outcome = outcome.map_err(|error| PrepareError::Configuration {
                 operation: "runner push",
                 message: self.redactions.redact(&error.to_string()),
-            })
+            })?;
+        if outcome == CommandOutcome::InfraFailed
+            && let Some(message) = runner.failure_message()
+        {
+            return Err(PrepareError::Configuration {
+                operation: "runner push",
+                message: message.to_owned(),
+            });
+        }
+        Ok(outcome)
     }
 
     async fn migrate(
@@ -2767,7 +2786,13 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
                 operation: "migration logs",
                 message: self.redactions.redact(&error.to_string()),
             })?;
-        Ok(process_outcome(output))
+        let message = output.as_ref().ok().and_then(|output|
+            crate::runner::runner_failure_message(&output.stdout.text, &self.redactions));
+        let outcome = process_outcome(output);
+        if outcome == CommandOutcome::InfraFailed && let Some(message) = message {
+            return Err(PrepareError::Configuration { operation: "migration external_epf_wait", message });
+        }
+        Ok(outcome)
     }
 
     async fn run_after(
@@ -3783,6 +3808,19 @@ fn reference_name(reference: &str) -> Result<&str, ServerOperationError> {
         })
 }
 
+fn server_runner_state(root: &Path, server: &str, reference: &str) -> Result<PathBuf, ServerOperationError> {
+    let name = reference_name(reference)?;
+    let legacy = root.join("state");
+    let failed = |message| ServerOperationError::Failed { message };
+    // Older runs keep their maintenance records here for later recovery.
+    if legacy.try_exists().map_err(|error| failed(error.to_string()))? {
+        return Ok(legacy);
+    }
+    let key = crate::infobase::lock::DatabaseLockKey::new(server, name)
+        .map_err(|error| failed(error.to_string()))?;
+    Ok(root.join("databases").join(key.file_name()).join("state"))
+}
+
 fn parse_rac_records(output: &str) -> Result<Vec<BTreeMap<String, String>>, ServerOperationError> {
     let mut records = Vec::new();
     let mut record = BTreeMap::new();
@@ -4069,7 +4107,7 @@ impl RuntimeServerOperations<'_, '_> {
     ) -> Result<serde_json::Value, ServerOperationError> {
         let failed = |message| ServerOperationError::Failed { message };
         let root = self.executor.run_root().join("steps/v8-prepare/private/server-runner");
-        let state = self.executor.map_path(&root.join("state"))
+        let state = self.executor.map_path(&server_runner_state(&root, &self.server, reference)?)
             .map_err(|error| failed(error.to_string()))?;
         let (server_host, _) = server_host_port(&self.server)?;
         let (cluster_host, _) = server_host_port(&self.cluster_host)?;
@@ -4321,7 +4359,12 @@ mod tests {
                 }
                 Ok(crate::process::ProcessOutput {
                     status: ProcessStatus::Exited(self.exit),
-                    stdout: Default::default(),
+                    stdout: crate::process::CapturedOutput {
+                        text: if self.exit == 1 {
+                            serde_json::json!({"ok":false,"error":{"message":"external EPF failed migration-secret"}}).to_string()
+                        } else { String::new() },
+                        truncated: false,
+                    },
                     stderr: Default::default(),
                     duration: Duration::ZERO,
                 })
@@ -4414,16 +4457,18 @@ mod tests {
                     ],
                     CancellationToken::new(),
                 )
-                .await
-                .unwrap();
-            assert_eq!(
-                outcome,
-                match exit {
+                .await;
+            if exit == 1 {
+                let message = outcome.unwrap_err().to_string();
+                assert!(message.contains("external EPF failed"));
+                assert!(!message.contains("migration-secret"));
+            } else {
+                assert_eq!(outcome.unwrap(), match exit {
                     0 => CommandOutcome::Succeeded,
                     -2 => CommandOutcome::Cancelled,
                     _ => CommandOutcome::InfraFailed,
-                }
-            );
+                });
+            }
             writer.finish("infra-failed").await.unwrap();
             assert!(!step.join("result.exit").exists());
             let archives = crate::diagnostics::build_diagnostics_archives(

@@ -31,7 +31,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public bool HasProject => selectedProject is not null;
     public bool IsEmpty => !HasProject && SelectedSection != ServersSection && !ShowRemoteRun && !ShowRemoteHistory;
     private int selectedSection;
-    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); NotifyRemoteNavigation(); if (value == 5) LegacySectionSelected(); } }
+    public int SelectedSection { get => selectedSection; set { if (value < 0 || value >= Sections.Count) return; if (value == 2) value = 1; if (value == 5) value = ServersSection; selectedSection = value; Changed(); Changed(nameof(SectionTitle)); NotifyRemoteNavigation(); } }
     public string SectionTitle => SelectedSection == ServersSection ? ServersPageTitle : Sections[SelectedSection];
     private string? error;
     public string? Error { get => error; set { error = value; Changed(); } }
@@ -99,7 +99,8 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
     public bool CanRestore => !IsBusy && !OperationBlocksSave && Documents?.CanRestore == true;
     public bool ShowRecoveryActions => Documents?.HasUnresolvedWrites == true || Documents?.CanRestore == true;
     public SaveCoordinator SaveCoordinator => saver;
-    public string DocumentStatus => Documents is null ? "" : Documents.HasUnresolvedWrites ? "Сохранение не завершено" : Documents.IsDirty ? "Есть несохранённые изменения" : "Изменения сохранены";
+    public string DocumentStatus => Documents is null ? "" : Documents.HasUnresolvedWrites ? "Сохранение не завершено" : Documents.IsDirty ? "Есть несохранённые изменения" +
+        (EnvironmentSettings?.AffectedProfileChanges is { Count: > 0 } impact ? " · " + string.Join("; ", impact) : "") : "Изменения сохранены";
     public IReadOnlyList<string> FieldDiagnostics { get; private set; } = [];
     public IReadOnlyList<string> ImportDiagnostics => Documents?.ImportGuard?.PendingLabels ?? [];
     public bool CanSave => !IsBusy && !OperationBlocksSave && Documents?.CanSave == true;
@@ -130,6 +131,11 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
 
     public Task<bool> SelectProjectAsync(ProjectIdentity project, CancellationToken ct) => SelectProjectAsync(project, null, ct);
 
+    internal Task<bool> RefreshProjectAsync(CancellationToken ct) =>
+        SelectedProject is { } project
+            ? SelectProjectAsync(project, Documents?.ConfigurationPath, ct, refresh: true)
+            : Task.FromResult(false);
+
     public Task<bool> SelectConfigurationAsync(string configurationPath, CancellationToken ct)
     {
         if (SelectedProject is null) return Task.FromResult(false);
@@ -138,10 +144,10 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         return SelectProjectAsync(SelectedProject, configurationPath, ct);
     }
 
-    private async Task<bool> SelectProjectAsync(ProjectIdentity project, string? configurationPath, CancellationToken ct)
+    private async Task<bool> SelectProjectAsync(ProjectIdentity project, string? configurationPath, CancellationToken ct, bool refresh = false)
     {
         ct.ThrowIfCancellationRequested();
-        if (selectedProject?.Id == project.Id && (configurationPath is null ||
+        if (!refresh && selectedProject?.Id == project.Id && (configurationPath is null ||
             string.Equals(Path.GetFullPath(configurationPath), Documents?.ConfigurationPath, StringComparison.OrdinalIgnoreCase))) return true;
         if (IsBusy) return false;
         IsBusy = true;
@@ -171,7 +177,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
         policy.AutomaticallyTrustGenerated = true;
         policy.Review = draft => ReviewPolicy(draft);
-        if (configurationPath is not null) configurationPaths.Set(project, loaded.ConfigurationPath);
+        if (!refresh && configurationPath is not null) configurationPaths.Set(project, loaded.ConfigurationPath);
         if (selectedProject is { } previous)
             navigation[previous.Id] = new(SelectedSection, SelectedOperationId);
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
@@ -180,7 +186,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         Changed(nameof(PolicySettings));
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         Documents.Changed += DocumentsChanged;
-        DisconnectForProjectChange();
+        if (!refresh) DisconnectForProjectChange();
         selectedProject = project;
         GitBranchName = null; Changed(nameof(GitBranchName)); Changed(nameof(HasGitBranch));
         await RefreshGitBranchAsync();
@@ -324,7 +330,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             if (record.Kind == OperationKind.DockerUpdate) return $"Обновление сервера {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте результат на сервере; удалённая операция могла продолжиться.";
             var message = $"Операция Docker {record.Id}. Журнал и отмена этого процесса недоступны. Проверьте состояние в Docker и registry.";
             if (record.ComponentBuild is not { } checkpoint) return message;
-            return message + $"\nContext: {record.DockerContext}\nИтоговый тег: {checkpoint.TargetReference}\nКандидат: {checkpoint.CandidateReference}\nВременные файлы: {checkpoint.WorkspaceDirectory}\nОбраз автоматически не применяется. После проверки отвяжите неизвестную операцию в списке сборок; копии можно удалить в разделе Docker.";
+            return message + $"\nContext: {record.DockerContext}\nИтоговый тег: {checkpoint.TargetReference}\nКандидат: {checkpoint.CandidateReference}\nВременные файлы: {checkpoint.WorkspaceDirectory}\nОбраз автоматически не применяется. После проверки отвяжите неизвестную операцию в списке сборок.";
         }
     }
     public async Task SelectBuildAsync(BuildCardViewModel build, CancellationToken ct)
@@ -340,7 +346,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
             await Run!.ObserveRecoveredAsync(record, ct);
         UpdateBuildSelection();
         var currentPcBuild = selectedRecord?.ComponentBuild?.CandidateReference.StartsWith("v8-ci-current-pc:", StringComparison.Ordinal) == true;
-        SelectedSection = isDocker ? currentPcBuild ? ServersSection : 5 : 0;
+        SelectedSection = isDocker ? ServersSection : 0;
         if(currentPcBuild)OpenCurrentPcImages(operationId:build.OperationId);
         Changed(nameof(SelectedOperationId)); Changed(nameof(IsDockerOperationSelected)); Changed(nameof(IsRecoveredDockerSelected)); Changed(nameof(RecoveredDockerBlocksControls)); Changed(nameof(CanDetachRecoveredDocker)); Changed(nameof(RecoveredDockerMessage));
     }

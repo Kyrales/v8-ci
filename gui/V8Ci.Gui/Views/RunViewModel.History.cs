@@ -5,7 +5,17 @@ using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Views;
 
+public sealed record RunTestRow(string Id, string Name, string Details, string Status, string State,
+    long? Total, long? Passed, long? Failed, long? Skipped, long? Errors, bool IsSyntax)
+{
+    internal bool IsVanessa { get; init; }
+    internal int? VanessaGroupNumber { get; init; }
+    internal bool IsVanessaTotal { get; init; }
+    internal bool IsLastVanessaGroup { get; init; }
+}
+
 public sealed record ResultArtifact(string Name, string RelativePath, int FileCount, bool Available, string Status);
+public sealed record ResultArtifactSection(string Name, string Kind, string Details, IReadOnlyList<ResultArtifact> Folders);
 
 public sealed partial class RunViewModel
 {
@@ -23,6 +33,74 @@ public sealed partial class RunViewModel
     }
     private string? allurePublicationStatus;
     public string AllureStatus => HasAllureReport ? "Allure: открыть отчёт ↗" : allurePublicationStatus ?? "Allure: нет данных";
+    public IReadOnlyList<RunTestRow> ResultRows => CurrentRun is { } run
+        ? BuildResultRows(run).Select(row => row with { Name = MaskResult(row.Name), Details = MaskResult(row.Details) }).ToArray()
+        : [];
+
+    private static bool IsVanessaStage(PlannedStage plan) => plan.VaGroupIndex is not null ||
+        plan.Kind == "v8.test.va" || plan.Id == "v8.test.va" || plan.Id.StartsWith("v8.test.va.", StringComparison.Ordinal);
+
+    internal static IReadOnlyList<RunTestRow> BuildResultRows(RunObservation run)
+    {
+        var rows = run.Plan
+        .Where(plan => !plan.IsVaBarrier && (plan.Kind is "v8.syntax" or "v8.test.yaxunit" ||
+            plan.Id is "v8.syntax" or "v8.test.yaxunit" || IsVanessaStage(plan)))
+        .Where(plan => run.Selection is not { Mode: "subset" } selection || selection.Ids.Contains(plan.Id))
+        .OrderBy(plan => plan.Kind == "v8.syntax" || plan.Id == "v8.syntax" ? 0 : 1)
+        .ThenBy(plan => plan.Order)
+        .Select(plan =>
+        {
+            var stage = run.Stages.FirstOrDefault(stage => stage.Id == plan.Id);
+            var state = stage?.State ?? "waiting";
+            var status = state == "test-failed" ? "Не пройдены" : new StageNode(plan.Id, null, plan.Name, state, 0, null).StatusText;
+            var counts = state is "running" or "pending" or "ready" or "waiting" ? null : stage?.Counters;
+            var syntax = stage?.Syntax;
+            var isSyntax = plan.Kind == "v8.syntax" || plan.Id == "v8.syntax";
+            var details = stage?.Executions.LastOrDefault()?.EmptySelection == true ? "Отбор пуст · " + plan.GroupDetails : plan.GroupDetails;
+            return new RunTestRow(plan.Id, plan.Name, details, status, state,
+                counts?.Total, counts?.Passed, isSyntax ? null : counts?.Failed, syntax?.Excluded ?? counts?.Skipped,
+                isSyntax ? syntax?.Remaining ?? (counts is null ? null : counts.Failed + counts.Errors) : counts?.Errors, isSyntax)
+                { IsVanessa = IsVanessaStage(plan) };
+        }).ToArray();
+
+        var groups = rows.Where(row => row.IsVanessa).ToArray();
+        if (groups.Length <= 1) return rows;
+
+        var state = groups.All(row => row.State == "succeeded") ? "succeeded" :
+            new[] { "infra-failed", "test-failed", "running", "interrupted", "cancelled", "waiting", "pending", "ready", "skipped" }
+                .FirstOrDefault(candidate => groups.Any(row => row.State == candidate)) ?? "waiting";
+        long? Sum(Func<RunTestRow, long?> count)
+        {
+            var values = groups.Select(count).ToArray();
+            return values.Any(value => value is null) ? null : values.Sum();
+        }
+        var countLabel = groups.Length % 100 is >= 11 and <= 14 ? "групп" :
+            (groups.Length % 10) switch { 1 => "группа", 2 or 3 or 4 => "группы", _ => "групп" };
+        var total = new RunTestRow("", "Vanessa", $"{groups.Length} {countLabel}",
+            new StageNode("", null, "Vanessa", state, 0, null).StatusText, state,
+            Sum(row => row.Total), Sum(row => row.Passed), Sum(row => row.Failed), Sum(row => row.Skipped), Sum(row => row.Errors), false)
+            { IsVanessaTotal = true };
+        return [
+            .. rows.TakeWhile(row => !row.IsVanessa),
+            total,
+            .. groups.Select((row, index) => row with
+            {
+                VanessaGroupNumber = run.Plan.First(plan => plan.Id == row.Id).VaGroupIndex + 1 ?? index + 1,
+                IsLastVanessaGroup = index == groups.Length - 1
+            }),
+            .. rows.SkipWhile(row => !row.IsVanessa).Where(row => !row.IsVanessa)
+        ];
+    }
+
+    internal string? GetStageFailure(string id) =>
+        ResultIssues.LastOrDefault(issue => !issue.Warning && issue.Step == id)?.Message;
+
+    public string ResultFailureDescription => CurrentRun is not { } run ? "" : string.Join("\n",
+        run.Plan.Where(plan => run.Stages.Any(stage => stage.Id == plan.Id && stage.State == "infra-failed"))
+            .Select(plan => GetStageFailure(plan.Id) is { Length: > 0 } message ? MaskResult(plan.Name) + ": " + message : "")
+            .Where(message => message.Length > 0));
+
+    internal string MaskResultDetail(string value) => MaskResult(value);
     public string ResultTestCounts => CurrentRun is { } run && run.Stages.Any(stage => stage.Id == "v8.syntax" || stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null) ? MaskResult(ResultSummary.TestResults(run)) : "";
     public string ResultExecutionStatus => RunStatus + (Stages.Where(stage => stage.State == "running").Select(stage => stage.Name).ToArray() is { Length: > 0 } names ? " · " + string.Join(", ", names) : "");
     public string ResultCleanup => CurrentRun is { Cleanup: not null } run && run.Cleanup != new ObservedCleanup(0, 0, false) ? ResultSummary.CleanupStatus(run) : "";
@@ -33,7 +111,8 @@ public sealed partial class RunViewModel
         ? MaskResult(source)
         : "Ветка: " + (resultBranch is null ? "Не зафиксирована" : MaskResult(resultBranch));
     public string ResultStartedLabel => "Начало: " + ((CurrentRun?.StartedAt ?? HistoryResult?.StartedAt)?.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss") ?? "Нет данных");
-    public string ResultDurationLabel
+    public string ResultDurationLabel => "Длительность: " + ResultDuration;
+    public string ResultDuration
     {
         get
         {
@@ -43,62 +122,113 @@ public sealed partial class RunViewModel
                 milliseconds = Math.Max(0, (long)(DateTimeOffset.UtcNow - start).TotalMilliseconds);
             else if (CurrentRun is { ExecutionStopped: true, StartedAt: { } stoppedStart } stopped && milliseconds is null or 0)
                 milliseconds = Math.Max(0, (long)(stopped.ExecutionEnd - stoppedStart).TotalMilliseconds);
-            if (milliseconds is null) return "Длительность: Нет данных";
+            if (milliseconds is null) return "Нет данных";
             var seconds = milliseconds.Value / 1000;
-            return $"Длительность: {seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}";
+            return $"{seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}";
         }
     }
     public IReadOnlyList<ObservedIssue> ResultIssues => CurrentRun?.Issues.Select(issue => issue with
         { Step = issue.Step is { } step ? MaskResult(step) : null, Code = MaskResult(issue.Code), Message = MaskResult(issue.Message) }).ToArray() ?? [];
     public IReadOnlyList<ResultArtifact> ResultArtifacts => CurrentRun is not { } run ? [] : run.Artifacts
-        .GroupBy(artifact => ArtifactFolder(artifact.RelativePath), StringComparer.OrdinalIgnoreCase)
-        .OrderBy(group => ArtifactStageOrder(run, group.Key))
+        .GroupBy(artifact => ArtifactFolder(run, artifact.RelativePath), StringComparer.OrdinalIgnoreCase)
+        .OrderBy(group => ArtifactStageOrder(run, group.Key == "prepared" ? "v8.prepare" : ArtifactStage(run, group.Key)))
         .ThenBy(group => group.Key.StartsWith("results/tests/", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
         .ThenBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group =>
         {
             var available = group.Any(artifact => new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath) is not null ||
                 IsRemoteMode && RemoteArtifactLoader is not null && artifact.RelativePath.StartsWith("results/",StringComparison.Ordinal) && artifact.Sha256.Length == 64 && artifact.Size <= 64 * 1024 * 1024);
+            var stage = ArtifactStage(run, group.Key);
             var name = group.Key switch
             {
-                "results/tests/syntax" => "Синтаксическая проверка · результаты", "results/diagnostics/syntax" => "Синтаксическая проверка · диагностика",
-                "results/tests/yaxunit" => "YAxUnit · результаты", "results/tests/va" => "Vanessa Automation · результаты",
-                "results/diagnostics/va" => "Vanessa Automation · диагностика", "results/diagnostics/yaxunit" => "YAxUnit · диагностика",
-                "results/publications/report.publish" => "Отчёты", "results/publications/release.publish" => "Публикация релиза",
+                "results/publications/report.publish" => "Файлы отчёта",
+                "prepared" => "Подготовленная база", "steps" => "Журналы этапов",
+                _ when stage.Length != 0 && group.Key.StartsWith("results/diagnostics/", StringComparison.Ordinal) => "Диагностика",
+                _ when stage == "sonar.scan" || stage.Length != 0 && group.Key.StartsWith("results/tests/", StringComparison.Ordinal) => "Результаты",
+                "results/publications/release.publish" => "Файлы публикации",
                 "." => "Каталог сборки", "results" => "Результаты и файлы сборки", _ => group.Key
             };
-            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? IsRemoteMode ? "Получить и открыть" : "Открыть папку" : "Папка или файлы недоступны");
+            return new ResultArtifact(MaskResult(name), group.Key, group.Count(), available, available ? IsRemoteMode ? "Получить и открыть" : "Открыть папку" : "Недоступно");
         }).ToArray();
-    private static int ArtifactStageOrder(RunObservation run, string folder)
+    private bool serviceArtifactsExpanded;
+    public bool ServiceArtifactsExpanded
     {
-        var step = folder.ToLowerInvariant() switch
+        get => serviceArtifactsExpanded;
+        set
         {
-            "prepared" => "v8.prepare",
+            if (serviceArtifactsExpanded == value) return;
+            serviceArtifactsExpanded = value;
+            Changed(nameof(ServiceArtifactsExpanded));
+        }
+    }
+
+    public IReadOnlyList<ResultArtifactSection> ResultArtifactSections => CurrentRun is not { } run ? [] : ResultArtifacts
+        .GroupBy(folder => ArtifactStage(run, folder.RelativePath))
+        .Select(group =>
+        {
+            var stage = run.Plan.FirstOrDefault(stage => stage.Id == group.Key);
+            var name = group.Key switch
+            {
+                "v8.syntax" => "Синтаксическая проверка",
+                "v8.test.yaxunit" => "YAxUnit",
+                "v8.test.va" => "Vanessa Automation · общие результаты",
+                "sonar.scan" => "SonarQube",
+                "report.publish" => "Отчеты Allure",
+                "release.publish" => "Публикация релиза",
+                "" => "Служебные файлы",
+                _ => stage?.Name ?? group.Key
+            };
+            var kind = group.Key.StartsWith("v8.test.va.", StringComparison.Ordinal) || stage?.VaGroupIndex is not null
+                ? "v8.test.va" : group.Key;
+            return new ResultArtifactSection(MaskResult(name), kind, MaskResult(stage?.GroupDetails ?? ""), group.ToArray());
+        }).OrderBy(section => section.Kind.Length == 0).ToArray();
+
+    private static string ArtifactStage(RunObservation run, string folder) => folder switch
+    {
+            _ when IsVanessaFolder(folder) && folder.Count(ch => ch == '/') == 3 =>
+                VanessaArtifactStage(run, folder[(folder.LastIndexOf('/') + 1)..])?.Id ?? "",
             "results/tests/syntax" or "results/diagnostics/syntax" => "v8.syntax",
             "results/tests/yaxunit" or "results/diagnostics/yaxunit" => "v8.test.yaxunit",
             "results/tests/va" or "results/diagnostics/va" => "v8.test.va",
+            "results/sonar" or "results/sonar/sonar.scan" => "sonar.scan",
             "results/publications/report.publish" => "report.publish",
             "results/publications/release.publish" => "release.publish",
-            _ => null
-        };
-        return run.Plan.Where(stage => stage.Id == step || step == "v8.test.va" &&
-                (stage.VaGroupIndex is not null || stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal) && !stage.IsVaBarrier))
+            _ => ""
+    };
+
+    private static int ArtifactStageOrder(RunObservation run, string step) =>
+        run.Plan.Where(stage => stage.Id == step || step == "v8.test.va" && !stage.IsVaBarrier &&
+            (stage.VaGroupIndex is not null || stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal)))
             .Select(stage => stage.Order).DefaultIfEmpty(int.MaxValue).Min();
-    }
-    private static string ArtifactFolder(string path)
+
+    private static bool IsVanessaFolder(string path) => path.StartsWith("results/tests/va/", StringComparison.Ordinal) ||
+        path.StartsWith("results/diagnostics/va/", StringComparison.Ordinal);
+
+    private static PlannedStage? VanessaArtifactStage(RunObservation run, string folder)
     {
-        var parts = path.Replace('\\', '/').Split('/');
+        var groups = run.Plan.Where(stage => !stage.IsVaBarrier &&
+            (stage.VaGroupIndex is not null || stage.Kind == "v8.test.va" || stage.Id.StartsWith("v8.test.va.", StringComparison.Ordinal)));
+        return groups.FirstOrDefault(stage => stage.VaGroupIndex is { } index && folder == $"v8.test.va.{index + 1}") ??
+            groups.FirstOrDefault(stage => stage.Id == folder);
+    }
+
+    internal static string ArtifactFolder(RunObservation run, string path)
+    {
+        path = path.Replace('\\', '/');
+        var parts = path.Split('/');
         if (parts.Length == 1) return ".";
         var depth = parts[0] == "results" && parts.Length >= 3 ? 2 : 1;
         if (parts.Length >= 4 && parts[0] == "results" && parts[1] is "tests" or "diagnostics" or "publications") depth = 3;
+        if (parts.Length >= 5 && IsVanessaFolder(path) && VanessaArtifactStage(run, parts[3]) is not null)
+            depth = 4;
         return string.Join('/', parts.Take(depth));
     }
     private string MaskResult(string value)
     { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
     private void ResultChanged()
-    { foreach (var name in new[] { nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts) }) Changed(name); }
+    { foreach (var name in new[] { nameof(ResultRows), nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDuration), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultFailureDescription), nameof(ResultArtifacts), nameof(ResultArtifactSections) }) Changed(name); }
     public string? GetArtifactFolder(ResultArtifact artifact)
     {
-        if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&
+        if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(run, item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&
             new ResultLinks().ResolveArtifact(run.Root, item.RelativePath) is not null)) return null;
         return artifact.RelativePath == "." ? run.Root : new ResultLinks().ResolveArtifact(run.Root, artifact.RelativePath);
     }

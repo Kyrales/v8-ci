@@ -38,7 +38,7 @@ public partial class ServersView
             if (Shell.Documents != documents || selected?.Id != profile.Id) throw new IOException("Проект или сервер изменились. Откройте мастер заново.");
             if (!Shell.Operations.CanUseProject(documents.Project)) throw new IOException("Проект занят другой операцией.");
             await RequirePublicationConnectionAsync(inputs,profile,transport,desktop,ct);
-            if(inputs.UpdateRegistry==true&&RegistryDockerConfig.ForDesktop(LocalOwner(documents))!=inputs.RegistryDockerConfigDirectory)
+            if(inputs.UpdateRegistry==true&&!inputs.PublishWorkingTag&&RegistryDockerConfig.ForDesktop(LocalOwner(documents))!=inputs.RegistryDockerConfigDirectory)
                 throw new IOException("Каталог авторизации Docker изменился. Проверьте состав повторно.");
             await using var inputLease=await AcquireServerInputLeaseAsync(profile,ct);
             var previousRemoteId=await new ServerImageBuild(transport,profile).ReadTransferTargetIdAsync(reference,ct);
@@ -159,7 +159,7 @@ public partial class ServersView
         using var preparationCheck=artifact is null?AcquireTransferLease(checkpoint.DeliveryId):null;
         var reference=artifact?.Image.Reference ?? LocalImageBuild.Reference(checkpoint.Inputs,checkpoint.Inputs.TargetRepository!);
         var session=new LocalImageBuildSession(reference) {ServerTarget=current,ServerTransport=transport};
-        if(checkpoint.Inputs.UpdateRegistry==true)
+        if(checkpoint.Inputs.UpdateRegistry==true&&!checkpoint.Inputs.PublishWorkingTag)
             session.Publication=ReadLocalPublication(checkpoint.DeliveryId,reference);
         Shell.LocalImageTransfers[(key,profile.Id)]=session;
         ShowLocalBuildStatus(key,session);
@@ -250,10 +250,11 @@ public partial class ServersView
                 }
                 profile=UpdateTransfer(profile,key,checkpoint.DeliveryId,current=>current with
                 {
-                    LocalImageDelivery=artifact.Inputs.UpdateRegistry==true
+                    LocalImageDelivery=artifact.Inputs.UpdateRegistry==true&&!artifact.Inputs.PublishWorkingTag
                         ? current.LocalImageDelivery! with { Stage="delivered",DeliveredImage=result with { Log="" } } : null
                 });
                 session.DeliveryResult=result;
+                if(artifact.Inputs.PublishWorkingTag)session.Publication=result.Publication;
                 session.Report(new("complete","CI-образ готов на ПК и на сервере"));
                 if (Shell.Documents is { } documents && LocalProjectKey.From(documents)==key && selected?.Id==profile.Id)
                 { profiles.Clear(); profiles.AddRange(LoadProfiles()); selected=profile; Shell.RefreshConnectedProfile(profile); }
@@ -263,7 +264,7 @@ public partial class ServersView
         { session.DeliveryError="Локальный образ сохранён. Доставка требует проверки: "+error.Message; session.DeliveryUncertain=true; }
         try
         {
-            if (deliveryLease is not null && artifact.Inputs.UpdateRegistry == true && !ct.IsCancellationRequested)
+            if (deliveryLease is not null && artifact.Inputs.UpdateRegistry == true && !artifact.Inputs.PublishWorkingTag && !ct.IsCancellationRequested)
             {
                 profile=store.Load(key).SingleOrDefault(item=>item.Id==profile.Id)??throw new IOException("Профиль доставки недоступен.");
                 if(profile.LocalImageDelivery?.DeliveryId!=checkpoint.DeliveryId) return;

@@ -38,14 +38,16 @@ pub fn resolve_config_for_selection(
     selected: &crate::domain::StageSelection,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    let structure = validate_structure(&raw, &request)?;
+    let structure = selection_structure(&raw, &request)?;
     let actual = crate::planner::Planner::catalog(&structure).map_err(|error| {
         ConfigError::InvalidGraphInput {
             step: structure.pipeline.clone(),
             required: error.to_string(),
         }
     })?;
-    if catalog.fingerprint != actual.fingerprint {
+    if catalog.fingerprint != actual.fingerprint
+        || serde_json::to_value(&catalog.nodes).ok() != serde_json::to_value(&actual.nodes).ok()
+    {
         return Err(ConfigError::InvalidGraphInput {
             step: structure.pipeline,
             required: "Каталог этапов устарел. Повторите проверку".into(),
@@ -57,6 +59,9 @@ pub fn resolve_config_for_selection(
             step: structure.pipeline.clone(),
             required: error.to_string(),
         })?;
+    if structure.databases.is_some() {
+        validate_stage_databases(catalog, Some(selected))?;
+    }
     let mut positions = BTreeSet::new();
     let mut kinds = BTreeSet::new();
     for (position, node) in catalog
@@ -150,7 +155,7 @@ fn resolve_config_with_scope(
             })
             .is_some_and(|steps| {
                 let mut has_builder = false;
-                for step in steps {
+                for step in &steps.steps {
                     let name = match step {
                         RawStepSpec::Short(name) => name.as_str(),
                         RawStepSpec::Extended(step) => step.step.as_str(),
@@ -169,7 +174,7 @@ fn resolve_config_with_scope(
         raw.pipelines
             .iter()
             .filter(|(name, _)| selected_pipeline.is_none_or(|selected| selected == name.as_str()))
-            .flat_map(|(_, steps)| steps.iter())
+            .flat_map(|(_, definition)| definition.steps.iter())
             .filter_map(|step| {
                 let identity = match step {
                     RawStepSpec::Short(name) => name.as_str(),
@@ -206,13 +211,21 @@ fn resolve_config_with_scope(
         })
     });
     let uses_executor = uses_infobase
-        || scope.as_ref().is_some_and(|scope| {
-            scope
-                .selection
-                .ids
-                .iter()
-                .any(|id| id.as_str().starts_with("exec."))
-        });
+        || scope.as_ref().map_or_else(
+            || {
+                raw.pipelines
+                    .iter()
+                    .filter(|(name, _)| selected_pipeline.is_none_or(|selected| selected == name.as_str()))
+                    .flat_map(|(_, definition)| definition.steps.iter())
+                    .any(|step| matches!(step, RawStepSpec::Extended(spec) if spec.step == "exec"))
+            },
+            |scope| {
+                scope.catalog.nodes.iter().any(|node| {
+                    node.step == crate::domain::StageDescriptor::Exec
+                        && scope.selection.ids.contains(&node.id)
+                })
+            },
+        );
 
     let mut redactions = RedactionSet::default();
     let executor = resolve_executor(
@@ -259,18 +272,20 @@ fn resolve_config_with_scope(
         .pipelines
         .iter()
         .filter(|(name, _)| scope.as_ref().is_none_or(|scope| *name == &scope.pipeline))
-        .map(|(name, steps)| {
+        .map(|(name, definition)| {
+            let steps = &definition.steps;
             if let Some(scope) = &scope {
                 let mut selected_steps = Vec::new();
                 for (position, step) in steps.iter().enumerate() {
                     if scope.positions.contains(&position) {
-                        selected_steps.extend(resolve_pipeline(std::slice::from_ref(step), &raw.source_dir, raw.env.as_ref(), policy, &mut redactions)?.steps);
+                        selected_steps.extend(resolve_pipeline(std::slice::from_ref(step), definition.expanded, &raw.source_dir, raw.env.as_ref(), policy, &mut redactions)?.steps);
                     }
                 }
-                return Ok((name.clone(), PipelineConfig { execution_mode: if steps.iter().any(|step| matches!(step, RawStepSpec::Extended(step) if step.needs.is_present())) { PipelineExecutionMode::Graph } else { PipelineExecutionMode::Legacy }, steps: selected_steps }));
+                return Ok((name.clone(), PipelineConfig { execution_mode: if definition.expanded || steps.iter().any(|step| matches!(step, RawStepSpec::Extended(step) if step.needs.is_present())) { PipelineExecutionMode::Graph } else { PipelineExecutionMode::Legacy }, steps: selected_steps }));
             }
             resolve_pipeline(
                 steps,
+                definition.expanded,
                 &raw.source_dir,
                 raw.env.as_ref(),
                 policy,
@@ -279,61 +294,13 @@ fn resolve_config_with_scope(
             .map(|pipeline| (name.clone(), pipeline))
         })
         .collect::<Result<_, _>>()?;
-    if let InfobaseConfig::Server(server) = &infobase {
-        server.databases.validate_names()?;
+    if matches!(infobase, InfobaseConfig::Server(_)) && scope.is_none() && segment_steps.is_none() {
         let selected = request.pipeline.as_ref().or(raw.default_pipeline.as_ref());
-        for (name, pipeline) in &pipelines {
-            if selected.is_some_and(|selected| selected != name) {
-                continue;
-            }
-            if pipeline.steps.iter().any(|step| {
-                matches!(
-                    step,
-                    StepSpec::BuiltIn {
-                        step: StepKind::Syntax,
-                        ..
-                    }
-                )
-            }) {
-                let syntax = server
-                    .databases
-                    .syntax
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .ok_or(ConfigError::InvalidDatabaseAssignments)?;
-                if [
-                    server.databases.prepare.as_str(),
-                    server.databases.yaxunit.as_str(),
-                ]
-                .into_iter()
-                .chain(server.databases.va_names())
-                .any(|name| name.trim().to_lowercase() == syntax.to_lowercase())
-                {
-                    return Err(ConfigError::InvalidDatabaseAssignments);
-                }
-            }
-            let groups = pipeline
-                .steps
-                .iter()
-                .filter(|step| {
-                    matches!(
-                        step,
-                        StepSpec::BuiltIn {
-                            step: StepKind::Va,
-                            ..
-                        }
-                    )
-                })
-                .count();
-            let databases = server.databases.va_names().len();
-            if scope.is_none() && groups > 0 && groups != databases {
-                return Err(ConfigError::VaDatabaseCount {
-                    pipeline: name.clone(),
-                    groups,
-                    databases,
-                });
-            }
+        for name in pipelines.keys().filter(|name| selected.is_none_or(|selected| selected == *name)) {
+            super::structure::validate_normalized_structure(&raw, &Selection {
+                profile: selected_profile.clone(),
+                pipeline: Some(name.clone()),
+            })?;
         }
     }
     let allure = raw
@@ -444,6 +411,7 @@ fn resolve_config_with_scope(
         .or(raw.default_pipeline);
     Ok(ResolvedConfig {
         runtime_requires_runner: uses_infobase,
+        assignments_from_plan: false,
         sonar,
         execution_scope: scope,
         syntax: raw.syntax,
@@ -459,6 +427,7 @@ fn resolve_config_with_scope(
         infobase,
         prepare,
         pipelines,
+        expanded_pipelines: raw.pipelines.into_iter().filter(|(_, definition)| definition.expanded).collect(),
         allure,
         gitflic,
         gitlab,
@@ -879,18 +848,20 @@ fn freeze_syntax_exceptions(
 
 fn resolve_pipeline(
     raw: &[RawStepSpec],
+    expanded: bool,
     source_dir: &Path,
     env: &dyn EnvSource,
     policy: &HostPolicy,
     redactions: &mut RedactionSet,
 ) -> Result<PipelineConfig, ConfigError> {
-    parse_pipeline(raw, |spec| {
+    parse_pipeline_form(raw, expanded, |spec| {
         resolve_exec(spec, source_dir, env, policy, redactions)
     })
 }
 
-pub(super) fn parse_pipeline<E>(
+pub(super) fn parse_pipeline_form<E>(
     raw: &[RawStepSpec],
+    expanded: bool,
     mut exec: impl FnMut(&RawExecSpec) -> Result<E, ConfigError>,
 ) -> Result<PipelineConfig<E>, ConfigError> {
     let steps = raw
@@ -905,7 +876,7 @@ pub(super) fn parse_pipeline<E>(
                 extensions: None,
             }),
             RawStepSpec::Extended(spec) if spec.step == "exec" => {
-                if spec.needs.is_present()
+                if (!expanded && spec.needs.is_present())
                     || spec.retry.is_present()
                     || spec.tag.is_present()
                     || spec.untag.is_present()
@@ -1003,7 +974,11 @@ pub(super) fn parse_pipeline<E>(
                             values
                                 .iter()
                                 .map(|value| {
-                                    parse_step(value).map(|_| crate::domain::StepId::new(value))
+                                    if expanded {
+                                        Ok(crate::domain::StepId::new(value))
+                                    } else {
+                                        parse_step(value).map(|_| crate::domain::StepId::new(value))
+                                    }
                                 })
                                 .collect::<Result<_, _>>()?,
                         ),
@@ -1027,7 +1002,7 @@ pub(super) fn parse_pipeline<E>(
             }
         })
         .collect::<Result<_, _>>()?;
-    let execution_mode = if raw
+    let execution_mode = if expanded || raw
         .iter()
         .any(|step| matches!(step, RawStepSpec::Extended(spec) if spec.needs.is_present()))
     {
@@ -1039,7 +1014,7 @@ pub(super) fn parse_pipeline<E>(
         steps,
         execution_mode,
     };
-    validate_va_block(&pipeline)?;
+    if !expanded { validate_va_block(&pipeline)?; }
     Ok(pipeline)
 }
 
@@ -1128,6 +1103,29 @@ fn resolve_exec(
     })
 }
 
+fn local_allure_project(source_dir: &Path) -> String {
+    for parent in source_dir.ancestors() {
+        let git = parent.join(".git");
+        if !git.exists() {
+            continue;
+        }
+        let directory = if git.is_file() {
+            std::fs::read_to_string(&git)
+                .ok()
+                .and_then(|line| line.trim().strip_prefix("gitdir: ").map(|p| parent.join(p)))
+                .unwrap_or(git)
+        } else {
+            git
+        };
+        let head = std::fs::read_to_string(directory.join("HEAD")).unwrap_or_default();
+        if let Some(branch) = head.trim().strip_prefix("ref: refs/heads/") {
+            return crate::ci_context::CiContext::slug_for_ref(branch);
+        }
+        break;
+    }
+    "local".to_owned()
+}
+
 fn resolve_allure(
     raw: &RawAllureConfig,
     source_dir: &Path,
@@ -1142,9 +1140,31 @@ fn resolve_allure(
     validate_publication("allure", &service_url)?;
     Ok(AllureConfig {
         service_url,
-        project_id: interpolate(&raw.project_id, env, policy)?,
+        project_id: match interpolate(&raw.project_id, env, policy) {
+            Err(ConfigError::MissingEnv { .. } | ConfigError::EnvNotAllowed { .. })
+                if raw.project_id == "${ALLURE_PROJECT_ID}" =>
+            {
+                local_allure_project(source_dir)
+            }
+            Ok(value) if value.trim().is_empty() => local_allure_project(source_dir),
+            result => result?,
+        },
         request_timeout: parse_duration(&raw.request_timeout)?,
-        locks: resolve_lock(&raw.locks, source_dir, env, policy)?,
+        locks: match &raw.locks {
+            Some(locks) if locks.root != "${ALLURE_LOCK_ROOT}" => {
+                resolve_lock(locks, source_dir, env, policy)?
+            }
+            legacy => LockConfig {
+                mode: LockMode::Local,
+                root: crate::user_storage::path("service/allure-locks").map_err(|error| {
+                    ConfigError::Io {
+                        path: "service/allure-locks".into(),
+                        message: error.to_string(),
+                    }
+                })?,
+                timeout: parse_duration(legacy.as_ref().map_or("30s", |locks| &locks.timeout))?,
+            },
+        },
         publish_mode: raw.publish_mode,
     })
 }
@@ -1569,7 +1589,6 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
         }
     }
     if let InfobaseConfig::Server(server) = &config.infobase {
-        server.databases.validate_names()?;
         validate_resolved_lock(&server.locks, &config.policy)?;
     }
     if let Some(allure) = &config.allure {
@@ -1585,10 +1604,12 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
     if let Some(telegram) = &config.telegram {
         validate_publication("telegram", &telegram.api_url)?;
     }
-    for pipeline in config.pipelines.values() {
-        validate_va_block(pipeline)?;
+    for (name, pipeline) in &config.pipelines {
+        if !config.expanded_pipelines.contains_key(name) {
+            validate_va_block(pipeline)?;
+        }
         if config.version == 2 && config.execution_scope.is_none() {
-            validate_v2_pipeline(pipeline)?;
+            validate_v2_pipeline(pipeline, !config.expanded_pipelines.contains_key(name))?;
         }
         let kinds: BTreeSet<StepKind> = pipeline
             .steps
@@ -1634,7 +1655,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
+fn validate_v2_pipeline(pipeline: &PipelineConfig, require_cleanup: bool) -> Result<(), ConfigError> {
     let positions = pipeline
         .steps
         .iter()
@@ -1703,12 +1724,14 @@ fn validate_v2_pipeline(pipeline: &PipelineConfig) -> Result<(), ConfigError> {
         })?;
     let cleanup = positions
         .iter()
-        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position))
-        .ok_or_else(|| ConfigError::InvalidGraphInput {
+        .find_map(|(position, kind)| (*kind == StepKind::Cleanup).then_some(*position));
+    if require_cleanup && cleanup.is_none() {
+        return Err(ConfigError::InvalidGraphInput {
             step: "schema-v2".to_owned(),
             required: "terminal v8.cleanup".to_owned(),
-        })?;
-    if cleanup != pipeline.steps.len().saturating_sub(1) || cleanup <= prepare {
+        });
+    }
+    if cleanup.is_some_and(|position| position != pipeline.steps.len().saturating_sub(1) || position <= prepare) {
         return Err(ConfigError::InvalidGraphInput {
             step: "v8.cleanup".to_owned(),
             required: "last step after v8.prepare".to_owned(),
@@ -1840,7 +1863,6 @@ pub async fn validate_runtime(
     }
 
     if let InfobaseConfig::Server(server) = &config.infobase {
-        server.databases.validate_names()?;
         verify_shared_lock_root_runtime(&server.locks, &config.policy)?;
     }
     if let Some(allure) = &config.allure {
@@ -1852,35 +1874,25 @@ pub async fn validate_runtime(
     }
 
     if let InfobaseConfig::Server(server) = &config.infobase {
-        let references = if let Some(scope) = &config.execution_scope {
-            let mut references = Vec::new();
-            for node in scope
-                .catalog
-                .nodes
-                .iter()
-                .filter(|node| scope.selection.ids.contains(&node.id))
-            {
-                let crate::domain::StageDescriptor::BuiltIn { kind } = node.step else {
-                    continue;
-                };
-                let reference = match kind {
-                    StepKind::Prepare => Some(server.databases.prepare.as_str()),
-                    StepKind::Syntax => server.databases.syntax.as_deref(),
-                    StepKind::Yaxunit => Some(server.databases.yaxunit.as_str()),
-                    StepKind::Va => node
-                        .va_group
-                        .as_ref()
-                        .and_then(|group| group.database.as_deref())
-                        .or(Some(server.databases.va.as_str())),
-                    _ => None,
-                };
-                if let Some(reference) = reference
-                    && !references.contains(&reference.trim())
-                {
-                    references.push(reference.trim());
-                }
-            }
-            references
+        let pipeline = config.execution_scope.as_ref().map(|scope| scope.pipeline.as_str())
+            .or(config.default_pipeline.as_deref());
+        let plan;
+        let references = if config.assignments_from_plan {
+            [
+                Some(server.databases.prepare.trim()),
+                server.databases.syntax.as_deref(),
+                Some(server.databases.yaxunit.trim()),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(server.databases.va_names())
+            .filter(|reference| !reference.is_empty())
+            .collect()
+        } else if let Some(name) = pipeline {
+            plan = crate::planner::Planner::build(config, name).map_err(|error| ConfigError::InvalidGraphInput {
+                step: name.to_owned(), required: error.to_string(),
+            })?;
+            plan.nodes().iter().filter_map(|node| node.database_reference()).collect::<Vec<_>>()
         } else {
             [
                 server.databases.prepare.trim(),
@@ -2023,6 +2035,34 @@ mod tests {
         ) -> Result<bool, ConfigError> {
             self.calls.lock().unwrap().push(format!("image_path:{path}"));
             Ok(true)
+        }
+    }
+
+    #[test]
+    fn local_allure_uses_branch_slug_and_handles_detached_head() {
+        let checkout = tempfile::tempdir().unwrap();
+        let git = checkout.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/Feature/my_branch\n").unwrap();
+        assert_eq!(local_allure_project(checkout.path()), "feature-my-branch");
+        std::fs::write(git.join("HEAD"), "deadbeef\n").unwrap();
+        assert_eq!(local_allure_project(checkout.path()), "local");
+    }
+
+    #[test]
+    fn allure_uses_stable_user_locks_without_project_environment() {
+        for locks in ["", "  locks: { mode: shared, root: '${ALLURE_LOCK_ROOT}' }\n"] {
+            let yaml = format!(
+                "version: 1\ninfobase: {{ type: file }}\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n{locks}pipelines: {{ ci: [v8.prepare, v8.test.yaxunit, report.publish] }}\n",
+            );
+            let raw: RawConfig = serde_yaml::from_str(&yaml).unwrap();
+            let config = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+            let lock = config.allure.unwrap().locks;
+            assert_eq!(lock.mode, LockMode::Local);
+            assert_eq!(
+                lock.root,
+                crate::user_storage::path("service/allure-locks").unwrap()
+            );
         }
     }
 

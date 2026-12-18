@@ -21,11 +21,16 @@ public sealed class ExternalComparison
     public string Path { get; }
     public string DiskText { get; }
     public string DraftText { get; }
+    internal string DiskDiffText { get; }
+    internal string DraftDiffText { get; }
     internal ExternalComparison(DocumentSet owner, ConfigurationDocument document, byte[]? bytes)
     {
         Owner = owner; Path = document.Path; Bytes = bytes;
-        DiskText = document.ReviewText(new ConfigurationDocument(document.Path, document.Role, bytes, document.ProtectionAlias).OriginalText);
+        var disk = new ConfigurationDocument(document.Path, document.Role, bytes, document.ProtectionAlias).OriginalText;
+        DiskText = document.ReviewText(disk);
         DraftText = document.ReviewText(document.Draft); DraftHash = document.DraftHash;
+        DiskDiffText = document.ReviewText(disk);
+        DraftDiffText = document.ReviewText(document.Draft);
     }
 }
 
@@ -66,6 +71,16 @@ public sealed class DocumentSet
         Project = project; ConfigurationPath = configurationPath;
         ConfigurationRoot = Path.GetDirectoryName(configurationPath)!;
         formatPreferences = new FormatPreferences(project.Id, preferencesRoot);
+    }
+
+    // Validate a modal edit against a detached copy, including environment changes.
+    internal DocumentSet StageSettingsCopy()
+    {
+        var copy = new DocumentSet(Project, ConfigurationPath, null);
+        foreach (var source in Documents.Where(d => d.IsEnvironment ||
+            d.Role is DocumentRole.Orchestrator or DocumentRole.Runner or DocumentRole.RunnerLocal))
+            copy.documents.Add(source.Path, new ConfigurationDocument(source.Path, source.Role, null) { Draft = source.Draft });
+        return copy;
     }
 
     // A copy builds permissions from its exact prepared bytes before publishing anything.
@@ -172,7 +187,7 @@ public sealed class DocumentSet
     {
         try { return await RefreshRunnerReferencesCoreAsync(ct, retainDetachedDrafts).ConfigureAwait(false); }
         catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
-        { ReferenceDiagnostics = ["Некорректный путь файла проекта runner."]; Notify(); return false; }
+        { ReferenceDiagnostics = ["Некорректный путь к файлу настроек проекта."]; Notify(); return false; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { ReferenceDiagnostics = ["Не удалось прочитать связанный файл настроек."]; Notify(); return false; }
     }
@@ -193,7 +208,7 @@ public sealed class DocumentSet
             if (File.Exists(local)) required.TryAdd(local, DocumentRole.RunnerLocal);
             ReferenceDiagnostics = [];
         }
-        else ReferenceDiagnostics = ["Путь проекта runner требует выбранного источника переменных окружения."];
+        else ReferenceDiagnostics = ["Для пути к файлу настроек проекта выберите источник переменных окружения."];
         var diagnostics = ReferenceDiagnostics.ToList();
         if (required.Any(entry => documents.TryGetValue(entry.Key, out var existing) && existing.Role != entry.Value))
         {
@@ -278,18 +293,186 @@ public sealed class DocumentSet
         FindYaml(Get(documentPath).YamlRoot, keys) is YamlScalarNode scalar &&
         FieldValidation.ToJson(scalar) is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 
+    internal void PutSchemaVersionFirst()
+    {
+        var document = Get(ConfigurationPath);
+        if (document.YamlRoot is not YamlMappingNode { Anchor.IsEmpty: true, Tag.IsEmpty: true } root ||
+            root.Children.Count == 0) return;
+        var entries = root.Children.ToArray();
+        var index = Array.FindIndex(entries, entry => entry.Key is YamlScalarNode { Value: "version" });
+        if (index < 0)
+        {
+            SetStageValue(document.Path, ["version"], JsonValue.Create(2));
+            return;
+        }
+        if (index == 0 || entries[index].Value is not YamlScalarNode value) return;
+        var key = entries[index].Key;
+        var text = document.Draft;
+        var first = entries[0].Key;
+        if (root.Style == MappingStyle.Flow)
+        {
+            int start = (int)key.Start.Index, end = (int)value.End.Index;
+            var comma = text.IndexOf(',', (int)entries[index - 1].Value.End.Index, start - (int)entries[index - 1].Value.End.Index);
+            if (comma < 0 || !text.AsSpan(comma + 1, start - comma - 1).Trim().IsEmpty) return;
+            document.Draft = text.Remove(comma, end - comma).Insert((int)first.Start.Index, text[start..end] + ", ");
+            return;
+        }
+        if (key.Start.Line != value.End.Line || key.Start.Column != first.Start.Column) return;
+        var lineStart = (int)key.Start.Index - (int)key.Start.Column + 1;
+        var lineEnd = text.IndexOf('\n', (int)value.End.Index);
+        var firstLineStart = (int)first.Start.Index - (int)first.Start.Column + 1;
+        if (!text.AsSpan(lineStart, (int)key.Start.Index - lineStart).Trim().IsEmpty ||
+            !text.AsSpan(firstLineStart, (int)first.Start.Index - firstLineStart).Trim().IsEmpty) return;
+        if (lineEnd >= 0)
+            document.Draft = text.Remove(lineStart, lineEnd + 1 - lineStart).Insert(firstLineStart, text[lineStart..(lineEnd + 1)]);
+        else
+        {
+            var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            document.Draft = text[..lineStart].Insert(firstLineStart, text[lineStart..] + newline);
+        }
+    }
+
+    internal void PrepareSchemaVersionForSave()
+    {
+        var config = Get(ConfigurationPath);
+        if (Recovery is not null || !config.IsDirty || !config.IsSyntaxValid || config.IsReadOnly ||
+            config.YamlRoot is not YamlMappingNode { Anchor.IsEmpty: true, Tag.IsEmpty: true } root) return;
+        if (config.SchemaVersion == 2 || !root.Children.ContainsKey(new YamlScalarNode("version")) &&
+            root.Children.TryGetValue(new YamlScalarNode("pipelines"), out var pipelines) && pipelines is YamlMappingNode)
+            PutSchemaVersionFirst();
+    }
+
+    // Keep an unrelated pipeline and its comments intact when adding a common setting.
+    internal void SetStageValue(string path, string[] keys, JsonNode? value)
+    {
+        var document = Get(path);
+        RequireEditableSyntax(document);
+        var text = document.Draft;
+        var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        var parent = document.YamlRoot as YamlMappingNode;
+        for (var i = 0; i < keys.Length && parent is not null; i++)
+        {
+            if (!parent.Anchor.IsEmpty || !parent.Tag.IsEmpty)
+                throw new InvalidOperationException("Измените YAML с якорями в редакторе файлов.");
+            var pair = parent.Children.FirstOrDefault(p => p.Key is YamlScalarNode key && key.Value == keys[i]);
+            if (pair.Key is null)
+            {
+                if (value is null) return;
+                var json = JsonSerializer.Serialize(value, JsonOptions);
+                if (parent.Style == MappingStyle.Flow)
+                {
+                    for (int j = keys.Length - 1; j > i; j--) json = "{" + keys[j] + ": " + json + "}";
+                    ApplyPatch(path, new TextPatch((int)parent.Start.Index + 1, 0,
+                        keys[i] + ": " + json + (parent.Children.Count == 0 ? "" : ", ")));
+                    return;
+                }
+                if (parent.Children.Count == 0) break;
+                var first = parent.Children.Keys.First();
+                var column = (int)first.Start.Column - 1;
+                var start = (int)first.Start.Index - column;
+                if (!text.AsSpan(start, column).Trim().IsEmpty) break;
+                var entry = string.Join(newline, keys.Skip(i).Select((key, level) =>
+                    new string(' ', column + 2 * level) + key + ":")) + " " + json + newline;
+                ApplyPatch(path, new TextPatch(start, 0, entry));
+                return;
+            }
+            if (!pair.Value.Anchor.IsEmpty || !pair.Value.Tag.IsEmpty)
+                throw new InvalidOperationException("Измените YAML с якорями в редакторе файлов.");
+            if (i == keys.Length - 1)
+            {
+                if (pair.Value is YamlSequenceNode { Style: SequenceStyle.Block } sequence &&
+                    value is JsonArray list && sequence.Children.Count != 0 && list.Count != 0)
+                {
+                    // A YAML block end may include comments belonging to the next section.
+                    // Only touch the actual lines of removed flags and append new ones.
+                    var desired = list.Select(item => item!.GetValue<string>()).ToList();
+                    var patches = new List<TextPatch>();
+                    foreach (var item in sequence.Children)
+                    {
+                        if (item is not YamlScalarNode scalar || scalar.Value is null || !scalar.Anchor.IsEmpty ||
+                            !scalar.Tag.IsEmpty || scalar.Start.Line != scalar.End.Line)
+                            throw new InvalidOperationException("Проверьте список режимов в редакторе YAML.");
+                        if (desired.Remove(scalar.Value)) continue;
+                        var line = text.LastIndexOf('\n', (int)item.Start.Index) + 1;
+                        var end = text.IndexOf('\n', (int)item.End.Index);
+                        patches.Add(new TextPatch(line, (end < 0 ? text.Length : end + 1) - line, ""));
+                    }
+                    var updated = text;
+                    if (desired.Count != 0)
+                    {
+                        var last = sequence.Children.Last();
+                        var end = text.IndexOf('\n', (int)last.End.Index);
+                        var indent = new string(' ', (int)sequence.Start.Column - 1);
+                        var lines = string.Join(newline, desired.Select(mode => indent + "- " + mode));
+                        if (end < 0)
+                        {
+                            updated += newline + lines;
+                            if (patches.LastOrDefault() is { } removal && removal.Start + removal.Length == text.Length)
+                                updated = text + lines;
+                        }
+                        else updated = updated.Insert(end + 1, lines + newline);
+                    }
+                    foreach (var change in patches.AsEnumerable().Reverse()) updated = change.Apply(updated);
+                    document.Draft = updated;
+                    return;
+                }
+                if (value is not null) break;
+                if (parent.Children.Count == 1 && pair.Value is YamlScalarNode only && only.Start.Line == only.End.Line)
+                {
+                    var left = (int)pair.Key.Start.Index;
+                    var right = (int)only.End.Index;
+                    ApplyPatch(path, new TextPatch(left, right - left, parent.Style == MappingStyle.Flow ? "" : "{}"));
+                    return;
+                }
+                if (parent.Style == MappingStyle.Block && parent.Children.Count > 1 &&
+                    pair.Value is YamlScalarNode scalarValue && scalarValue.Start.Line == scalarValue.End.Line)
+                {
+                    var start = (int)pair.Key.Start.Index - (int)pair.Key.Start.Column + 1;
+                    var end = text.IndexOf('\n', (int)pair.Value.End.Index);
+                    ApplyPatch(path, new TextPatch(start, (end < 0 ? text.Length : end + 1) - start, ""));
+                    return;
+                }
+                new ConfigurationForm(this, path, GetFormat(document)!).Remove(keys);
+                return;
+            }
+            parent = pair.Value as YamlMappingNode;
+        }
+        SetYamlValue(path, keys, value);
+    }
+
     public void SetYamlValue(string documentPath, IReadOnlyList<string> keys, object? value)
     {
         if (keys.Count == 0) throw new ArgumentException("Не указан путь поля.");
         var document = Get(documentPath);
         RequireEditableSyntax(document);
         var node = FindYaml(document.YamlRoot, keys);
+        var pipeline = keys[0] == "pipelines";
         if (node is not null && node.Anchor.IsEmpty && node.Tag.IsEmpty)
         {
+            if (pipeline && value is JsonNode next &&
+                TryFindScalarEdit(FieldValidation.ToJson(node), next) is { } edit && edit.Path.Length != 0 &&
+                FindYaml(node, edit.Path) is YamlScalarNode scalar && scalar.Anchor.IsEmpty && scalar.Tag.IsEmpty)
+            {
+                SetYamlValue(documentPath, [..keys, ..edit.Path], edit.Value);
+                return;
+            }
             var start = checked((int)node.Start.Index);
             var end = checked((int)node.End.Index);
             if (node is not YamlScalarNode) end = CollectionEnd(document.Draft, node);
             var replacement = JsonSerializer.Serialize(value, JsonOptions);
+            var column = checked((int)node.Start.Column - 1);
+            if (pipeline && value is JsonArray or JsonObject &&
+                (node is YamlSequenceNode { Style: SequenceStyle.Block } or YamlMappingNode { Style: MappingStyle.Block } ||
+                 node is not YamlScalarNode && document.Draft.AsSpan(start - column, column).Trim().IsEmpty &&
+                 !Enumerable.Range(0, keys.Count).Any(length => FindYaml(document.YamlRoot, keys.Take(length).ToArray())
+                     is YamlMappingNode { Style: MappingStyle.Flow } or YamlSequenceNode { Style: SequenceStyle.Flow })))
+            {
+                var newline = document.Draft.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+                var indent = new string(' ', column);
+                var yaml = WriteYaml(ReadYamlFragment(replacement, true), newline, true).TrimEnd('\r', '\n');
+                if (yaml.EndsWith(newline + "...", StringComparison.Ordinal)) yaml = yaml[..^(newline.Length + 3)];
+                replacement = yaml.Replace(newline, newline + indent, StringComparison.Ordinal);
+            }
             if (node is not YamlScalarNode)
                 replacement += Regex.Match(document.Draft[start..end], @"\s*$", RegexOptions.CultureInvariant).Value;
             var patch = new TextPatch(start, end - start, replacement);
@@ -308,12 +491,66 @@ public sealed class DocumentSet
             { mapping = new YamlMappingNode(); parent.Children[key] = mapping; }
             parent = mapping;
         }
+        var serialized = JsonSerializer.Serialize(value, JsonOptions);
+        parent.Children[new YamlScalarNode(keys[^1])] = ReadYamlFragment(serialized, pipeline);
+        document.ProposeRewrite(WriteYaml(root, document.Draft.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n", pipeline));
+    }
+
+    private static (string[] Path, JsonNode Value)? TryFindScalarEdit(JsonNode? before, JsonNode after)
+    {
+        var path = new List<string>();
+        while (true)
+        {
+            IEnumerable<(string Key, JsonNode? Before, JsonNode? After)> children;
+            if (before is JsonObject oldMap && after is JsonObject newMap &&
+                oldMap.Select(pair => pair.Key).SequenceEqual(newMap.Select(pair => pair.Key), StringComparer.Ordinal))
+                children = oldMap.Select(pair => (pair.Key, pair.Value, newMap[pair.Key]));
+            else if (before is JsonArray oldList && after is JsonArray newList && oldList.Count == newList.Count)
+                children = oldList.Select((item, index) => (index.ToString(CultureInfo.InvariantCulture), item, newList[index]));
+            else return before is JsonValue && after is JsonValue ? (path.ToArray(), after) : null;
+            var changes = children.Where(child => !JsonNode.DeepEquals(child.Before, child.After)).Take(2).ToArray();
+            if (changes is not [{ } change] || change.After is null) return null;
+            path.Add(change.Key);
+            before = change.Before;
+            after = change.After;
+        }
+    }
+
+    private static YamlNode ReadYamlFragment(string json, bool block)
+    {
         var fragment = new YamlStream();
-        fragment.Load(new StringReader(JsonSerializer.Serialize(value, JsonOptions)));
-        parent.Children[new YamlScalarNode(keys[^1])] = fragment.Documents[0].RootNode;
-        using var output = new StringWriter(CultureInfo.InvariantCulture);
-        new YamlStream(new YamlDocument(root)).Save(output, false);
-        document.ProposeRewrite(output.ToString());
+        fragment.Load(new StringReader(json));
+        var root = fragment.Documents[0].RootNode;
+        if (block) UseBlockStyle(root);
+        return root;
+
+        static void UseBlockStyle(YamlNode node)
+        {
+            if (node is YamlMappingNode { Children.Count: > 0 } mapping)
+            {
+                mapping.Style = MappingStyle.Block;
+                foreach (var pair in mapping.Children)
+                {
+                    if (pair.Key is YamlScalarNode key && Regex.IsMatch(key.Value ?? "", "^[A-Za-z_][A-Za-z0-9_.-]*$") &&
+                        !string.Equals(key.Value, "null", StringComparison.OrdinalIgnoreCase))
+                        key.Style = ScalarStyle.Plain;
+                    UseBlockStyle(pair.Value);
+                }
+            }
+            else if (node is YamlSequenceNode { Children.Count: > 0 } sequence)
+            {
+                sequence.Style = SequenceStyle.Block;
+                foreach (var child in sequence.Children) UseBlockStyle(child);
+            }
+        }
+    }
+
+    private static string WriteYaml(YamlNode root, string newline, bool indentSequences)
+    {
+        using var output = new StringWriter(CultureInfo.InvariantCulture) { NewLine = newline };
+        var settings = indentSequences ? EmitterSettings.Default.WithIndentedSequences() : EmitterSettings.Default;
+        new YamlStream(new YamlDocument(root)).Save(new Emitter(output, settings), false);
+        return output.ToString().ReplaceLineEndings(newline);
     }
 
     private static int CollectionEnd(string text, YamlNode node)

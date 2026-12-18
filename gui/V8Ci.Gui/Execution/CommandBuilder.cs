@@ -109,10 +109,10 @@ public sealed class CommandBuilder(string executable, V8Ci.Gui.Servers.LocalImag
         var onlyStages = request switch { RunRequest run => run.OnlyStageIds, ValidateRequest validate => validate.OnlyStageIds, _ => null };
         var configForm = new ConfigurationForm(documents, documents.ConfigurationPath, "orchestrator");
         var pipelineNode = runSelection is null ? null : configForm.ReadValue(["pipelines", runSelection.Pipeline]);
-        var pipelineSteps = (pipelineNode as JsonArray ?? (pipelineNode as JsonObject)?["steps"] as JsonArray)?
-            .Select(node => node is JsonObject step ? step["step"]?.ToString() : node?.ToString()).OfType<string>().ToArray() ?? [];
-        var sonarSelected = pipelineSteps.Contains("sonar.scan") && (onlyStages is null || onlyStages.Contains("sonar.scan"));
-        var sonarOnly = sonarSelected && !(onlyStages ?? pipelineSteps).Any(step => step is not null && step.StartsWith("v8.", StringComparison.Ordinal) && step != "v8.cleanup");
+        var pipelineSteps = SelectedPipelineSteps.Read(pipelineNode, onlyStages).ToArray();
+        var sonarSelected = pipelineSteps.Any(step => step.Kind == "sonar.scan");
+        var sonarOnly = sonarSelected && !pipelineSteps.Any(step => step.Kind == "exec" ||
+            step.Kind.StartsWith("v8.", StringComparison.Ordinal) && step.Kind != "v8.cleanup");
         string? scannerImage = null;
         if (sonarSelected)
         {
@@ -199,20 +199,31 @@ public sealed class CommandBuilder(string executable, V8Ci.Gui.Servers.LocalImag
                 string Expand(string value) => Regex.Replace(value, @"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", match => environment.GetValueOrDefault(match.Groups[1].Value) ?? match.Value);
                 var host = Expand(server["server"]?.ToString() ?? "").Trim().ToLowerInvariant();
                 if (host.EndsWith(":1541", StringComparison.Ordinal)) host = host[..^5];
-                if (server["databases"] is System.Text.Json.Nodes.JsonObject databases)
-                    foreach (var database in databases.Where(item => stageSelection is not { Mode: "subset" } scope || item.Key switch {
-                        "prepare" => scope.Ids.Contains("v8.prepare") || scope.Ids.Contains("v8.make.cf") || scope.Ids.Contains("v8.make.cfe"),
-                        "syntax" => scope.Ids.Contains("v8.syntax"), "yaxunit" => scope.Ids.Contains("v8.test.yaxunit"),
-                        "va" => scope.Ids.Any(id => id == "v8.test.va" || id.StartsWith("v8.test.va.", StringComparison.Ordinal)),
-                        _ => false
-                    }).SelectMany(item => Expand(item.Value?.ToString() ?? "").Split(',').Where((value, index) => item.Key != "va" || stageSelection is not { Mode: "subset" } scope || scope.Ids.Contains("v8.test.va") || scope.Ids.Contains("v8.test.va." + (index + 1))).Where(value => value.Length != 0)))
+                var databases = server["databases"] as JsonObject;
+                IEnumerable<string> selectedDatabases;
+                if (pipelineNode is not null)
+                {
+                    var va = Expand(databases?["va"]?.ToString() ?? "").Split(',', StringSplitOptions.TrimEntries);
+                    selectedDatabases = pipelineSteps.Select(step => step.Kind switch
                     {
+                        "v8.prepare" or "v8.make.cf" or "v8.make.cfe" => Expand(databases?["prepare"]?.ToString() ?? ""),
+                        "v8.syntax" => Expand(databases?["syntax"]?.ToString() ?? ""),
+                        "v8.test.yaxunit" => Expand(databases?["yaxunit"]?.ToString() ?? ""),
+                        "v8.test.va" when step.VanessaIndex is { } index => va.ElementAtOrDefault(index) ?? "",
+                        _ => ""
+                    });
+                }
+                else if (databases is not null)
+                    selectedDatabases = databases.SelectMany(item => Expand(item.Value?.ToString() ?? "").Split(','));
+                else if (sonarOnly) selectedDatabases = [];
+                else throw new InvalidOperationException("Для серверного профиля нужны явные имена баз этапов.");
+                foreach (var database in selectedDatabases.Select(name => name.Trim()).Where(name => name.Length != 0).Distinct(StringComparer.OrdinalIgnoreCase))
+                {
                         var identity = host + "|" + database.Trim().ToLowerInvariant();
                         resourceKeys.Add("server-db|" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity))));
                         var dbmsIdentity = Expand(server["dbms"]?["server"]?.ToString() ?? "").Trim().ToLowerInvariant() + "|" + database.Trim().ToLowerInvariant();
                         resourceKeys.Add("dbms-db|" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(dbmsIdentity))));
-                    }
-                else throw new InvalidOperationException("Для серверного профиля нужны явные имена баз этапов.");
+                }
             }
         }
         return new OperationSnapshot(Guid.NewGuid(), project, kind, Path.GetFullPath(Require(executable)), args, project.RepositoryPath, environment,

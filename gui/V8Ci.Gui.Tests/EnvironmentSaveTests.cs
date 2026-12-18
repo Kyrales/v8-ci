@@ -21,6 +21,8 @@ public sealed class EnvironmentSaveTests
             var comparison = await documents.ReadExternalComparisonAsync(config, CancellationToken.None);
             Assert.DoesNotContain("canary", comparison.DiskText); Assert.DoesNotContain("canary", comparison.DraftText);
             Assert.Contains("${PASSWORD}", comparison.DiskText);
+            Assert.DoesNotContain("canary", comparison.DiskDiffText);
+            Assert.Contains("${PASSWORD}", comparison.DiskDiffText);
             var json = Path.Combine(root, "params.json"); await File.WriteAllTextAsync(json, "{\"Пароль\":\"json-canary\",\"token\":\"${TOKEN}\"}");
             await documents.AddDocumentAsync(json, DocumentRole.TestSettings, CancellationToken.None);
             comparison = await documents.ReadExternalComparisonAsync(json, CancellationToken.None);
@@ -70,6 +72,35 @@ public sealed class EnvironmentSaveTests
             Assert.True(reopened.IsDirty);
             foreach (var path in Directory.GetFiles(backups, "*.bin", SearchOption.AllDirectories))
                 Assert.DoesNotContain("canary", Encoding.UTF8.GetString(await File.ReadAllBytesAsync(path)));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+}
+
+public sealed class ProjectSecretSaveTests
+{
+    [Fact]
+    public async Task ChangedOrchestratorRejectsLiteralSecretBeforeEitherFileIsWritten()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "v8ci-secret-save-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            const string original = "version: 2\npipelines: {}\n";
+            await File.WriteAllTextAsync(path, original);
+            var project = ProjectCatalog.Resolve(root);
+            var documents = await DocumentSet.LoadAsync(project, CancellationToken.None);
+            documents.SetDraft(path, original + "infobase: {type: file, password: literal-canary}\n");
+            var result = await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(
+                documents, new HashSet<string>(), CancellationToken.None);
+            Assert.False(result.Success);
+            Assert.Empty(result.WrittenPaths);
+            Assert.DoesNotContain("literal-canary", string.Join(" ", result.Diagnostics));
+            Assert.Equal(original, await File.ReadAllTextAsync(path));
+            documents.SetDraft(path, "version: 2\nprofiles: {passwordless: {infobase: {type: file}}}\npipelines: {token: [sonar.scan]}\n");
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(
+                documents, new HashSet<string>(), CancellationToken.None)).Success);
         }
         finally { Directory.Delete(root, true); }
     }

@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "v8-ci"
-version = "0.1.28"
+version = "0.2.1"
 dependencies = [
  "assert_cmd",
  "async-trait",

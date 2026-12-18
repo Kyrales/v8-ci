@@ -169,7 +169,7 @@ public sealed class PipelineGraphTests
             window.Show(); window.UpdateLayout();
             view.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             Assert.True(view.IsLoaded);
-            var button = Descendants(view).OfType<Button>().Single();
+            var button = Descendants(view).OfType<Button>().Single(button => button.Tag is string);
             var content = button.Content;
             var before = System.Windows.Automation.AutomationProperties.GetName(button);
             var frame = new System.Windows.Threading.DispatcherFrame();
@@ -199,10 +199,11 @@ public sealed class PipelineGraphTests
             var stages = new ObservableCollection<StageNode> { new("v8.prepare", null, "Prepare", "running", 1, 1000) };
             var view = new PipelineGraphView { Plan = plan, Stages = stages, Width = 420, Height = 240 };
             view.Measure(new(420, 240)); view.Arrange(new(0, 0, 420, 240)); view.UpdateLayout();
-            var button = Descendants(view).OfType<Button>().Single();
-            var content = Assert.IsType<StackPanel>(button.Content);
-            var title = content.Children[0];
-            var details = Assert.IsType<TextBlock>(content.Children[1]);
+            var button = Descendants(view).OfType<Button>().Single(button => button.Tag is string);
+            var content = Assert.IsType<DockPanel>(button.Content);
+            var labels = Assert.IsType<StackPanel>(content.Children[^1]);
+            var title = labels.Children[0];
+            var details = Assert.IsType<TextBlock>(labels.Children[1]);
             var before = details.Text;
 
             // Model polling supplies fresh, equivalent arrays, including after completion.
@@ -210,8 +211,8 @@ public sealed class PipelineGraphTests
             Assert.Same(content, button.Content);
             stages[0] = new("v8.prepare", null, "Prepare", "succeeded", 1, 2000);
             Assert.Same(content, button.Content);
-            Assert.Same(title, content.Children[0]);
-            Assert.Same(details, content.Children[1]);
+            Assert.Same(title, labels.Children[0]);
+            Assert.Same(details, labels.Children[1]);
             Assert.NotEqual(before, details.Text);
             view.Plan = plan.ToArray();
             Assert.Same(content, button.Content);
@@ -336,7 +337,22 @@ public sealed class PipelineGraphTests
                 Assert.Empty(Descendants(view).OfType<TabControl>());
                 Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), t => t.Text.Contains("Параллельно: до", StringComparison.Ordinal));
                 Assert.Equal(7, Descendants(view).OfType<Button>().Count(b => b.Tag is string));
-                Assert.Contains(Descendants(view).OfType<ScrollViewer>(), s => s.ScrollableWidth > 0);
+                var scroll = Assert.Single(Descendants(view).OfType<ScrollViewer>());
+                Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                Assert.InRange(scroll.ScrollableHeight, 0, 1);
+                void Zoom(string label)
+                {
+                    Descendants(view).OfType<Button>().Single(b => Equals(b.ToolTip, label))
+                        .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    view.UpdateLayout();
+                }
+                Zoom("Увеличить масштаб");
+                Assert.True(scroll.ScrollableWidth > 0);
+                Zoom("Уменьшить масштаб");
+                Assert.InRange(scroll.ScrollableWidth, 0, 1);
+                Zoom("Увеличить масштаб");
+                Zoom("Вписать схему");
+                Assert.InRange(scroll.ScrollableWidth, 0, 1);
                 if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
                 {
                     Directory.CreateDirectory(output);
@@ -369,6 +385,32 @@ public sealed class PipelineGraphTests
             Assert.Same(syntax, Descendants(view).OfType<Button>().Single(b => Equals(b.Tag, "v8.syntax")));
             Assert.Equal(offset, scroll.HorizontalOffset);
             Assert.Contains("Успешно", System.Windows.Automation.AutomationProperties.GetName(syntax));
+        });
+    }
+
+    [Fact]
+    public void ExpandedVanessaCompletionOpensTheFailedGroup()
+    {
+        Sta.Run(() => {
+            const string barrier = "v8.test.va.barrier.vanessa-1";
+            var view = new PipelineGraphView {
+                Plan = [Stage("vanessa-1", 0) with { VaGroupIndex = 0 },
+                    Stage(barrier, 1, "vanessa-1") with { IsVaBarrier = true }],
+                Stages = [new("vanessa-1", null, "VA", "infra-failed", 1, 100),
+                    new(barrier, null, "Завершение", "skipped", 0, null)],
+                Width = 700, Height = 300
+            };
+            string? opened = null;
+            view.FailureRequested += (_, args) => opened = args.Id;
+            view.Measure(new(700, 300)); view.Arrange(new(0, 0, 700, 300)); view.UpdateLayout();
+            Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "toggle-va"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            view.UpdateLayout();
+            var links = Descendants(view).OfType<Button>().Where(button =>
+                button.Content is TextBlock text && text.Text == "Ошибка инфраструктуры").ToArray();
+            Assert.Equal(2, links.Length);
+            links[^1].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("vanessa-1", opened);
         });
     }
 
@@ -410,5 +452,68 @@ public sealed class PipelineGraphTests
             var child = VisualTreeHelper.GetChild(root, index); yield return child;
             foreach (var descendant in Descendants(child)) yield return descendant;
         }
+    }
+}
+
+public sealed class MultipleVanessaGraphTests
+{
+    [Theory]
+    [InlineData("v8.test.va.barrier")]
+    [InlineData("v8.test.va.barrier.vanessa-1")]
+    public void SuccessfulTechnicalBarrierDoesNotMakeSkippedGroupsSuccessful(string barrierId)
+    {
+        PlannedStage Node(string id, int order, params string[] parents) => new(id, order, id, "") { PredecessorIds = parents };
+        var plan = new[] { Node("vanessa-1", 1) with { VaGroupIndex = 0 }, Node("vanessa-2", 2) with { VaGroupIndex = 1 },
+            Node(barrierId, 3, "vanessa-1", "vanessa-2") with { IsVaBarrier = true } };
+        var stages = new[] { new StageNode("vanessa-1", null, "", "skipped", 0, null),
+            new StageNode("vanessa-2", null, "", "skipped", 0, null), new StageNode(barrierId, null, "", "succeeded", 1, 0) };
+        foreach (var expanded in new[] { false, true })
+        {
+            var graph = PipelineGraphLayout.Build(plan, expanded);
+            var node = graph.Nodes.Single(n => n.SourceIds.Contains(barrierId));
+            Assert.Equal("skipped", PipelineGraphLayout.AggregateState(node, stages, null, plan));
+            Assert.Equal("skipped", PipelineGraphLayout.AggregateState(node, stages, ["vanessa-2", barrierId], plan));
+            var mixed = new[] { new StageNode("vanessa-1", null, "", "succeeded", 1, 100), stages[1], stages[2] };
+            Assert.Equal("skipped", PipelineGraphLayout.AggregateState(node, mixed, null, plan));
+        }
+        var collapsed = PipelineGraphLayout.Build(plan, false).Nodes.Single();
+        Assert.Equal("not-selected", PipelineGraphLayout.AggregateState(collapsed, stages, [], plan));
+        foreach (var (groupState, barrierState) in new[] { ("infra-failed", "skipped"), ("test-failed", "cancelled"), ("cancelled", "succeeded") })
+        {
+            var failed = new[] { new StageNode("vanessa-1", null, "", groupState, 1, 100), stages[1],
+                new StageNode(barrierId, null, "", barrierState, 0, null) };
+            foreach (var expanded in new[] { false, true })
+            {
+                var node = PipelineGraphLayout.Build(plan, expanded).Nodes.Single(n => n.SourceIds.Contains(barrierId));
+                Assert.Equal(groupState, PipelineGraphLayout.AggregateState(node, failed, null, plan));
+            }
+        }
+    }
+
+    [Fact]
+    public void ExpandedVanessaBlocksCollapseIndependentlyAndKeepTheirOwnStatus()
+    {
+        PlannedStage Node(string id, int order, params string[] parents) => new(id, order, id, "") { PredecessorIds = parents };
+        var firstBarrier = "v8.test.va.barrier.basic";
+        var secondBarrier = "v8.test.va.barrier.business";
+        var plan = new[]
+        {
+            Node("prep", 1),
+            Node("smoke", 2, "prep") with { VaGroupIndex = 0 },
+            Node(firstBarrier, 3, "smoke") with { IsVaBarrier = true, Name = "Завершение Vanessa" },
+            Node("sales", 4, "prep") with { VaGroupIndex = 1 },
+            Node("returns", 5, "prep") with { VaGroupIndex = 2 },
+            Node(secondBarrier, 6, "sales", "returns") with { IsVaBarrier = true, Name = "Завершение Vanessa" },
+        };
+        var graph = PipelineGraphLayout.Build(plan, new HashSet<string> { firstBarrier });
+        Assert.Contains(graph.Nodes, node => node.Id == "smoke");
+        Assert.DoesNotContain(graph.Nodes, node => node.Id == "sales");
+        var second = Assert.Single(graph.Nodes, node => node.Id == secondBarrier);
+        Assert.Equal("running", PipelineGraphLayout.AggregateState(second,
+            [new("sales", null, "", "running", 1, null), new(secondBarrier, null, "", "waiting", 0, null),
+                new(firstBarrier, null, "", "infra-failed", 1, 100)]));
+        Assert.Equal("infra-failed", PipelineGraphLayout.AggregateState(second,
+            [new("sales", null, "", "running", 1, null), new("returns", null, "", "infra-failed", 1, 100),
+                new(secondBarrier, null, "", "waiting", 0, null)]));
     }
 }

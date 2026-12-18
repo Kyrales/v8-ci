@@ -42,8 +42,8 @@ public partial class RemoteRunsView
         if(ProviderHistory.SelectedItem is CiPipeline selected)
         {
             var previousDetails=ProviderHistoryDetails.DataContext as ProviderHistoryEntry;
-            ProviderHistoryDetails.DataContext=new ProviderHistoryEntry(selected,previousDetails?.Pipeline.Id==selected.Id?previousDetails.Run:null);
-
+            ProviderHistoryDetails.DataContext=previousDetails is not null && previousDetails.Pipeline.Id==selected.Id
+                ?previousDetails with { Pipeline=selected }:new ProviderHistoryEntry(selected);
         }
         else {ProviderHistoryDetails.DataContext=null;}
     }
@@ -68,10 +68,15 @@ public partial class RemoteRunsView
         historyDetailsCancellation=cancellation;
         try
         {
-            var runs=prefetched??(source is not null?await source.ListAsync(pipeline.Id,cancellation.Token):[]);
+            var runs=(prefetched??(source is not null?await source.ListAsync(pipeline.Id,cancellation.Token):[]))
+                .Where(run=>run.PipelineId==pipeline.Id).OrderByDescending(run=>run.StartedAt).ToArray();
+            var run=runs.FirstOrDefault();
+            var reportFailure=project is { Provider:CiProvider.GitLab } gitLab && token is { } credential &&
+                pipeline.ProjectId==gitLab.ProjectId &&
+                (run is null || GitLabReportFailure.MatchesLatestRun(run,runs) && GitLabReportFailure.CanSupplement(run))
+                ?await ReadHistoryReportFailureAsync(gitLab,credential,pipeline,cancellation.Token):null;
             if(!Current(connected)||version!=historySelectionVersion||ProviderHistory.SelectedItem is not CiPipeline selected||selected.Id!=pipeline.Id)return;
-            var run=runs.Where(run=>run.PipelineId==pipeline.Id).OrderByDescending(run=>run.StartedAt).FirstOrDefault();
-            ProviderHistoryDetails.DataContext=new ProviderHistoryEntry(selected,run);
+            ProviderHistoryDetails.DataContext=new ProviderHistoryEntry(selected,run,reportFailure);
         }
         catch(OperationCanceledException){}
         catch(Exception error)when(Expected(error))
@@ -79,6 +84,27 @@ public partial class RemoteRunsView
             if(Current(connected)&&version==historySelectionVersion)Status.Text="Состояние v8-ci недоступно: "+error.Message;
         }
         finally {if(ReferenceEquals(historyDetailsCancellation,cancellation))historyDetailsCancellation=null;}
+    }
+
+    private async Task<string?> ReadHistoryReportFailureAsync(CiProjectLink gitLab,string credential,CiPipeline pipeline,CancellationToken ct)
+    {
+        try
+        {
+            var attempts=await client.ListJobsAsync(gitLab,credential,pipeline,ct,includeRetried:true);
+            return GitLabReportFailure.FirstFailedReportJob(attempts) is { } report
+                ?await ReadGitLabReportFailureAsync(gitLab,credential,report,ct):null;
+        }
+        catch(Exception error) when(Expected(error) || error is OperationCanceledException && !ct.IsCancellationRequested)
+        { return null; }
+    }
+
+    private async Task<string> ReadGitLabReportFailureAsync(CiProjectLink gitLab,string credential,CiJob job,CancellationToken ct)
+    {
+        string? trace;
+        try { trace=await client.GetJobLogAsync(gitLab,credential,job,ct); }
+        catch(Exception error) when(Expected(error) || error is OperationCanceledException && !ct.IsCancellationRequested)
+        { trace=null; }
+        return GitLabReportFailure.Describe(trace,credential);
     }
     private void CopyProviderId(object sender,RoutedEventArgs e)
     {

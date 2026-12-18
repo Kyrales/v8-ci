@@ -32,6 +32,8 @@ pub(super) struct LayoutNode {
     pub step: ShapePayload,
     pub pipeline_ordinal: Option<StepOrdinal>,
     pub va_group: Option<VaGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_reference: Option<String>,
     pub edges: Vec<SelectionEdge>,
     pub source_position: Option<usize>,
 }
@@ -61,6 +63,7 @@ impl LayoutNode {
             edges,
             pipeline_ordinal: None,
             va_group: None,
+            database_reference: None,
             source_position: None,
         }
     }
@@ -95,6 +98,18 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    pub(super) fn bind_databases(&mut self, databases: &crate::config::DatabaseAssignments) {
+        let profile = crate::config::ProfileDatabases::new(databases);
+        for node in &mut self.nodes {
+            let Some(kind) = node.step.built_in_kind() else { continue };
+            let index = node.va_group.as_ref().map_or(0, |group| group.index);
+            node.database_reference = profile.name(kind, index).map(str::to_owned);
+            if !self.execution.expanded && let Some(group) = &mut node.va_group {
+                group.database = node.database_reference.clone();
+            }
+        }
+    }
+
     pub fn try_new(
         nodes: Vec<LayoutNode>,
         mode: PipelineExecutionMode,
@@ -152,7 +167,7 @@ impl Layout {
         }
         Ok(Self {
             nodes,
-            execution: PlanExecution { mode, max_parallel },
+            execution: PlanExecution { mode, max_parallel, expanded: false },
         })
     }
 
@@ -226,6 +241,7 @@ impl Layout {
                     .cloned()
                     .collect(),
                 va_group: node.va_group.clone(),
+                database_reference: node.database_reference.clone(),
                 selectable: !technical.contains(&node.id),
                 edges: node.edges.clone(),
             })

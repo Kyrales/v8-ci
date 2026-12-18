@@ -1015,6 +1015,10 @@ impl RunStore {
         self.redactions.clone()
     }
 
+    pub(crate) fn has_stage(&self, id: &str) -> bool {
+        self.record.states.contains_key(id)
+    }
+
     pub fn state_snapshot(&self) -> BTreeMap<StepId, StepState> {
         self.record
             .states
@@ -1550,13 +1554,13 @@ impl RunStore {
         let planned = if self.record.plan_written {
             let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
             plan.nodes.iter().any(|node| {
-                node.id.as_str() == step && (node.va_group.is_some() || step == "v8.test.va")
+                node.id.as_str() == step && node.step.as_ref().and_then(|payload| payload.kind) == Some(crate::config::StepKind::Va)
             })
         } else {
             true
         };
-        if !(step == "v8.test.va" || group)
-            || !planned
+        if !planned
+            || (!self.record.plan_written && !(step == "v8.test.va" || group))
             || attempt == 0
             || database.trim().is_empty()
             || database.len() > 4096
@@ -1653,15 +1657,15 @@ impl RunStore {
         statistics: TestStatistics,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("record test statistics")?;
-        let is_test = if matches!(step, "v8.syntax" | "v8.test.yaxunit" | "v8.test.va") {
-            true
-        } else if step.starts_with("v8.test.va.") {
+        let is_test = if self.record.plan_written {
             let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
-            plan.nodes
-                .iter()
-                .any(|node| node.id.as_str() == step && node.va_group.is_some())
+            plan.nodes.iter().any(|node| {
+                node.id.as_str() == step
+                    && node.step.as_ref().and_then(|step| step.kind)
+                        .is_some_and(crate::config::StepKind::is_test)
+            })
         } else {
-            false
+            matches!(step, "v8.syntax" | "v8.test.yaxunit" | "v8.test.va")
         };
         if !is_test
             || statistics
@@ -1844,10 +1848,19 @@ impl RunStore {
         }
         self.registered_artifact_path(relative)?;
         let result: crate::steps::sonar::SonarResult = read_json(&self.dir, Path::new(relative))?;
-        if result.submission().is_some()
-            && self.record.states.get("sonar.scan") != Some(&StepState::Succeeded)
-        {
-            return Ok(None);
+        if result.submission().is_some() {
+            let succeeded = if self.record.plan_written {
+                let plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
+                plan.nodes.iter().any(|node| {
+                    node.step.as_ref().and_then(|step| step.kind) == Some(crate::config::StepKind::SonarScan)
+                        && self.record.states.get(node.id.as_str()) == Some(&StepState::Succeeded)
+                })
+            } else {
+                self.record.states.get("sonar.scan") == Some(&StepState::Succeeded)
+            };
+            if !succeeded {
+                return Ok(None);
+            }
         }
         Ok(Some(result))
     }
@@ -1871,16 +1884,11 @@ impl RunStore {
     pub fn set_execution_intent(&mut self, plan: &Plan) -> Result<(), RunStoreError> {
         self.ensure_running("record execution selection")?;
         self.record.selection = plan.selection().cloned();
-        self.record.cleanup_intent = if plan.selection().is_some()
-            && !plan.nodes().iter().any(|node| {
-                matches!(
-                    node.payload(),
-                    crate::domain::StepPayload::BuiltIn {
-                        kind: crate::config::StepKind::Cleanup,
-                        ..
-                    }
-                )
-            }) {
+        let has_step = |kind| plan.nodes().iter().any(|node| node.payload().built_in_kind() == Some(kind));
+        let optional_cleanup = plan.execution().expanded && has_step(crate::config::StepKind::Prepare);
+        self.record.cleanup_intent = if (plan.selection().is_some() || optional_cleanup)
+            && !has_step(crate::config::StepKind::Cleanup)
+        {
             CleanupIntent::NotSelected
         } else {
             CleanupIntent::Selected
@@ -4497,7 +4505,14 @@ struct NotificationPlanNode {
     id: StepId,
     ordinal: crate::domain::StepOrdinal,
     #[serde(default)]
+    step: Option<NotificationPlanStep>,
+    #[serde(default)]
     va_group: Option<crate::domain::VaGroup>,
+}
+
+#[derive(Deserialize)]
+struct NotificationPlanStep {
+    kind: Option<crate::config::StepKind>,
 }
 
 fn attempt_reason_key(step: &str) -> &str {

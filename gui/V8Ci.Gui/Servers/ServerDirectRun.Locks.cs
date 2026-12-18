@@ -53,6 +53,16 @@ working_directory(home,create=True)
         {
             if (node is JsonObject obj)
             {
+                // Supply a local directory in the temporary SSH configuration, including for older CLIs.
+                if (currentPath is "report.publish.allure" or "allure" &&
+                    (!obj.ContainsKey("locks") || obj["locks"] is JsonObject previous &&
+                        previous["root"]?.ToString() == "${ALLURE_LOCK_ROOT}"))
+                {
+                    var automatic = obj["locks"] as JsonObject ?? new JsonObject();
+                    automatic["mode"] = "local";
+                    automatic["root"] = "/allure";
+                    obj["locks"] = automatic;
+                }
                 if (obj.TryGetPropertyValue("locks", out var locksNode))
                 {
                     var fieldPath = string.IsNullOrEmpty(currentPath) ? "locks" : currentPath + ".locks";

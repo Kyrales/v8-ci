@@ -200,7 +200,7 @@ public sealed class FieldValidationTests
     [InlineData("va1,VA1")]
     [InlineData("prepare_db,va2")]
     [InlineData("va1,yaxunit_db")]
-    public async Task VaDatabaseCsvRejectsEmptyAndConflictingAssignments(string databases)
+    public async Task VaDatabaseCsvAllowsPositionsThatAreNotValidatedUntilPipelineSelection(string databases)
     {
         var root = Directory.CreateTempSubdirectory("v8-ci-va-databases-").FullName;
         try
@@ -208,7 +208,7 @@ public sealed class FieldValidationTests
             var path = Path.Combine(root, "v8ci.yaml");
             await File.WriteAllTextAsync(path, "version: 2\ninfobase:\n  type: server\n  databases:\n    prepare: prepare_db\n    yaxunit: yaxunit_db\n    va: \"" + databases + "\"\npipelines: {ci: [v8.test.va]}\n");
             var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
-            Assert.Contains(FieldValidation.ValidateDetailed(documents), issue => issue.DocumentPath == path && issue.Pointer == "/infobase/databases/va");
+            Assert.DoesNotContain(FieldValidation.ValidateDetailed(documents), issue => issue.DocumentPath == path && issue.Pointer == "/infobase/databases/va");
         }
         finally { Directory.Delete(root, true); }
     }

@@ -77,7 +77,7 @@ public sealed class PolicyWorkspaceTests
     {
         await WithWorkspace(async(documents,workspace,root)=>
         {
-            documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"literal");
+            documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"");
             workspace.Review=_=>throw new Exception("No permission is being requested");
             Assert.True((await new SaveCoordinator(Path.Combine(root,"backups")).SaveAsync(documents,new HashSet<string>(),default)).Success);
             Assert.True(workspace.IsTrusted);
@@ -98,7 +98,7 @@ public sealed class PolicyWorkspaceTests
             workspace.SelectProfile("b");
             Assert.True((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
             Assert.Equal(1,reviews);Assert.True(workspace.IsTrusted);
-            documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"literal");
+            documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"");
             Assert.True((await saver.SaveAsync(documents,new HashSet<string>(),default)).Success);
             Assert.Equal(1,reviews);Assert.True(workspace.IsTrusted);
             documents.SetYamlValue(documents.ConfigurationPath,["infobase","password"],"${IB_PASSWORD}");
@@ -270,7 +270,7 @@ public sealed class PolicyWorkspaceTests
             workspace.SetSettings(workspace.Settings with { Manual = new() { AllowedEnv = ["MANUAL"] } });
             var saver = new SaveCoordinator(Path.Combine(root, "backups"));
             Assert.True((await saver.SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
-            documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "password"], "literal");
+            documents.SetYamlValue(documents.ConfigurationPath, ["infobase", "password"], "");
             Assert.True((await saver.SaveAsync(documents, new HashSet<string>(), CancellationToken.None)).Success);
             Assert.Contains("MANUAL", await File.ReadAllTextAsync(workspace.EffectivePath));
             Assert.DoesNotContain("IB_PASSWORD", await File.ReadAllTextAsync(workspace.EffectivePath));

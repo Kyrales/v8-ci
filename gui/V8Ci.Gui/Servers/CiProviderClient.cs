@@ -28,6 +28,7 @@ public sealed record CiJob(string Id, string LocalId, string PipelineId, string 
     string? Runner, Uri? WebUrl)
 {
     public DateTimeOffset? StartedAt { get; init; }
+    public DateTimeOffset? FinishedAt { get; init; }
     public DateTimeOffset? CreatedAt { get; init; }
     public string Label => $"{Name} · {Status}";
     public DateTimeOffset? StartedAtLocal => StartedAt?.ToLocalTime();
@@ -139,13 +140,15 @@ public sealed class CiProviderClient : IDisposable
     }
 
     public async Task<IReadOnlyList<CiJob>> ListJobsAsync(CiProjectLink link, string token, CiPipeline pipeline,
-        CancellationToken ct)
+        CancellationToken ct, bool includeRetried = false)
     {
         link.RequireVerified(token);
         if (pipeline.ProjectId != link.ProjectId)
             throw InvalidData();
         string localId = NumericId(pipeline.LocalId);
-        var values = await ReadPagesAsync(link, token, $"{PipelinesRoute(link)}/{localId}/jobs", "restPipelineJobModelList", ct);
+        var route = $"{PipelinesRoute(link)}/{localId}/jobs";
+        if (includeRetried && link.Provider == CiProvider.GitLab) route += "?include_retried=true";
+        var values = await ReadPagesAsync(link, token, route, "restPipelineJobModelList", ct);
         return values.Select(value => ParseJob(link, value, pipeline)).ToArray();
     }
 
@@ -278,6 +281,47 @@ public sealed class CiProviderClient : IDisposable
         return ParseVariable(await GetAsync(link, token, VariableRoute(link, environmentScope), ct), environmentScope);
     }
 
+    internal async Task<(string Commit, bool Protected)> ReadGitLabRefAsync(CiProjectLink link, string token,
+        CiRef reference, CancellationToken ct)
+    {
+        RequireGitLab(link, token);
+        var type = reference.IsTag ? "tags" : "branches";
+        var value = await GetAsync(link, token, $"{ProjectRoute(link)}/repository/{type}/{Escape(reference.Name)}", ct);
+        var commit = Required(Property(value, "commit"), "id");
+        if (Required(value, "name") != reference.Name || !Regex.IsMatch(commit, @"\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z"))
+            throw InvalidData();
+        return (commit, RequiredBool(value, "protected"));
+    }
+
+    internal async Task<string?> ReadGitLabRepositoryFileAsync(CiProjectLink link, string token,
+        string path, string commit, CancellationToken ct)
+    {
+        RequireGitLab(link, token);
+        JsonElement value;
+        try { value = await GetAsync(link, token, $"{ProjectRoute(link)}/repository/files/{Escape(path)}?ref={Escape(commit)}", ct); }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound) { return null; }
+        if (Required(value, "file_path") != path || Required(value, "commit_id") != commit || Required(value, "encoding") != "base64")
+            throw InvalidData();
+        try { return new System.Text.UTF8Encoding(false, true).GetString(Convert.FromBase64String(Required(value, "content"))); }
+        catch (Exception error) when (error is FormatException or System.Text.DecoderFallbackException)
+        { throw InvalidData(); }
+    }
+
+    internal async Task<GitLabImageVariable?> ReadGitLabVariableAsync(CiProjectLink link, string token,
+        string name, CancellationToken ct)
+    {
+        RequireGitLab(link, token);
+        const string scope = "*";
+        try
+        {
+            var value = await GetAsync(link, token,
+                $"{ProjectRoute(link)}/variables/{Escape(name)}?filter%5Benvironment_scope%5D={Escape(scope)}", ct);
+            return ParseVariable(value, scope, name);
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+        { return null; }
+    }
+
     public async Task<GitLabImageVariable> WriteImageVariableAsync(CiProjectLink link, string token, GitLabImageVariable previous,
         string value, CancellationToken ct)
     {
@@ -315,9 +359,9 @@ public sealed class CiProviderClient : IDisposable
         long.Parse(NumericId(Required(value, "id")), CultureInfo.InvariantCulture),
         Text(value, "description") ?? "", RequiredBool(value, "paused"), Required(value, "runner_type"), projects);
 
-    private static GitLabImageVariable ParseVariable(JsonElement value, string scope)
+    private static GitLabImageVariable ParseVariable(JsonElement value, string scope, string name = ImageVariable)
     {
-        if (Required(value, "key") != ImageVariable || Required(value, "environment_scope") != scope)
+        if (Required(value, "key") != name || Required(value, "environment_scope") != scope)
             throw InvalidData();
         return new GitLabImageVariable(Required(value, "value"), scope, Required(value, "variable_type"),
             RequiredBool(value, "masked"), RequiredBool(value, "protected"), RequiredBool(value, "raw"),
@@ -359,7 +403,11 @@ public sealed class CiProviderClient : IDisposable
             new Uri(link.WebUrl.AbsoluteUri + (lab ? $"/-/jobs/{id}" : $"/ci-cd/job/{localId}"));
         return new CiJob(id, localId, pipeline?.Id ?? runId ?? "", Required(value, "name"),
             Required(value, lab ? "stage" : "stageName"), Required(value, "status"), runnerName, url)
-        { StartedAt = Clock(value,lab ? "started_at" : "startedAt"), CreatedAt = Clock(value,lab ? "created_at" : "createdAt") };
+        {
+            StartedAt = Clock(value,lab ? "started_at" : "startedAt"),
+            FinishedAt = Clock(value,lab ? "finished_at" : "finishedAt"),
+            CreatedAt = Clock(value,lab ? "created_at" : "createdAt")
+        };
     }
 
     private static DateTimeOffset? Clock(JsonElement value,string name) => DateTimeOffset.TryParse(Text(value,name),

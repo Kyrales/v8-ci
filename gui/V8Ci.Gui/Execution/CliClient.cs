@@ -77,6 +77,8 @@ public sealed class CliInvocation
         readOnlyProbe = snapshot.Kind == OperationKind.Plan && (snapshot.Arguments.SequenceEqual(new[] { "--version" }) ||
             snapshot.Arguments.SequenceEqual(new[] { "--help" }) || snapshot.Arguments.Count == 2 && snapshot.Arguments[1] == "--help" ||
             DockerRuntime.IsInspectionArguments(snapshot.Arguments) ||
+            snapshot.Arguments.Count >= 5 && snapshot.Arguments[0] == "--config" &&
+            snapshot.Arguments[2] == "plan" && snapshot.Arguments[^1] == "--draft-stdin" ||
             snapshot.Arguments.Count == 7 && snapshot.Arguments[0] == "--config" &&
             snapshot.Arguments[2] == "plan" && snapshot.Arguments[4] == "--profile" && snapshot.Arguments[6] == "--catalog-only" ||
             snapshot.Arguments.Count >= 6 && snapshot.Arguments[0] == "--config" &&

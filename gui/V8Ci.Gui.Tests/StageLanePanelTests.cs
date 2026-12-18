@@ -25,7 +25,7 @@ public sealed class StageLanePanelTests
                 new StageNode("prepare", null, "Подготовка", "succeeded", 1, 100),
                 new StageNode("yaxunit", "tests", "YAxUnit", "running", 1, null),
                 new StageNode("va", "tests", "Vanessa", "running", 1, null),
-                new StageNode("report", null, "Отчёты", "waiting", 0, null) })
+                new StageNode("report", null, "Отчеты Allure", "waiting", 0, null) })
                 panel.Children.Add(new Border { Height = 100, DataContext = node });
             panel.Measure(new Size(width, double.PositiveInfinity));
             panel.Arrange(new Rect(0, 0, width, panel.DesiredSize.Height));

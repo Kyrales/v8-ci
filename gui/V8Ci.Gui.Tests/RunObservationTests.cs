@@ -383,3 +383,170 @@ public sealed class RunObservationTests
         finally { Directory.Delete(root, true); }
     }
 }
+
+public sealed class RunSummaryTableTests
+{
+    [Fact]
+    public void VanessaGroupsAreIndentedAndUseTheSameStatusColumnAsTheTotal()
+    {
+        Sta.Run(() =>
+        {
+            var table = new V8Ci.Gui.Views.RunSummaryTable
+            {
+                Rows =
+                [
+                    new("unit", "YAxUnit", "", "Успешно", "succeeded", 4, 4, 0, 0, 0, false),
+                    new("", "Vanessa", "2 группы", "Ошибка инфраструктуры", "infra-failed",
+                        null, null, null, null, null, false) { IsVanessaTotal = true },
+                    new("va-one", "Vanessa · группа 1", "", "Ошибка инфраструктуры", "infra-failed",
+                        null, null, null, null, null, false) { VanessaGroupNumber = 1 },
+                    new("va-two", "Vanessa · группа 2", "", "Успешно", "succeeded",
+                        3, 3, 0, 0, 0, false) { VanessaGroupNumber = 2, IsLastVanessaGroup = true },
+                ],
+            };
+            var grid = Assert.IsType<System.Windows.Controls.Grid>(table.Content);
+            var texts = Children(table).OfType<System.Windows.Controls.TextBlock>().ToArray();
+            var unit = Assert.Single(texts, text => text.Text == "YAxUnit");
+            var total = Assert.Single(texts, text => text.Text == "Vanessa");
+            var group = Assert.Single(texts, text => text.Text == "Группа 1");
+            var totalStatus = Assert.Single(grid.Children.OfType<System.Windows.Controls.TextBlock>(),
+                text => text.Text.EndsWith("Ошибка инфраструктуры", StringComparison.Ordinal));
+            var groupStatus = Assert.Single(grid.Children.OfType<System.Windows.Controls.Button>());
+            Assert.Equal("va-one/infrastructure", groupStatus.Tag);
+            Assert.Equal(1, System.Windows.Controls.Grid.GetColumn(totalStatus));
+            Assert.Equal(1, System.Windows.Controls.Grid.GetColumn(groupStatus));
+            foreach (var width in new[] { 820d, 1920d })
+            {
+                table.Measure(new System.Windows.Size(width, double.PositiveInfinity));
+                table.Arrange(new System.Windows.Rect(0, 0, width, table.DesiredSize.Height));
+                var origin = new System.Windows.Point();
+                var totalPosition = total.TranslatePoint(origin, grid);
+                var groupPosition = group.TranslatePoint(origin, grid);
+                Assert.Equal(unit.TranslatePoint(origin, grid).X, totalPosition.X, 2);
+                Assert.True(groupPosition.X > totalPosition.X);
+                Assert.True(groupPosition.Y > totalPosition.Y);
+            }
+        });
+    }
+
+    [Fact]
+    public void SyntaxStatusUsesTheTestStatusColumnAboveTheTestHeader()
+    {
+        Sta.Run(() =>
+        {
+            var table = new V8Ci.Gui.Views.RunSummaryTable
+            {
+                Rows =
+                [
+                    new("syntax", "Синтаксическая проверка", "", "Успешно", "succeeded", null, null, null, 482, 0, true),
+                    new("unit", "YAxUnit", "", "В работе", "running", null, null, null, null, null, false),
+                ],
+            };
+            var grid = Assert.IsType<System.Windows.Controls.Grid>(table.Content);
+            var texts = Children(table).OfType<System.Windows.Controls.TextBlock>().ToArray();
+            var syntaxStatus = Assert.Single(texts, text => text.Text == "✓  Успешно");
+            var testStatus = Assert.Single(texts, text => text.Text == "▶  В работе");
+            var testHeader = Assert.Single(texts, text => text.Text == "Тесты");
+            Assert.Equal(1, System.Windows.Controls.Grid.GetColumn(syntaxStatus));
+            Assert.Equal(System.Windows.Controls.Grid.GetColumn(testStatus), System.Windows.Controls.Grid.GetColumn(syntaxStatus));
+            Assert.True(System.Windows.Controls.Grid.GetRow(syntaxStatus) < System.Windows.Controls.Grid.GetRow(testHeader));
+            Assert.True(System.Windows.Controls.Grid.GetRow(testHeader) < System.Windows.Controls.Grid.GetRow(testStatus));
+            Assert.DoesNotContain(texts, text => text.Text == "Статус");
+            foreach (var width in new[] { 820d, 1920d })
+            {
+                table.Measure(new System.Windows.Size(width, double.PositiveInfinity));
+                table.Arrange(new System.Windows.Rect(0, 0, width, table.DesiredSize.Height));
+                var origin = new System.Windows.Point();
+                Assert.Equal(syntaxStatus.TranslatePoint(origin, grid).X, testStatus.TranslatePoint(origin, grid).X, 2);
+            }
+        });
+    }
+
+    [Fact]
+    public void RunSummaryOnlyLinksPositiveFailuresErrorsAndInfrastructure()
+    {
+        Sta.Run(() =>
+        {
+            var table = new V8Ci.Gui.Views.RunSummaryTable
+            {
+                Rows =
+                [
+                    new("syntax", "Синтаксис", "", "Не пройдены", "test-failed", null, null, null, 15, 1, true),
+                    new("unit", "YAxUnit", "", "Не пройдены", "test-failed", 8, 5, 2, 0, 1, false),
+                    new("sales", "Vanessa", "Теги: Продажи", "Ошибка инфраструктуры", "infra-failed", null, null, null, null, null, false),
+                    new("smoke", "Vanessa", "Теги: Дымовые", "В работе", "running", null, null, null, null, null, false),
+                    new("syntax-infra", "Синтаксис", "", "Ошибка инфраструктуры", "infra-failed", null, null, null, null, null, true),
+                ],
+            };
+            var links = Children(table).OfType<System.Windows.Controls.Button>().ToArray();
+            Assert.Equal(new[] { "syntax/errors", "syntax-infra/infrastructure", "unit/failed", "unit/errors", "sales/infrastructure" },
+                links.Select(link => link.Tag?.ToString()));
+            var opened = new List<string>();
+            table.DetailRequested += (_, args) => opened.Add(args.Id + "/" + args.Category);
+            links[2].RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            Assert.Equal(new[] { "unit/failed" }, opened);
+        });
+    }
+
+    private static IEnumerable<System.Windows.DependencyObject> Children(System.Windows.DependencyObject element)
+    {
+        foreach (var child in System.Windows.LogicalTreeHelper.GetChildren(element).OfType<System.Windows.DependencyObject>())
+        {
+            yield return child;
+            foreach (var item in Children(child)) yield return item;
+        }
+    }
+}
+
+public sealed class ExpandedRunSummaryTests
+{
+    [Theory]
+    [InlineData("succeeded", "succeeded", "succeeded")]
+    [InlineData("succeeded", "test-failed", "test-failed")]
+    [InlineData("test-failed", "infra-failed", "infra-failed")]
+    [InlineData("succeeded", "running", "running")]
+    [InlineData("succeeded", "skipped", "skipped")]
+    [InlineData("skipped", "skipped", "skipped")]
+    public void VanessaTotalSumsGroupsAndUsesTheirOutcome(string first, string second, string expected)
+    {
+        var run = new RunObservation("id", ".", "running", false,
+            [new("va-one", first, [], new TestCounters(17, 15, 1, 1, 0)),
+             new("va-two", second, [], second is "succeeded" or "test-failed" ? new TestCounters(3, 2, 0, 0, 1) : null)],
+            [new("unit", 1, "YAxUnit", "") { Kind = "v8.test.yaxunit" },
+             new("va-one", 2, "Vanessa · группа 1", "") { Kind = "v8.test.va" },
+             new("va-two", 3, "Vanessa · группа 2", "") { Kind = "v8.test.va", VaGroupIndex = 1 },
+             new("va-barrier", 4, "Завершение Vanessa", "") { Kind = "v8.test.va", IsVaBarrier = true }]);
+        var rows = V8Ci.Gui.Views.RunViewModel.BuildResultRows(run);
+        Assert.Equal(new[] { "unit", "", "va-one", "va-two" }, rows.Select(row => row.Id));
+        Assert.True(rows[1].IsVanessaTotal);
+        Assert.Equal("2 группы", rows[1].Details);
+        Assert.Equal(expected, rows[1].State);
+        Assert.Equal(new int?[] { null, null, 1, 2 }, rows.Select(row => row.VanessaGroupNumber));
+        if (second is "succeeded" or "test-failed")
+            Assert.Equal((20L, 17L, 1L, 1L, 1L), (rows[1].Total, rows[1].Passed, rows[1].Failed, rows[1].Skipped, rows[1].Errors));
+        else
+            Assert.Null(rows[1].Total);
+
+        var subset = run with { Selection = new StageSelectionSnapshot("subset", ["va-two"], new string('a', 64)) };
+        var single = Assert.Single(V8Ci.Gui.Views.RunViewModel.BuildResultRows(subset));
+        Assert.Equal("va-two", single.Id);
+        Assert.Null(single.VanessaGroupNumber);
+    }
+
+    [Fact]
+    public void RunSummaryCountsSyntaxFailuresAndOmitsUnselectedChecks()
+    {
+        var run = new RunObservation("id", ".", "terminal", false,
+            [new("syntax", "test-failed", [], new TestCounters(1, 0, 1, 0, 0))],
+            [
+                new("syntax", 1, "Синтаксис", "") { Kind = "v8.syntax" },
+                new("unit", 2, "YAxUnit", "") { Kind = "v8.test.yaxunit" },
+            ])
+        {
+            Selection = new StageSelectionSnapshot("subset", ["syntax"], new string('a', 64)),
+        };
+        var row = Assert.Single(V8Ci.Gui.Views.RunViewModel.BuildResultRows(run));
+        Assert.Equal("syntax", row.Id);
+        Assert.Equal(1, row.Errors);
+    }
+}

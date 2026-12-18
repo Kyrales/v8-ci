@@ -79,6 +79,32 @@ public partial class RunView : UserControl
         try { Process.Start(new ProcessStartInfo(report.AbsoluteUri) { UseShellExecute = true }); }
         catch (Win32Exception) { ShowLogError("Не удалось открыть браузер."); }
     }
+    private async void OpenTestDetail(object? sender, RunTestDetailEventArgs args)
+    {
+        if (Model is not { } model) return;
+        try
+        {
+            var details = await model.ReadStageDetailAsync(args.Id, args.Category, refreshLifetime?.Token ?? CancellationToken.None);
+            if (Model != model) return;
+            var title = args.Category switch { "failed" => "Упавшие тесты", "infrastructure" => "Ошибка инфраструктуры", _ => "Ошибки" };
+            var content = new TextBox
+            {
+                Text = details.Count == 0 ? "Подробности для этой попытки пока недоступны." : string.Join("\n\n", details),
+                TextWrapping = TextWrapping.Wrap, IsReadOnly = true, AcceptsReturn = true,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(12),
+            };
+            var dialog = new Window
+            {
+                Owner = Window.GetWindow(this), Title = title, Content = content, Width = 620, Height = 360,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            };
+            dialog.ShowDialog();
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or TimeoutException or Renci.SshNet.Common.SshException)
+        { ShowLogError("Не удалось прочитать результаты этапа."); }
+    }
+
     private async void OpenArtifactFolder(object sender, RoutedEventArgs args)
     {
         if (sender is not FrameworkElement { DataContext: ResultArtifact artifact } || Model is not { } model) return;
@@ -99,9 +125,12 @@ public partial class RunView : UserControl
     private RunLogViewModel? subscribedLog;
     private DateTime nextReadinessCheck;
     private bool cliScrollQueued;
+    private string? detailsRunId;
     public RunView()
     {
         InitializeComponent();
+        StageGraphView.FillAbove(RunLogs);
+        IsVisibleChanged += (_, _) => { if (IsVisible) StageGraphView.CollapseGroups(); };
         Unloaded+=(_,_)=>CancelImageChoices();
         DataContextChanged+=(_,_)=>CancelImageChoices();
         IsVisibleChanged+=(_,_)=>{if(!IsVisible)CancelImageChoices();};
@@ -203,6 +232,17 @@ public partial class RunView : UserControl
     {
         if (Model?.ResultRunId is { Length: > 0 } text)
             try { Clipboard.SetText(text); } catch (System.Runtime.InteropServices.ExternalException) { ShowLogError("Буфер обмена занят. Повторите копирование."); }
+    }
+
+    private void RunIdUpdated(object sender, System.Windows.Data.DataTransferEventArgs args)
+    {
+        var id = ((TextBlock)sender).Text;
+        if (id == detailsRunId || ResultDetails is null) return;
+        detailsRunId = id;
+        StageGraphView?.CollapseGroups();
+        ResultDetails.IsExpanded = false;
+        ArtifactsToggle.IsChecked = false;
+        if (Model is { } model) model.ServiceArtifactsExpanded = false;
     }
     private void OpenLog(object sender, RoutedEventArgs args)
     {

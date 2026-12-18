@@ -144,6 +144,12 @@ async fn run_cli_inner(
     }
     let sonar_options = cli.sonar_options();
     let managed_sonar_image = cli.managed_sonar_image().map_err(AppError::Config)?;
+    let draft_plan = matches!(&cli.command, Command::Plan { draft_stdin: true, .. });
+    if draft_plan && (managed_sonar_image.is_some() || cli.gui_control || cli.gui_events) {
+        return Err(AppError::Config(
+            "--draft-stdin is only supported for offline planning without GUI protocol flags or a managed scanner".into(),
+        ));
+    }
     if matches!(cli.command, Command::Run { .. }) {
         clear_gitlab_sonar_reports_before_run(&cli.config)?;
     }
@@ -299,7 +305,20 @@ async fn run_cli_inner(
             unreachable!("managed command returned before config loading")
         }
     };
-    let mut raw = load_config(&cli.config, &ProcessEnv).map_err(config_error)?;
+    let mut raw = if draft_plan {
+        use std::io::Read;
+        const MAX_DRAFT_BYTES: u64 = 16 * 1024 * 1024;
+        let mut text = String::new();
+        std::io::stdin().lock().take(MAX_DRAFT_BYTES + 1).read_to_string(&mut text)
+            .map_err(|_| AppError::Config("cannot read the UTF-8 YAML draft from stdin".into()))?;
+        if text.len() as u64 > MAX_DRAFT_BYTES {
+            return Err(AppError::Config("YAML draft exceeds 16 MiB".into()));
+        }
+        config::load_config_text(&cli.config, &text, &ProcessEnv)
+    } else {
+        load_config(&cli.config, &ProcessEnv)
+    }
+    .map_err(config_error)?;
     if let Some(image) = managed_sonar_image {
         // Check the managed tag once, then freeze its immutable daemon ID for this invocation.
         let executable =
@@ -365,7 +384,12 @@ async fn run_cli_inner(
         }
     );
     let structure = if matches!(&cli.command, Command::Plan { .. }) || selected.is_some() {
-        Some(config::validate_structure(&raw, &request).map_err(config_error)?)
+        let structure = if selected.is_some() || catalog_only {
+            config::selection_structure(&raw, &request)
+        } else {
+            config::validate_structure(&raw, &request)
+        };
+        Some(structure.map_err(config_error)?)
     } else {
         None
     };
@@ -378,7 +402,7 @@ async fn run_cli_inner(
         let catalog = catalog.as_ref().expect("catalog request builds structure");
         let nodes = catalog.nodes.iter().map(|node| serde_json::json!({
             "id": node.id, "ordinal": node.ordinal, "pipeline_ordinal": node.pipeline_ordinal,
-            "step": node.step, "va_group": node.va_group,
+            "step": node.step, "va_group": node.va_group, "database_reference": node.database_reference,
             "dependencies": node.edges.iter().map(|edge| &edge.dependency).collect::<Vec<_>>()
         })).collect::<Vec<_>>();
         let json = serde_json::json!({ "catalog_only": true, "selection_catalog": catalog, "nodes": nodes });
@@ -409,12 +433,18 @@ async fn run_cli_inner(
             .or(config.default_pipeline.as_deref()),
     );
     validate_static(&config).map_err(config_error)?;
-
     match cli.command {
         Command::Plan { pipeline, .. } => {
             let pipeline = resolve_pipeline(&config, Some(pipeline))?;
             let plan = Planner::build(&config, &pipeline)
                 .map_err(|error| AppError::Config(error.to_string()))?;
+            if draft_plan {
+                emit_plan_json(&serde_json::json!({
+                    "draft_plan_built": true,
+                    "parallel_limit_exceeded": plan.has_wave_over_parallel_limit()
+                }))?;
+                return Ok(AppExitCode::Success);
+            }
             let mut json = serde_json::to_value(&plan)
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;
             let fallback_catalog;
@@ -505,15 +535,25 @@ async fn run_cli_inner(
                     context.identity().version
                 );
             }
-            composition::validate_runtime(&config, &context, cancellation)
-                .await
-                .map_err(|error| {
+            let mut used_base_config = false;
+            for plan in &plans {
+                let effective = config.for_plan(plan);
+                if matches!(effective, std::borrow::Cow::Borrowed(_)) {
+                    if used_base_config {
+                        continue;
+                    }
+                    used_base_config = true;
+                }
+                composition::validate_runtime(&effective, &context, cancellation.clone())
+                    .await
+                    .map_err(|error| {
                     if config_error_needs_retention(&error) {
                         validation_root.preserve();
                         eprintln!("[v8-ci] [WARN] Cleanup could not be confirmed; retained validation root: {}", validation_root.path().display());
                     }
                     config_error(error)
                 })?;
+            }
             eprintln!("[v8-ci] [INFO] Validation: runtime checks passed");
             Ok(AppExitCode::Success)
         }
@@ -883,12 +923,9 @@ pub(crate) fn resolve_segment_config(
     boundary: &SegmentBoundary,
 ) -> Result<config::ResolvedConfig, AppError> {
     let scope = match boundary {
-        SegmentBoundary::Through(target) => {
-            let kind = config::StepKind::from_identity(target)
-                .ok_or_else(|| AppError::Config(format!("unknown segment frontier {target}")))?;
-            resolution_scope_through(kind)
-        }
-        SegmentBoundary::Before(_) => {
+        SegmentBoundary::Through(target) if config::StepKind::from_identity(target).is_some() =>
+            resolution_scope_through(config::StepKind::from_identity(target).expect("canonical frontier")),
+        SegmentBoundary::Before(_) | SegmentBoundary::Through(_) => {
             // Select the prefix without resolving credentials for later publications.
             let structural = config::resolve_config_for_segment(
                 raw.clone(),
@@ -913,6 +950,7 @@ pub(crate) fn resolve_segment_config(
                 .collect()
         }
     };
+    config::validate_structure(&raw, &selection).map_err(config_error)?;
     config::resolve_config_for_segment(raw, selection, &scope, policy).map_err(config_error)
 }
 
@@ -1120,7 +1158,11 @@ pub(crate) fn resolve_release_extensions(
     plan: &domain::Plan,
     executor: Option<&ExecutorContext<'_>>,
 ) -> Result<Option<Vec<String>>, AppError> {
-    let Some(node) = plan.node(&domain::StepId::new("v8.make.cfe")) else {
+    let Some(node) = plan
+        .nodes()
+        .iter()
+        .find(|node| node.payload().built_in_kind() == Some(config::StepKind::MakeCfe))
+    else {
         return Ok(None);
     };
     let layout = match executor {
@@ -1164,6 +1206,8 @@ async fn execute_managed_prefix(
             .freeze_syntax_exceptions(bytes)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
     }
+    let effective = config.for_plan(plan);
+    let config = effective.as_ref();
     let resources = composition::server_resources(config, plan);
     if !resources.is_empty() {
         store
@@ -1246,6 +1290,7 @@ async fn execute_managed_prefix(
             &executor_context,
             run_id.clone(),
             store,
+            plan,
         )
     } else {
         composition::PipelineStepExecutor::new(config, &executor_context, run_id.clone())
@@ -1330,7 +1375,7 @@ async fn continue_pipeline(
         };
         progress.emit(ProgressLevel::Info, "Cleanup: managed run located");
         verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
-        let (mut store, _plan, snapshot) = RunStore::open_managed(
+        let (mut store, plan, snapshot) = RunStore::open_managed(
             policy.continuation(),
             &locator,
             &identity,
@@ -1338,6 +1383,13 @@ async fn continue_pipeline(
             config::RedactionSet::default(),
         )
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        let cleanup = plan
+            .nodes()
+            .iter()
+            .find(|node| node.payload().built_in_kind() == Some(config::StepKind::Cleanup))
+            .ok_or_else(|| AppError::Config("В сохранённом плане отсутствует этап очистки".into()))?
+            .id()
+            .clone();
         emit_selection_banner(
             snapshot.selected_profile.as_deref(),
             Some(&snapshot.selected_pipeline),
@@ -1346,6 +1398,7 @@ async fn continue_pipeline(
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         reconcile_cleanup_external_state(
             &mut store,
+            &plan,
             &snapshot,
             policy,
             &context,
@@ -1354,7 +1407,6 @@ async fn continue_pipeline(
         )
         .await?;
         progress.emit(ProgressLevel::Info, "Cleanup: external state reconciled");
-        let cleanup = domain::StepId::new(config::StepKind::Cleanup.identity());
         store
             .transition(&cleanup, domain::StepState::Ready)
             .and_then(|_| store.transition(&cleanup, domain::StepState::Running))
@@ -1570,7 +1622,7 @@ async fn continue_pipeline(
     }
 
     let states = store.state_snapshot();
-    plan.validate_continuation_delta(&prefix, &continuation_completions(&states))
+    plan.validate_continuation_delta(&prefix, &continuation_completions(&plan, &states))
         .map_err(|error| AppError::Config(error.to_string()))?;
     if matches!(
         claim.action,
@@ -1732,12 +1784,14 @@ fn adapt_segment_exit(
 }
 
 fn continuation_completions(
+    plan: &domain::Plan,
     states: &std::collections::BTreeMap<domain::StepId, domain::StepState>,
 ) -> Vec<domain::Completion> {
     states
         .iter()
         .filter_map(|(id, state)| match state {
-            domain::StepState::Succeeded if matches!(id.as_str(), "v8.make.cf" | "v8.make.cfe") => {
+            domain::StepState::Succeeded if plan.node(id).and_then(|node| node.payload().built_in_kind())
+                .is_some_and(config::StepKind::is_release_builder) => {
                 Some(domain::Completion::artifact_succeeded(id.clone()))
             }
             domain::StepState::Succeeded => Some(domain::Completion::succeeded(id.clone())),
@@ -2052,7 +2106,7 @@ async fn cleanup_managed_run(
     let (locator, identity, context) =
         RunStore::locate_manual_cleanup(policy.continuation(), run_id, root_id)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    let (mut store, _plan, snapshot) = RunStore::open_managed(
+    let (mut store, plan, snapshot) = RunStore::open_managed(
         policy.continuation(),
         &locator,
         &identity,
@@ -2065,6 +2119,7 @@ async fn cleanup_managed_run(
     reconcile_sonar_cleanup(&store).await?;
     reconcile_cleanup_external_state(
         &mut store,
+        &plan,
         &snapshot,
         policy,
         &context,
@@ -2248,6 +2303,7 @@ fn merge_clean_reports(target: &mut CleanReport, source: CleanReport) {
 
 async fn reconcile_cleanup_external_state(
     store: &mut RunStore,
+    plan: &domain::Plan,
     snapshot: &config::CanonicalConfigSnapshot,
     policy: &HostPolicy,
     context: &ci_context::CiContext,
@@ -2334,6 +2390,7 @@ async fn reconcile_cleanup_external_state(
     )
     .await
     .map_err(executor_bootstrap_error)?;
+    let config = config.for_plan(plan);
     let mut pipeline = composition::PipelineStepExecutor::new(&config, &executor, run_id)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     pipeline
@@ -2361,6 +2418,8 @@ async fn run_pipeline(
     }
     let plan =
         Planner::build(config, pipeline).map_err(|error| AppError::Config(error.to_string()))?;
+    let effective = config.for_plan(&plan);
+    let config = effective.as_ref();
     let build_root = config_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
@@ -2672,6 +2731,41 @@ fn write_summary(store: &RunStore, summary: &scheduler::RunSummary) -> std::io::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_segment_refuses_incomplete_or_duplicate_database_assignments() {
+        for (names, expected) in [
+            (",second", "stage first: database is missing"),
+            ("same,SAME", "stage second: database is already assigned to stage first"),
+        ] {
+            let raw = serde_yaml::from_str(&format!(r#"
+version: 2
+default_pipeline: ci
+infobase:
+  type: server
+  seed: base.dt
+  server: localhost
+  user: Admin
+  dbms: {{kind: postgresql, server: localhost, user: postgres, password: '${{PG_PASSWORD}}'}}
+  databases: {{prepare: prep_db, va: '{names}'}}
+  locks: {{root: locks}}
+pipelines:
+  ci:
+    steps:
+      - {{id: prep, step: v8.prepare}}
+      - {{id: first, step: v8.test.va, needs: [prep]}}
+      - {{id: second, step: v8.test.va, needs: [prep]}}
+"#)).unwrap();
+            let result = super::resolve_segment_config(
+                raw,
+                super::Selection::default(),
+                &super::HostPolicy::deny_all(),
+                &super::SegmentBoundary::Through("v8.prepare".into()),
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
     #[test]
     fn validation_root_is_retained_only_when_cleanup_is_uncertain() {
         let root = super::ValidationRoot::create().unwrap();

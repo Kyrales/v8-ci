@@ -123,6 +123,18 @@ public sealed class RemoteImageBuildTests
     }
 
     private static readonly Guid Operation = Guid.Parse("41eec743-44ce-461d-8b79-12a95b080b26");
+    [Fact]
+    public void WorkingTagPublicationUsesTransactionalFinalizationOnly()
+    {
+        var inputs=Inputs() with{TargetRepository="registry.example/ci",UpdateRegistry=true,PublishWorkingTag=true};
+        var builder=new ServerImageBuild(new FixtureSsh(),Profile);
+        var plan=builder.Preview(Operation,inputs);
+        Assert.True(plan.RequiresPush);
+        Assert.False(plan.PublishAfterBuild);
+        Assert.True(plan.IsActivationEligible);
+        Assert.False(builder.Preview(Operation,inputs with{UpdateRegistry=false}).RequiresPush);
+    }
+
     private static readonly ServerProfile Profile = new() { Host = "build.example" };
 
     [Fact]

@@ -552,6 +552,30 @@ async fn restart_reconciles_every_durable_server_barrier_phase_without_export() 
 }
 
 #[test]
+fn server_provider_accepts_a_plan_with_only_a_syntax_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = || {
+        let mut settings = config(temp.path());
+        settings.locks.mode = LockMode::Local;
+        settings.assignments = DatabaseAssignments {
+            syntax: Some("ci_syntax".to_owned()),
+            ..DatabaseAssignments::default()
+        };
+        settings
+    };
+    let operations = Arc::new(FakeServer::default());
+    assert!(matches!(
+        ServerProvider::new(settings(), operations.clone()),
+        Err(ServerProviderError::InvalidAssignment)
+    ));
+    let provider = ServerProvider::new_borrowed(settings(), operations.clone(), true).unwrap();
+    provider.validate().unwrap();
+    let mut invalid = settings();
+    invalid.cluster_endpoint.clear();
+    assert!(ServerProvider::new_borrowed(invalid, operations, true).is_err());
+}
+
+#[test]
 fn validation_rejects_assignment_collision_and_unverified_shared_locking() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("locks");
@@ -1467,6 +1491,12 @@ async fn shared_restore_failure(uncertain: bool) {
     let shared = v8_ci::run_store::SharedRunStore::new(&mut store);
     let mut a = shared.access();
     let mut b = shared.access();
+    let allowances = || {
+        operations.trace.lock().unwrap().iter()
+            .filter(|event| *event == "allow-sessions")
+            .count()
+    };
+    let allowances_before_restore = allowances();
     let (ok, failed) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
             first.materialize_for_test_shared(
@@ -1490,6 +1520,7 @@ async fn shared_restore_failure(uncertain: bool) {
         "Srvr=host.example:1545;Ref=ci_va_first"
     );
     assert!(failed.is_err());
+    assert_eq!(allowances() - allowances_before_restore, if uncertain { 1 } else { 2 });
     drop(a);
     drop(b);
     drop(shared);

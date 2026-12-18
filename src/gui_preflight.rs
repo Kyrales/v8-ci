@@ -545,7 +545,7 @@ async fn validate_continuation(
             .plan
             .validate_continuation_delta(
                 &prefix,
-                &crate::continuation_completions(&inspected.states),
+                &crate::continuation_completions(&inspected.plan, &inspected.states),
             )
             .map_err(|error| AppError::Config(error.to_string()))?;
     }

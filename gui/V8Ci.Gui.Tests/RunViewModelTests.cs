@@ -1413,7 +1413,7 @@ public sealed class RunViewModelTests
     [InlineData("generated")]
     [InlineData("dockerfile")]
     [InlineData("script")]
-    public async Task DockerContextIsSharedWithRunAndBothViewsUseOneModel(string mode)
+    public async Task DockerContextIsSharedWithRunAndServersWithoutLegacyPage(string mode)
     {
         var custom = mode != "ready";
         await WithRun(async (_, documents, root) =>
@@ -1462,31 +1462,9 @@ public sealed class RunViewModelTests
                     var window = new MainWindow(shell, new ProjectCatalog(Path.Combine(root, "projects.json"))) { ShowActivated = false };
                     try
                     {
-                        shell.SelectedSection = 5; window.Show(); window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
-                        var view = Assert.Single(Descendants(window).OfType<DockerView>());
-                        var buildSection = Assert.IsType<Expander>(view.FindName("BuildSettings"));
-                        var imageSection = Assert.IsType<Expander>(view.FindName("ImageSelection"));
-                        Assert.False(buildSection.IsExpanded); Assert.False(imageSection.IsExpanded);
-                        buildSection.IsExpanded = true; imageSection.IsExpanded = true; Assert.IsType<Expander>(view.FindName("AdditionalSettings")).IsExpanded = true; Assert.IsType<Expander>(view.FindName("DockerConnection")).IsExpanded = true; window.UpdateLayout();
-                        Assert.True(Assert.Single(Descendants(view).OfType<DockerBuildView>()).IsVisible);
-                        Assert.True(view.IsVisible); Assert.Same(shell.DockerSettings, view.DataContext);
-                        Assert.Equal("another-context", Assert.Single(Descendants(view).OfType<ComboBox>(), combo => System.Windows.Automation.AutomationProperties.GetName(combo) == "Docker context образа").SelectedItem);
-                        Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Обновить список"));
-                        Assert.DoesNotContain(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Запустить CI"));
-                        if (Environment.GetEnvironmentVariable("V8_CI_GUI_RENDER_DIR") is { } output)
-                        {
-                            Directory.CreateDirectory(output);
-                            foreach (var size in new[] { new Size(1280, 900), new Size(1024, 720) })
-                            {
-                                window.Width = size.Width; window.Height = size.Height;
-                                var content = (FrameworkElement)window.Content;
-                                content.Measure(size); content.Arrange(new Rect(new Point(), size)); content.UpdateLayout();
-                                var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(content);
-                                var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                                using var stream = File.Create(Path.Combine(output, $"{(mode == "script" ? "g13-docker-script" : mode == "dockerfile" ? "g12-docker-existing" : custom ? "g12-docker-build" : "g11-docker")}-{size.Width}.png")); encoder.Save(stream);
-                            }
-                        }
-                        shell.SelectedSection = 0; window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
+                        shell.SelectedSection = 0; window.Show();
+                        window.Dispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle); window.UpdateLayout();
+                        Assert.Empty(Descendants(window).OfType<DockerView>());
                         var runView = Assert.Single(Descendants(window).OfType<RunView>());
                         Assert.Empty(Descendants(runView).OfType<DockerOperationView>());
                         Assert.DoesNotContain(Descendants(runView).OfType<TextBox>(), field => System.Windows.Automation.AutomationProperties.GetName(field) == "Docker context для запуска");
@@ -1669,6 +1647,7 @@ public sealed class RunViewModelTests
         {
             var config = documents.Get(documents.ConfigurationPath);
             config.Draft = config.Draft.Replace("profiles:\n", "profiles:\n  server:\n    infobase:\n      type: server\n      server: ${SERVER}\n      dbms: {server: '${PG}'}\n      databases: {prepare: shared_prepare, yaxunit: shared_yaxunit, va: shared_va}\n", StringComparison.Ordinal);
+            config.Draft = config.Draft.Replace("ci: [v8.prepare, v8.cleanup]", "ci: [v8.prepare, v8.test.yaxunit, v8.test.va, v8.cleanup]", StringComparison.Ordinal);
             var environment = new Dictionary<string, string> { ["SERVER"] = "private-host", ["PG"] = "private-dbms" };
             var snapshot = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "ci", false)), environment);
             Assert.Contains("run-isolation|v1", snapshot.ResourceKeys);
@@ -1676,7 +1655,8 @@ public sealed class RunViewModelTests
             Assert.Equal(3, snapshot.ResourceKeys.Count(key => key.StartsWith("dbms-db|", StringComparison.Ordinal)));
             Assert.All(snapshot.ResourceKeys, key => { Assert.DoesNotContain("private", key); Assert.DoesNotContain("shared", key); });
             var repeated = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "unit", false)), environment);
-            Assert.Equal(snapshot.ResourceKeys, repeated.ResourceKeys);
+            Assert.Single(repeated.ResourceKeys, key => key.StartsWith("server-db|", StringComparison.Ordinal));
+            Assert.All(repeated.ResourceKeys, key => Assert.Contains(key, snapshot.ResourceKeys));
             config.Draft = config.Draft.Replace("shared_prepare", "'${BASE_PREPARE}'", StringComparison.Ordinal);
             environment["BASE_PREPARE"] = "first_database";
             var first = new CommandBuilder(fixture.ExecutablePath).Create(documents.Project, documents, new RunRequest(new("server", "ci", false)), environment);
@@ -1707,6 +1687,120 @@ public sealed class RunViewModelTests
                     : new[] { "prepared", "results/tests/syntax", "results/diagnostics/syntax", "results/tests/yaxunit", "results/tests/va", "results/diagnostics/va", "results/publications/report.publish", "steps" };
                 Assert.Equal(expected, model.ResultArtifacts.Select(artifact => artifact.RelativePath));
             }
+            return Task.CompletedTask;
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ArtifactsIdentifyVanessaGroupsAndKeepLegacyFilesSeparate(bool useRunnerDirectories)
+    {
+        await WithRun(async (model, _, root) =>
+        {
+            var plan = new[]
+            {
+                new PlannedStage("smoke", 0, "Vanessa · Продажи", "") { Kind = "v8.test.va", VaGroupIndex = 0, IncludeTags = ["Продажи"] },
+                new PlannedStage("v8.test.va.procurement", 1, "Vanessa · Закупки", "") { Kind = "v8.test.va", VaGroupIndex = 1 },
+                new PlannedStage("report.publish", 2, "Отчеты Allure", "")
+            };
+            var salesFolder = useRunnerDirectories ? "v8.test.va.1" : plan[0].Id;
+            var purchasesFolder = useRunnerDirectories ? "v8.test.va.2" : plan[1].Id;
+            var detailPath = $"results/tests/va/{salesFolder}/attempt-1/smoke-result.json";
+            string[] paths = [detailPath,
+                $"results/diagnostics/va/{salesFolder}/attempt-1/log.txt",
+                $"results/tests/va/{purchasesFolder}/attempt-1/result.json",
+                "results/tests/va/attempt-1/legacy.json", "results/publications/report.publish/report.html",
+                "results/sonar/sonar.scan/result.json", "prepared/prepared.dt", "steps/one/log.txt"];
+            var detail = Path.Combine(root, detailPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(detail)!);
+            await File.WriteAllTextAsync(detail, """{"status":"failed","name":"Smoke test"}""");
+            var observation = new RunObservation("run", root, "terminal", false,
+                [new ObservedStage("smoke", "test-failed", [new StageAttempt(1, "test-failed", null)], null)], plan)
+                { Artifacts = paths.Select(path => new ObservedArtifact(path, path, path == detailPath ? new FileInfo(detail).Length : 0, "")).ToArray() };
+            typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model, observation);
+
+            var sections = model.ResultArtifactSections;
+            var sales = Assert.Single(sections, section => section.Name == "Vanessa · Продажи");
+            Assert.Contains("Теги: Продажи", sales.Details);
+            Assert.Equal(new[] { "Результаты", "Диагностика" }, sales.Folders.Select(folder => folder.Name));
+            Assert.All(sales.Folders, folder => Assert.EndsWith("/" + salesFolder, folder.RelativePath));
+            var purchases = Assert.Single(sections, section => section.Name == "Vanessa · Закупки");
+            Assert.EndsWith("/" + purchasesFolder, Assert.Single(purchases.Folders).RelativePath);
+            var legacy = Assert.Single(sections, section => section.Name == "Vanessa Automation · общие результаты");
+            Assert.Equal(1, Assert.Single(legacy.Folders).FileCount);
+            Assert.Contains(sections, section => section.Name == "Отчеты Allure");
+            Assert.Contains(sections, section => section.Name == "SonarQube");
+            Assert.Equal("Служебные файлы", sections[^1].Name);
+            Assert.Equal(2, sections[^1].Folders.Count);
+            Assert.Equal(new[] { "Smoke test" }, await model.ReadStageDetailAsync("smoke", "failed", default));
+        });
+    }
+
+    [Fact]
+    public async Task SyntaxDetailsUseResultRemarksWithoutReadingAnArtifact()
+    {
+        await WithRun(async (model, _, root) =>
+        {
+            const string remarks = "Справочник.Товары Пустой обработчик: \"ПриЗаписи\"\n";
+            var stage = new ObservedStage("syntax", "test-failed",
+                [new StageAttempt(2, "test-failed", null)], null)
+                { Syntax = new SyntaxDiagnostics(1, 0, 1) { Remarks = remarks } };
+            var plan = new PlannedStage("syntax", 0, "Синтаксис", "") { Kind = "v8.syntax" };
+            typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model,
+                new RunObservation("run", root, "terminal", false, [stage], [plan]));
+
+            Assert.Equal(remarks, Assert.Single(await model.ReadStageDetailAsync("syntax", "errors", default)));
+            typeof(RunViewModel).GetField("operationSecrets", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!.SetValue(model, new[] { "ПриЗаписи" });
+            Assert.Equal(remarks.Replace("ПриЗаписи", "[скрыто]"),
+                Assert.Single(await model.ReadStageDetailAsync("syntax", "errors", default)));
+        });
+    }
+
+    [Fact]
+    public async Task ServiceArtifactsStayExpandedWhenResultsRefresh()
+    {
+        await WithRun((model, _, root) =>
+        {
+            Sta.Run(() =>
+            {
+                var observation = new RunObservation("run", root, "terminal", false, [], [])
+                    { Artifacts = [new ObservedArtifact("log", "steps/one/log.txt", 1, "")] };
+                typeof(RunViewModel).GetProperty(nameof(RunViewModel.CurrentRun))!.SetValue(model, observation);
+                var view = new RunView { DataContext = model };
+                void Layout()
+                {
+                    view.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Background);
+                    view.Measure(new System.Windows.Size(1000, 800));
+                    view.Arrange(new System.Windows.Rect(0, 0, 1000, 800));
+                    view.UpdateLayout();
+                }
+                static IEnumerable<System.Windows.DependencyObject> Descendants(System.Windows.DependencyObject parent)
+                {
+                    for (var index = 0; index < System.Windows.Media.VisualTreeHelper.GetChildrenCount(parent); index++)
+                    {
+                        var child = System.Windows.Media.VisualTreeHelper.GetChild(parent, index);
+                        yield return child;
+                        foreach (var descendant in Descendants(child)) yield return descendant;
+                    }
+                }
+                System.Windows.Controls.Expander ServiceFiles() => Assert.Single(Descendants(view)
+                    .OfType<System.Windows.Controls.Expander>(), item => item.Name == "ServiceArtifacts");
+
+                Layout();
+                Assert.Single(model.ResultArtifactSections);
+                ((System.Windows.Controls.Expander)view.FindName("ResultDetails")).IsExpanded = true;
+                ((System.Windows.Controls.Primitives.ToggleButton)view.FindName("ArtifactsToggle")).IsChecked = true;
+                Layout();
+                ServiceFiles().SetCurrentValue(System.Windows.Controls.Expander.IsExpandedProperty, true);
+                Assert.True(model.ServiceArtifactsExpanded);
+
+                typeof(RunViewModel).GetMethod("ResultChanged", System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.NonPublic)!.Invoke(model, null);
+                Layout();
+                Assert.True(ServiceFiles().IsExpanded);
+            });
             return Task.CompletedTask;
         });
     }
@@ -1766,7 +1860,7 @@ public sealed class RunViewModelTests
                 var view = new RunView { DataContext = model };
                 view.Measure(new Size(1024, 1500)); view.Arrange(new Rect(0, 0, 1024, 1500)); view.UpdateLayout();
                 Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultStartedLabel);
-                Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultDurationLabel);
+                Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == model.ResultDuration);
                 Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == "Ветка: feature/build-source");
             });
         });
@@ -1843,7 +1937,11 @@ public sealed class RunViewModelTests
                     try
                     {
                         window.Show(); view.Measure(new Size(1280, 900)); view.Arrange(new Rect(0, 0, 1280, 900)); view.UpdateLayout();
-                        Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Allure: открыть отчёт ↗") && button.IsEnabled);
+                        var details = Assert.IsType<Expander>(view.FindName("ResultDetails"));
+                        Assert.False(details.IsExpanded);
+                        details.IsExpanded = true;
+                        view.UpdateLayout();
+                        Assert.Contains(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Отчёт Allure ↗") && button.IsVisible && button.IsEnabled);
                         Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), block => block.Text == "failed check");
                         Assert.Contains(result.ResultIssues, issue => issue.Message == "failed check");
                         Assert.DoesNotContain(Descendants(view).OfType<Button>(), button => Equals(button.Content, "Запустить CI") && button.IsVisible);

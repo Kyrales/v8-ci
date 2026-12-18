@@ -10,6 +10,9 @@ impl Planner {
     ) -> Result<(), super::PlannerError> {
         use crate::config::{PipelineConfig, StepKind, StepSpec};
         use crate::domain::{Dependency, DependencyOrigin, StageDescriptor, StepId};
+        if execution.expanded {
+            return Self::validate_expanded_catalog(catalog, execution);
+        }
         let mut steps = Vec::new();
         let mut databases = Vec::new();
         for node in catalog.nodes.iter().filter(|node| node.selectable) {
@@ -39,12 +42,8 @@ impl Planner {
                         timeout: None,
                         retry: 0,
                     });
-                    if let Some(database) = node
-                        .va_group
-                        .as_ref()
-                        .and_then(|group| group.database.clone())
-                    {
-                        databases.push(database);
+                    if let Some(group) = &node.va_group {
+                        databases.push(group.database.clone().unwrap_or_default());
                     }
                 }
                 StageDescriptor::Exec => steps.push(StepSpec::Exec(())),
@@ -75,7 +74,7 @@ impl Planner {
         } else {
             1
         };
-        let layout = Self::build_layout(
+        let mut layout = Self::build_layout(
             version,
             execution.max_parallel,
             &PipelineConfig {
@@ -84,12 +83,56 @@ impl Planner {
             },
             (!databases.is_empty()).then_some(databases.as_slice()),
         )?;
+        for node in &mut layout.nodes {
+            if let Some(original) = catalog.nodes.iter().find(|original| original.id == node.id) {
+                node.database_reference = original.database_reference.clone();
+            }
+        }
         let expected = layout.catalog(&[]);
         if serde_json::to_value(&expected.nodes).ok() != serde_json::to_value(&catalog.nodes).ok() {
             return Err(super::PlannerError::InvalidExecution);
         }
         Ok(())
     }
+    fn validate_expanded_catalog(
+        catalog: &SelectionCatalog,
+        execution: &crate::domain::PlanExecution,
+    ) -> Result<(), super::PlannerError> {
+        use crate::config::ExecSpec;
+        use crate::domain::{PlanNode, StageDescriptor};
+
+        let mut shape = Vec::new();
+        let mut nodes = Vec::new();
+        for entry in &catalog.nodes {
+            let (kind, payload) = match entry.step {
+                StageDescriptor::BuiltIn { kind } => (
+                    ShapePayload::BuiltIn { kind },
+                    StepPayload::BuiltIn { kind, timeout: None, retry: 0 },
+                ),
+                StageDescriptor::VaBarrier => (ShapePayload::VaBarrier, StepPayload::VaBarrier),
+                StageDescriptor::Exec => (ShapePayload::Exec, StepPayload::Exec(ExecSpec {
+                    command: Default::default(), args: Vec::new(), cwd: Default::default(),
+                    env: Default::default(), timeout: None,
+                })),
+            };
+            let dependencies = entry.edges.iter().map(|edge| edge.dependency.clone()).collect::<Vec<_>>();
+            let mut item = LayoutNode::new(entry.id.clone(), entry.ordinal, kind, dependencies.clone());
+            item.edges = entry.edges.clone();
+            item.va_group = entry.va_group.clone();
+            item.pipeline_ordinal = entry.pipeline_ordinal;
+            item.database_reference = entry.database_reference.clone();
+            shape.push(item);
+            nodes.push(PlanNode::new(entry.id.clone(), entry.ordinal, payload, dependencies)
+                .with_group_metadata(entry.pipeline_ordinal, entry.va_group.clone())
+                .with_database_reference(entry.database_reference.clone()));
+        }
+        let expected = Layout::try_new(shape, execution.mode, execution.max_parallel)?.catalog(&[]);
+        if serde_json::to_value(expected.nodes).ok() != serde_json::to_value(&catalog.nodes).ok() {
+            return Err(super::PlannerError::InvalidExecution);
+        }
+        Plan::try_new_with_execution(nodes, execution.clone()).map(|_| ())
+    }
+
     pub fn build_selected(
         config: &crate::config::ResolvedConfig,
         structure: &crate::config::PipelineStructure,
@@ -115,7 +158,7 @@ impl Planner {
         catalog: &SelectionCatalog,
         selected: &StageSelection,
     ) -> Result<Plan, SelectionError> {
-        catalog.validate(selected)?;
+        let included = catalog.execution_ids(selected)?;
         let scope = config
             .execution_scope
             .as_ref()
@@ -129,14 +172,6 @@ impl Planner {
         })?;
         let mut payloads = pipeline.steps.iter();
         let mut nodes = Vec::new();
-        let mut included = selected.ids.clone();
-        if catalog
-            .nodes
-            .iter()
-            .any(|node| node.va_group.is_some() && selected.ids.contains(&node.id))
-        {
-            included.insert(crate::domain::StepId::new("v8.test.va.barrier"));
-        }
         for shape in &catalog.nodes {
             if !included.contains(&shape.id) {
                 continue;
@@ -177,6 +212,7 @@ impl Planner {
                     .with_dependency_origins(shape.edges.iter().map(|edge| edge.origin).collect())
                     .with_publish_mode(mode)
                     .with_extensions(extensions)
+                    .with_database_reference(shape.database_reference.clone())
                     .with_group_metadata(shape.pipeline_ordinal, shape.va_group.clone()),
             );
         }
@@ -185,6 +221,7 @@ impl Planner {
             crate::domain::PlanExecution {
                 mode: pipeline.execution_mode,
                 max_parallel: config.scheduling.max_parallel,
+                expanded: config.expanded_pipelines.contains_key(&scope.pipeline),
             },
             catalog.clone(),
         )
@@ -206,6 +243,7 @@ impl Planner {
                     Vec::new(),
                 );
                 shape.va_group = node.va_group().cloned();
+                shape.database_reference = node.database_reference().map(str::to_owned);
                 shape.pipeline_ordinal = node.pipeline_ordinal();
                 shape.edges = node
                     .dependencies()

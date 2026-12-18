@@ -5,7 +5,7 @@ fn beneath_profile(profile: &Path, relative: &str) -> PathBuf {
     profile.join(".v8-ci").join(relative)
 }
 
-pub(crate) fn directory(relative: &str) -> io::Result<PathBuf> {
+pub(crate) fn path(relative: &str) -> io::Result<PathBuf> {
     let profile = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
@@ -20,7 +20,11 @@ pub(crate) fn directory(relative: &str) -> io::Result<PathBuf> {
             "user home directory must be absolute",
         ));
     }
-    let path = beneath_profile(Path::new(&profile), relative);
+    Ok(beneath_profile(Path::new(&profile), relative))
+}
+
+pub(crate) fn directory(relative: &str) -> io::Result<PathBuf> {
+    let path = path(relative)?;
     std::fs::create_dir_all(&path)?;
     Ok(path)
 }

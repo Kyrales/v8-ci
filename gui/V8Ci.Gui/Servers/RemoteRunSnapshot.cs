@@ -88,15 +88,22 @@ internal sealed class RemoteRunSnapshot(IServerSsh ssh, string? cacheRoot = null
         if (!runs.TryGetValue(observation.Root,out var run) || observation.RunId!=run.Id ||
             !RunReader.SafeRelative(selected.RelativePath) || selected.RelativePath!="results" && !selected.RelativePath.StartsWith("results/",StringComparison.Ordinal))
             throw new IOException("Каталог результатов не подтверждён.");
-        var files=observation.Artifacts.Where(file=>selected.RelativePath=="results"
-            ? file.RelativePath.StartsWith("results/",StringComparison.Ordinal) && file.RelativePath.LastIndexOf('/')==7
-            : file.RelativePath.StartsWith(selected.RelativePath+"/",StringComparison.Ordinal)).ToArray();
+        var files=observation.Artifacts.Where(file=>RunViewModel.ArtifactFolder(observation,file.RelativePath)
+            .Equals(selected.RelativePath,StringComparison.Ordinal)).ToArray();
         if(files.Length==0 || files.Sum(file=>file.Size)>256L*1024*1024) throw new IOException("Набор результатов отсутствует или превышает 256 МБ.");
         // Separate exports prevent files from an earlier manifest leaking into this result set.
         var export=Path.Combine(root,"exports",Guid.NewGuid().ToString("N"),run.Id);
         Directory.CreateDirectory(export);
         foreach(var file in files) await DownloadAsync(run,export,file,ct);
         return LocalPath(export,selected.RelativePath);
+    }
+
+    internal async Task DownloadDetailAsync(RunObservation observation, ObservedArtifact file, CancellationToken ct)
+    {
+        if (!runs.TryGetValue(observation.Root, out var run) || observation.RunId != run.Id ||
+            file.Size is < 0 or > 2 * 1024 * 1024 || !observation.Artifacts.Contains(file))
+            throw new IOException("Отчёт не подтверждён.");
+        await DownloadAsync(run, observation.Root, file, ct);
     }
 
     private static ObservedArtifact? ParseArtifact(JsonElement value)
@@ -117,6 +124,7 @@ internal sealed class RemoteRunSnapshot(IServerSsh ssh, string? cacheRoot = null
         var destination=LocalPath(local,artifact.RelativePath);
         if(File.Exists(destination))
         {
+            if (!ResultLinks.UnchangedPhysicalPath(destination)) throw new IOException("Путь локального снимка изменился.");
             await using var old=File.OpenRead(destination);
             if(old.Length==artifact.Size && Convert.ToHexString(await SHA256.HashDataAsync(old,ct)).Equals(artifact.Sha256,StringComparison.OrdinalIgnoreCase)) return;
         }

@@ -70,6 +70,7 @@ public sealed class SaveCoordinator
                 return Failure(documents, written, "Не определён целевой документ профиля.");
             if (selected is not null && documents.Recovery is { } prior && prior.Files.Any(file => !selected.Contains(file.Path)))
                 return Failure(documents, written, "Пакет восстановления относится к другой операции.");
+            if (selected is null || selected.Contains(documents.ConfigurationPath)) documents.PrepareSchemaVersionForSave();
             var dirty = documents.Documents.Where(d => d.IsDirty && (selected is null || selected.Contains(d.Path))).OrderBy(d => d.Role)
                 .ThenBy(d => d.Path, StringComparer.OrdinalIgnoreCase).ToArray();
             if (documents.HasUnresolvedWrites && dirty.Length == 0)
@@ -78,6 +79,9 @@ public sealed class SaveCoordinator
             foreach (var document in dirty)
             {
                 if (!document.CanSave) return Failure(documents, written, "Исправьте документ или подтвердите различия: " + document.Path);
+                if (document.Role == DocumentRole.Orchestrator &&
+                    ProjectFieldBinding.ContainsLiteralSecret(FieldValidation.ToJson(document.YamlRoot)))
+                    return Failure(documents, written, "Замените пароли и токены в v8ci.yaml ссылками на переменные окружения.");
                 foreach (var locked in lockedPaths)
                     if (string.Equals(DocumentPaths.Canonical(locked), document.Path, StringComparison.OrdinalIgnoreCase))
                         return Failure(documents, written, "Файл используется выполняющейся операцией: " + document.Path);

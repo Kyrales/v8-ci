@@ -115,7 +115,7 @@ pub struct RawConfigV2 {
     pub profiles: BTreeMap<String, RawProfileConfig>,
     #[serde(default)]
     pub prepare: RawPrepareConfig,
-    pub pipelines: BTreeMap<String, Vec<RawStepSpec>>,
+    pub pipelines: BTreeMap<String, super::PipelineDefinition>,
     #[serde(default)]
     pub report: RawReportConfig,
     #[serde(default)]
@@ -147,9 +147,13 @@ impl<'de> Deserialize<'de> for RawConfig {
             .map_err(D::Error::custom)?
             .version;
         match version {
-            1 => serde_json::from_value(value)
-                .map(Self::V1)
-                .map_err(D::Error::custom),
+            1 => {
+                let config: RawConfigV1 = serde_json::from_value(value).map_err(D::Error::custom)?;
+                for steps in config.pipelines.values() {
+                    super::pipeline_definition::validate_legacy_steps(steps).map_err(D::Error::custom)?;
+                }
+                Ok(Self::V1(config))
+            }
             2 => serde_json::from_value(value)
                 .map(Self::V2)
                 .map_err(D::Error::custom),
@@ -184,7 +188,7 @@ pub(crate) struct NormalizedRawConfig {
     pub infobase: Option<RawInfobaseConfig>,
     pub profiles: BTreeMap<String, RawProfileConfig>,
     pub prepare: RawPrepareConfig,
-    pub pipelines: BTreeMap<String, Vec<RawStepSpec>>,
+    pub pipelines: BTreeMap<String, super::PipelineDefinition>,
     pub allure: Option<RawAllureConfig>,
     pub gitflic: Option<RawGitFlicConfig>,
     pub gitlab: Option<RawGitLabConfig>,
@@ -230,7 +234,7 @@ impl RawConfig {
                 infobase: config.infobase,
                 profiles: config.profiles,
                 prepare: config.prepare,
-                pipelines: config.pipelines,
+                pipelines: config.pipelines.into_iter().map(|(name, steps)| (name, steps.into())).collect(),
                 allure: config.allure,
                 gitflic: config.gitflic,
                 gitlab: None,
@@ -378,6 +382,7 @@ pub enum RawInfobaseConfig {
         dbms: RawDbmsConfig,
         #[serde(default)]
         cluster_auth: Option<RawCredentials>,
+        #[serde(default)]
         databases: DatabaseAssignments,
         locks: RawLockConfig,
     },
@@ -458,8 +463,9 @@ impl Debug for RawCredentials {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct DatabaseAssignments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syntax: Option<String>,
@@ -582,6 +588,16 @@ impl<T: Serialize> Serialize for Presence<T> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawExtendedStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub database: Presence<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub databases_by_profile: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_va_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
     pub needs: Presence<Vec<String>>,
     pub step: String,
@@ -633,7 +649,8 @@ pub struct RawAllureConfig {
     pub service_url: String,
     pub project_id: String,
     pub request_timeout: String,
-    pub locks: RawLockConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locks: Option<RawLockConfig>,
     #[serde(default)]
     pub publish_mode: PublishMode,
 }
@@ -1126,6 +1143,7 @@ impl Debug for RedactionSet {
 #[derive(Clone, Debug)]
 pub struct ResolvedConfig {
     pub(crate) runtime_requires_runner: bool,
+    pub(crate) assignments_from_plan: bool,
     pub sonar: Option<super::SonarConfig>,
     pub execution_scope: Option<ExecutionScope>,
     pub syntax: SyntaxConfig,
@@ -1138,6 +1156,7 @@ pub struct ResolvedConfig {
     pub infobase: InfobaseConfig,
     pub prepare: PrepareConfig,
     pub pipelines: BTreeMap<String, PipelineConfig>,
+    pub(crate) expanded_pipelines: BTreeMap<String, super::PipelineDefinition>,
     pub allure: Option<AllureConfig>,
     pub gitflic: Option<GitFlicConfig>,
     pub gitlab: Option<GitLabConfig>,
@@ -1190,6 +1209,21 @@ pub struct CleanupConfig {
 }
 
 impl ResolvedConfig {
+    pub(crate) fn for_plan<'a>(&'a self, plan: &crate::domain::Plan) -> std::borrow::Cow<'a, Self> {
+        if matches!(self.infobase, InfobaseConfig::Server(_))
+            && let Some(assignments) = super::databases_for_plan(plan)
+        {
+            let mut config = self.clone();
+            let InfobaseConfig::Server(server) = &mut config.infobase else {
+                unreachable!("server profile checked above");
+            };
+            server.databases = assignments;
+            config.assignments_from_plan = true;
+            return std::borrow::Cow::Owned(config);
+        }
+        std::borrow::Cow::Borrowed(self)
+    }
+
     pub fn requires_runner(&self) -> bool {
         self.execution_scope
             .as_ref()
@@ -1609,6 +1643,10 @@ pub enum ConfigError {
     InvalidVaTags { field: &'static str, value: String },
     #[error("server database names must be nonempty and unique across prepare, yaxunit and VA")]
     InvalidDatabaseAssignments,
+    #[error("stage {stage}: {reason}")]
+    StepDatabaseAssignment { stage: String, reason: &'static str },
+    #[error("stage {stage}: database is already assigned to stage {first}")]
+    DuplicateStageDatabase { stage: String, first: String },
     #[error("pipeline {pipeline} has {groups} VA groups but databases.va has {databases} names")]
     VaDatabaseCount {
         pipeline: String,

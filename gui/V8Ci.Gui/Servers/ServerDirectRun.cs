@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using V8Ci.Gui.Configuration;
+using V8Ci.Gui.Execution;
 using YamlDotNet.RepresentationModel;
 
 namespace V8Ci.Gui.Servers;
@@ -101,10 +102,9 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         request = request with { Profile = effective["default_profile"]!.GetValue<string>() };
         var selected = (JsonObject)effective["profiles"]![request.Profile]!;
         var selectedPipeline = effective["pipelines"]![request.Pipeline];
-        var steps=(selectedPipeline as JsonArray??(selectedPipeline as JsonObject)?["steps"] as JsonArray??[])
-            .Select(step=>step is JsonObject specification?specification["step"]?.GetValue<string>():step?.GetValue<string>()).OfType<string>().ToArray();
+        var steps = SelectedPipelineSteps.Read(selectedPipeline, request.OnlyStages).Select(step => step.Kind).ToHashSet(StringComparer.Ordinal);
         foreach(var (section,stage) in new[]{("release","release.publish"),("report","report.publish"),("notify","notify.send"),("sonar","sonar.scan")})
-            if(!steps.Contains(stage) || request.OnlyStages is { } only && !only.Contains(stage)) effective.Remove(section);
+            if (!steps.Contains(stage)) effective.Remove(section);
         var configDirectory = Path.GetDirectoryName(config)!;
         LockCollectionResult lockRequests;
         if (ciEnvFile is null)
@@ -131,7 +131,8 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
         if (ciEnvFile is not null)
             lockRequests = CollectAndValidateLockRequests(effective, configDirectory, request.Environment, serverEnvKeys, allowDeferredServerEnv: false);
         string? fallbackAllureProjectId = null;
-        if (string.IsNullOrWhiteSpace(request.Environment.GetValueOrDefault("ALLURE_PROJECT_ID")) &&
+        if (steps.Contains("report.publish") &&
+            string.IsNullOrWhiteSpace(request.Environment.GetValueOrDefault("ALLURE_PROJECT_ID")) &&
             !serverEnvKeys.Contains("ALLURE_PROJECT_ID"))
         {
             fallbackAllureProjectId = request.ResolveAllureProjectIdFallback?.Invoke();

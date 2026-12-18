@@ -62,19 +62,16 @@ public sealed class EditorViewTests
         Sta.Run(() =>
         {
             var root = Directory.CreateTempSubdirectory("v8-ci-profile-layout-").FullName;
-            MainWindow? window = null;
             try
             {
                 File.WriteAllText(Path.Combine(root, "v8ci.yaml"), "version: 2\ndefault_profile: server\nexecutor: {type: docker, image: test:latest}\nprofiles:\n  server:\n    infobase:\n      type: server\n      seed: image:/opt/base.dt\n      server: srv-1c\n      user: Admin\n      password: ${PASS_1C}\n      dbms: {kind: postgresql, server: srv-db, user: ci, password: '${PASS_DB}'}\n      databases: {prepare: ci_prepare, yaxunit: ci_yaxunit, va: ci_va}\n      locks: {mode: local, root: build/locks, timeout: 30m}\npipelines: {ci: []}\n");
-                var model = new ShellViewModel(operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(root, "operations")), environmentRoot: Path.Combine(root, "env"));
-                window = new MainWindow(model, new ProjectCatalog(Path.Combine(root, "catalog.json")));
-                model.SelectProjectAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult(); model.SelectedSection = 2;
-                var content = (FrameworkElement)window.Content;
+                var documents = DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None).GetAwaiter().GetResult();
+                var view = new ConfigurationFormView { Documents = documents, Section = "Базы и профили" };
+                var content = new Grid { Children = { view } };
                 content.Measure(new Size(1024, 720)); content.Arrange(new Rect(0, 0, 1024, 720)); content.UpdateLayout();
                 Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
                 IEnumerable<DependencyObject> All(DependencyObject node)
                 { yield return node; for (var i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++) foreach (var child in All(VisualTreeHelper.GetChild(node, i))) yield return child; }
-                var view = All(content).OfType<ConfigurationFormView>().Single(item => item.Section == "Базы и профили" && item.Parent is Grid);
                 var toolbar = All(view).OfType<DockPanel>().Single(item => Equals(item.Tag, "profiles-toolbar"));
                 var before = toolbar.TranslatePoint(new Point(), content);
                 var advanced = All(view).OfType<Expander>().Single(item => Equals(item.Header, "Дополнительно")); advanced.IsExpanded = true; content.UpdateLayout();
@@ -88,7 +85,7 @@ public sealed class EditorViewTests
                     using var stream = File.Create(Path.Combine(output, "profiles-actual-1024.png")); encoder.Save(stream);
                 }
             }
-            finally { window?.Close(); Directory.Delete(root, true); }
+            finally { Directory.Delete(root, true); }
         });
     }
 

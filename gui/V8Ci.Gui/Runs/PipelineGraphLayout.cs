@@ -8,15 +8,27 @@ public sealed record PipelineGraphModel(IReadOnlyList<PipelineGraphNode> Nodes, 
 
 public static class PipelineGraphLayout
 {
-    public static PipelineGraphModel Build(IReadOnlyList<PlannedStage> stages, bool expandedVa)
+    public static PipelineGraphModel Build(IReadOnlyList<PlannedStage> stages, bool expandedVa) =>
+        Build(stages, expandedVa ? stages.Where(stage => stage.IsVaBarrier).Select(stage => stage.Id).ToHashSet(StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal));
+
+    public static PipelineGraphModel Build(IReadOnlyList<PlannedStage> stages, IReadOnlySet<string> expanded)
     {
-        var groups = stages.Where(s => s.VaGroupIndex is not null || s.IsVaBarrier).ToArray();
-        var collapsed = !expandedVa && groups.Length > 0;
-        string Map(string id) => collapsed && groups.Any(s => s.Id == id) ? "v8.test.va" : id;
-        var source = stages.GroupBy(s => Map(s.Id)).Select(g => new {
-            Id = g.Key, Name = collapsed && g.Key == "v8.test.va" ? "Vanessa Automation" : g.First().Name,
-            Sources = g.Select(s => s.Id).ToArray(), Order = g.Min(s => s.Order)
-        }).OrderBy(s => s.Order).ToArray();
+        var barriers = stages.Where(stage => stage.IsVaBarrier).ToArray();
+        var collapsed = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var barrier in barriers.Where(barrier => !expanded.Contains(barrier.Id)))
+        {
+            var id = barrier.Id == "v8.test.va.barrier" ? "v8.test.va" : barrier.Id;
+            collapsed[barrier.Id] = id;
+            foreach (var member in barrier.PredecessorIds)
+                if (stages.Any(stage => stage.Id == member && stage.VaGroupIndex is not null))
+                    collapsed[member] = id;
+        }
+        string Map(string id) => collapsed.GetValueOrDefault(id, id);
+        var source = stages.GroupBy(stage => Map(stage.Id)).Select(group => new {
+            Id = group.Key, Name = group.Count() > 1 ? "Vanessa Automation" : group.First().Name,
+            Sources = group.Select(stage => stage.Id).ToArray(), Order = group.Min(stage => stage.Order)
+        }).OrderBy(stage => stage.Order).ToArray();
         var ids = source.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
         var edges = stages.SelectMany(s => s.PredecessorIds.Select(p => new PipelineGraphEdge(Map(p), Map(s.Id))))
             .Where(e => e.SourceId != e.TargetId && ids.Contains(e.SourceId) && ids.Contains(e.TargetId)).Distinct().ToList();
@@ -57,15 +69,29 @@ public static class PipelineGraphLayout
         return new(nodes, visibleEdges);
     }
 
-    public static string AggregateState(PipelineGraphNode node, IEnumerable<StageNode> observed, IReadOnlyList<string>? selectedIds = null)
+    public static string AggregateState(PipelineGraphNode node, IEnumerable<StageNode> observed, IReadOnlyList<string>? selectedIds = null,
+        IReadOnlyList<PlannedStage>? plan = null)
     {
+        var barrierPlan = plan?.FirstOrDefault(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id));
+        if (barrierPlan is not null && node.SourceIds.Count == 1)
+            node = node with { SourceIds = [..node.SourceIds, ..barrierPlan.PredecessorIds] };
         var expected = node.SourceIds.Where(id => selectedIds is null || selectedIds.Contains(id) || id == "v8.test.va.barrier" && selectedIds.Any(value => value.StartsWith("v8.test.va.", StringComparison.Ordinal))).ToArray();
         if (expected.Length == 0) return "not-selected";
         var states = observed.Where(s => expected.Contains(s.Id)).Select(s => s.State).ToArray();
         if (states.Length > 0 && states.All(state => state == "not-selected")) return "not-selected";
         states = states.Where(state => state != "not-selected").ToArray();
-        foreach (var state in new[] { "infra-failed", "test-failed", "interrupted", "running", "cancelled", "ready" })
-            if (states.Contains(state)) return state;
+        foreach (var failure in new[] { "infra-failed", "test-failed", "interrupted", "running", "cancelled", "ready" })
+            if (states.Contains(failure)) return failure;
+        var explicitBarrier = node.SourceIds.FirstOrDefault(id => id == "v8.test.va.barrier" || id.StartsWith("v8.test.va.barrier.", StringComparison.Ordinal));
+        if (explicitBarrier is not null && observed.FirstOrDefault(stage => stage.Id == explicitBarrier) is { } barrier &&
+            barrier.State is not ("waiting" or "pending" or "ready"))
+        {
+            var members = observed.Where(stage => stage.Id != explicitBarrier && expected.Contains(stage.Id)).ToArray();
+            if (barrier.State == "succeeded" && members.Length == expected.Count(id => id != explicitBarrier) &&
+                members.Length > 0 && members.Any(stage => stage.State == "skipped") &&
+                members.All(stage => stage.State is "succeeded" or "skipped")) return "skipped";
+            return barrier.State;
+        }
         return states.Length == expected.Length && states.All(s => s == "succeeded") ? "succeeded" :
             states.Length > 0 && states.All(s => s is "succeeded" or "skipped") ? "skipped" : "waiting";
     }

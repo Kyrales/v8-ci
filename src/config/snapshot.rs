@@ -60,9 +60,19 @@ impl RawConfig {
         let executor = profile
             .and_then(|profile| profile.executor.as_ref())
             .or(raw.executor.as_ref());
+        let pipeline = selection.pipeline.as_ref().or(raw.default_pipeline.as_ref());
+        let expanded = pipeline
+            .and_then(|name| raw.pipelines.get(name))
+            .is_some_and(|definition| definition.expanded)
+            || infobase.is_some_and(|base| matches!(base, RawInfobaseConfig::Server { databases, .. } if databases.prepare.is_empty()));
+        let cleanup = if expanded {
+            serde_json::json!({"steps": [{"id": "cleanup", "step": "v8.cleanup"}]})
+        } else {
+            serde_json::json!(["v8.cleanup"])
+        };
         let value = serde_json::json!({
             "version": 2, "default_pipeline": "cleanup", "project": raw.project,
-            "executor": executor, "infobase": infobase, "pipelines": {"cleanup": ["v8.cleanup"]}
+            "executor": executor, "infobase": infobase, "pipelines": {"cleanup": cleanup}
         });
         let mut minimal: RawConfig =
             serde_json::from_value(value).map_err(|_| SnapshotError::InvalidSnapshot)?;
@@ -126,7 +136,7 @@ impl RawConfig {
             )],
         )?;
         snapshot.syntax_exceptions = syntax_exceptions;
-        if config.pipelines[&snapshot.selected_pipeline]
+        if config.pipelines[&snapshot.selected_pipeline].steps
             .iter()
             .any(|step| match step {
                 super::RawStepSpec::Short(name) => name == "v8.syntax",

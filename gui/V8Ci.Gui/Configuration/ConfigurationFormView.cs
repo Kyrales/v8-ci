@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using V8Ci.Gui.Views;
 
 namespace V8Ci.Gui.Configuration;
 
@@ -10,8 +11,10 @@ public sealed partial class ConfigurationFormView : UserControl
 {
     public static readonly DependencyProperty DocumentsProperty = DependencyProperty.Register(nameof(Documents), typeof(DocumentSet), typeof(ConfigurationFormView), new PropertyMetadata(null, Changed));
     public static readonly DependencyProperty SectionProperty = DependencyProperty.Register(nameof(Section), typeof(string), typeof(ConfigurationFormView), new PropertyMetadata("Проект", Changed));
+    public static readonly DependencyProperty RunContextProperty = DependencyProperty.Register(nameof(RunContext), typeof(RunViewModel), typeof(ConfigurationFormView), new PropertyMetadata(null, Changed));
     public DocumentSet? Documents { get => (DocumentSet?)GetValue(DocumentsProperty); set => SetValue(DocumentsProperty, value); }
     public string Section { get => (string)GetValue(SectionProperty); set => SetValue(SectionProperty, value); }
+    public RunViewModel? RunContext { get => (RunViewModel?)GetValue(RunContextProperty); set => SetValue(RunContextProperty, value); }
     public Func<string, string?, bool, string?>? PathPicker { get; set; }
     private DocumentSet? subscribed;
     private bool mutating;
@@ -20,6 +23,7 @@ public sealed partial class ConfigurationFormView : UserControl
     private IReadOnlyList<FieldDiagnostic> diagnostics = [];
     private DocumentSet? renderedDocuments;
     private string? renderedSection;
+    private PipelineDesigner? pipelineDesigner;
 
     private static IEnumerable<(string Key, Expander Control)> Expanders(DependencyObject root, string path = "")
     {
@@ -47,7 +51,14 @@ public sealed partial class ConfigurationFormView : UserControl
         if (subscribed is not null) subscribed.Changed += SourceChanged;
     }
     private void SourceChanged(object? sender, EventArgs args)
-    { if (!mutating) { typeDrafts.Clear(); _ = Dispatcher.BeginInvoke(new Action(Rebuild)); } }
+    {
+        if (mutating) return;
+        typeDrafts.Clear();
+        if (Section == "Конвейер" && pipelineDesigner is { } designer && designer.IsPointerPressed())
+            designer.AfterPointerRelease(Rebuild);
+        else
+            _ = Dispatcher.BeginInvoke(new Action(Rebuild));
+    }
 
     private void Rebuild()
     {
@@ -68,7 +79,24 @@ public sealed partial class ConfigurationFormView : UserControl
         var panel = new StackPanel(); Content = panel;
         error.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush"); panel.Children.Add(error);
         if (Documents is null) return;
-        if (Section is "Интеграции" or "Конвейер" or "Тесты")
+        if (Section == "Конвейер")
+        {
+            var document = Documents.Get(Documents.ConfigurationPath);
+            if (!document.IsSyntaxValid || document.IsReadOnly)
+            {
+                panel.Children.Add(new TextBlock { Text = "Исправьте YAML в редакторе файла." });
+                return;
+            }
+            pipelineDesigner ??= new PipelineDesigner();
+            pipelineDesigner.RunContext = RunContext;
+            pipelineDesigner.PathPicker = PathPicker;
+            pipelineDesigner.EnvironmentSettings = EnvironmentSettings ?? RunContext?.EnvironmentSettings;
+            if (pipelineDesigner.Parent is Panel old) old.Children.Remove(pipelineDesigner);
+            pipelineDesigner.Open(new ConfigurationForm(Documents, document.Path, "orchestrator"));
+            panel.Children.Add(pipelineDesigner);
+            return;
+        }
+        if (Section is "Интеграции" or "Тесты")
         {
             var environment = new Button { Content = "Переменные и пароли…", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 8) };
             environment.Click += (_, _) => EnvironmentRequested?.Invoke(this, EventArgs.Empty);
@@ -93,7 +121,7 @@ public sealed partial class ConfigurationFormView : UserControl
                 if (!document.IsSyntaxValid || document.IsReadOnly)
                     panel.Children.Add(new TextBlock { Text = "Исправьте YAML в редакторе файла.", TextWrapping = TextWrapping.Wrap });
                 else if (Section == "Базы и профили") AddProfiles(panel, form);
-                else AddProject(panel, form);
+                else AddProjectWorkspace(panel, form);
                 continue;
             }
             var roots = form.Fields.Where(f => !f.JsonPath.Contains('.') && (f.Section == Section || form.Fields.Any(child => child.JsonPath.StartsWith(f.JsonPath + ".", StringComparison.Ordinal) && child.Section == Section))).OrderBy(f => Order(f.JsonPath)).ToArray();
@@ -328,7 +356,25 @@ public sealed partial class ConfigurationFormView : UserControl
                 menu.Items.Add(item);
             }
             browse.Click += (_, _) => { menu.PlacementTarget = browse; menu.IsOpen = true; };
-            DockPanel.SetDock(browse, Dock.Right); group.Children.Add(browse); group.Children.Add(pathInput);
+            DockPanel.SetDock(browse, Dock.Right); group.Children.Add(browse);
+            var paths = PathEditor.StandardPaths(field?.JsonPath ?? string.Join('.', keys));
+            if (paths.Count != 0)
+            {
+                var choose = new Button { Content = ProjectFieldIcon("chevron"), ToolTip = "Стандартные пути" };
+                System.Windows.Automation.AutomationProperties.SetName(choose, "Стандартные пути: " + Label(keys[^1]));
+                DockPanel.SetDock(choose, Dock.Right);
+                group.Children.Add(choose);
+                var choices = new ContextMenu { PlacementTarget = choose };
+                foreach (var path in paths)
+                {
+                    var option = new MenuItem { Header = new TextBlock { Text = path } };
+                    option.Click += (_, _) => Apply(() => form.SetValue(keys, JsonValue.Create(path)), true);
+                    choices.Items.Add(option);
+                }
+                choose.ContextMenu = choices;
+                choose.Click += (_, _) => choices.IsOpen = true;
+            }
+            group.Children.Add(pathInput);
             input = group;
         }
         Grid.SetColumn(input, 1); grid.Children.Add(input);
@@ -457,6 +503,7 @@ public sealed partial class ConfigurationFormView : UserControl
     {
         if (form.Format is "runner" or "runner-local" && keys.SequenceEqual(new[] { "tools", "client_mcp", "extension" }) &&
             name is "source" or "artifact" && ExtensionMode(value) is { } mode && name != mode && value[name] is null) return false;
+        if (form.Format == "orchestrator" && keys is ["report", "publish", "allure"] && name is "project_id" or "locks") return false;
         if (form.Format != "orchestrator" || value.ContainsKey(name)) return true;
         var kind = value["type"] is JsonValue scalar && scalar.TryGetValue<string>(out var selected) ? selected : null;
         if (keys[^1] == "executor" && kind == "local" && name is "image" or "extra_hosts" or "mounts") return false;

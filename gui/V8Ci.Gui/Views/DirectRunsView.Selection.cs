@@ -20,6 +20,7 @@ public partial class DirectRunsView
 
     private void PartialModeChanged(object sender, RoutedEventArgs e)
     {
+        ClearLaunchFailure();
         showingRunResult = false;
         RefreshStageCatalog();
     }
@@ -47,6 +48,7 @@ public partial class DirectRunsView
 
     private void StageSelectionChanged(object? sender, EventArgs e)
     {
+        ClearLaunchFailure();
         if (catalogInputs is { } inputs && stageSelection is { } selection)
             rememberedSelection = (inputs, selection.Catalog.Fingerprint, selection.SelectedIds);
         UpdateButtons();
@@ -131,6 +133,7 @@ public partial class DirectRunsView
 
     private void SelectionInputsChanged(object? sender, EventArgs e)
     {
+        ClearLaunchFailure();
         if (PartialRunEnabled) RefreshStageCatalog();
     }
 }

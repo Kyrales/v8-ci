@@ -31,7 +31,7 @@ public sealed class StageNode(string id, string? parent, string name, string sta
     }
     public string GroupHeading => Parent == "tests" ? "Параллельная тестовая группа" : "";
     public string StatusText => State switch {
-        "running" => "В работе", "ready" => "Ожидает", "succeeded" => "Успешно", "test-failed" => "Тесты не пройдены",
+        "running" => "В работе", "ready" => "Ожидает", "succeeded" => "Успешно", "test-failed" => "Не пройдены",
         "infra-failed" => "Ошибка инфраструктуры", "interrupted" => "Прерван", "cancelled" => "Отменён", "skipped" => "Пропущен", "not-selected" => "Не выбран", _ => "Ожидает" };
     public string Symbol => State switch { "running" => "▶", "succeeded" => "✓", "test-failed" or "infra-failed" or "interrupted" => "!", "cancelled" => "■", _ => "○" };
     public string TimingText => DurationMs is { } duration ? $"{duration / 3600000:00}:{duration / 60000 % 60:00}:{duration / 1000 % 60:00}" : "—";
@@ -58,7 +58,7 @@ public static class StageGraph
             var observed = observation.Stages.FirstOrDefault(state => state.Id == stage.Id);
             var attempt = observed?.Attempts.LastOrDefault();
             var selected = observation.Selection is not { Mode: "subset" } selection || selection.Ids.Contains(stage.Id) ||
-                stage.IsVaBarrier && selection.Ids.Any(id => id.StartsWith("v8.test.va.", StringComparison.Ordinal));
+                stage.IsVaBarrier && stage.PredecessorIds.Any(selection.Ids.Contains);
             var observedState = selected ? observed?.State : "not-selected";
             var stageLogCompleted = observation.StageLogs.Any(log =>
                 log.StepId == stage.Id && log.Lifecycle == "completed");

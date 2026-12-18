@@ -62,6 +62,19 @@ public sealed class ProjectCatalog
         return true;
     }
 
+    internal void RememberSelection(ProjectIdentity project)
+    {
+        var index = Projects.IndexOf(project);
+        if (index <= 0) return;
+        Projects.Move(index, 0);
+        try { Persist(); }
+        catch
+        {
+            Projects.Move(0, index);
+            throw;
+        }
+    }
+
     private void Add(ProjectIdentity project)
     {
         if (!Projects.Any(p => p.Id == project.Id)) Projects.Add(project);

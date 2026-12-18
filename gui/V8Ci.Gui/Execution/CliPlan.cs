@@ -10,6 +10,7 @@ public sealed record PlannedStage(string Id, int Order, string Name, string Depe
     public IReadOnlyList<string> ExcludeTags { get; init; } = [];
     public string? Database { get; init; }
     public bool IsVaBarrier { get; init; }
+    public string? Kind { get; init; }
     public IReadOnlyList<string> RequiredIds { get; init; } = [];
     public string GroupDetails => VaGroupIndex is null ? "" : string.Join(" · ",
         new[] { IncludeTags.Count == 0 && ExcludeTags.Count == 0 ? "Фильтры профиля" : "",
@@ -42,12 +43,19 @@ public static class CliPlan
             if (string.IsNullOrWhiteSpace(id) || id.Length > 256 || id.Any(char.IsControl) || !ids.Add(id) || ordinal < 0 || ordinal == int.MaxValue || !ordinals.Add(ordinal)) throw new JsonException();
             var step = node.GetProperty("step"); var type = step.GetProperty("type").GetString();
             var name = type switch { "exec" => "Команда", "va-barrier" => "Завершение Vanessa", "built-in" => step.GetProperty("kind").GetString()!, _ => "Неизвестный этап" };
-            name = name switch { "v8.prepare" => "Подготовка", "v8.syntax" => "Синтаксическая проверка", "v8.test.yaxunit" => "YAxUnit", "v8.test.va" => "Vanessa", "sonar.scan" => "SonarQube", "report.publish" => "Отчёты", "v8.make.cf" => "Сборка CF", "v8.make.cfe" => "Сборка CFE", "release.publish" => "Публикация", "notify.send" => "Уведомление", "v8.cleanup" => "Очистка", _ => name };
+            name = name switch { "v8.prepare" => "Подготовка", "v8.syntax" => "Синтаксическая проверка", "v8.test.yaxunit" => "YAxUnit", "v8.test.va" => "Vanessa", "sonar.scan" => "SonarQube", "report.publish" => "Отчеты Allure", "v8.make.cf" => "Сборка CF", "v8.make.cfe" => "Сборка CFE", "release.publish" => "Публикация", "notify.send" => "Уведомление", "v8.cleanup" => "Очистка", _ => name };
             int? groupIndex = null; string? database = null;
             IReadOnlyList<string> tags = [], excluded = [];
+            var kind = type == "built-in" ? step.GetProperty("kind").GetString() : type == "exec" ? "exec" : null;
+            if (node.TryGetProperty("database_reference", out var reference) && reference.ValueKind != JsonValueKind.Null)
+            {
+                database = reference.GetString();
+                if (string.IsNullOrWhiteSpace(database) || database.Length > 4096 || database.Any(char.IsControl)) throw new JsonException();
+                database = Mask(database);
+            }
             if (node.TryGetProperty("va_group", out var group) && group.ValueKind != JsonValueKind.Null)
             {
-                if (type != "built-in" || step.GetProperty("kind").GetString() != "v8.test.va" || !id.StartsWith("v8.test.va.", StringComparison.Ordinal) || id.Length <= 11 || !id[11..].All(char.IsAsciiDigit)) throw new JsonException();
+                if (type != "built-in" || step.GetProperty("kind").GetString() != "v8.test.va" || !ValidGroupId(id)) throw new JsonException();
                 groupIndex = group.GetProperty("index").GetInt32();
                 if (groupIndex is < 0 or >= 4096) throw new JsonException();
                 if (group.TryGetProperty("selection", out var selection) && selection.ValueKind != JsonValueKind.Null)
@@ -71,10 +79,15 @@ public static class CliPlan
                 else dependencies.Add("Неизвестная зависимость CLI");
             }
             result.Add(new(Mask(id), ordinal + 1, Mask(name), Mask(string.Join(" · ", dependencies)))
-                {PredecessorIds = predecessors.Distinct(StringComparer.Ordinal).Select(Mask).ToArray(), VaGroupIndex = groupIndex, IncludeTags = tags, ExcludeTags = excluded, Database = database, IsVaBarrier = type == "va-barrier"});
+                {PredecessorIds = predecessors.Distinct(StringComparer.Ordinal).Select(Mask).ToArray(), VaGroupIndex = groupIndex, IncludeTags = tags, ExcludeTags = excluded, Database = database, IsVaBarrier = type == "va-barrier", Kind = kind});
         }
         return result.OrderBy(stage => stage.Order).ToArray();
     }
+    private static bool ValidGroupId(string id) =>
+        id.StartsWith("v8.test.va.", StringComparison.Ordinal)
+            ? id.Length > 11 && id[11..].All(char.IsAsciiDigit)
+            : char.IsAsciiLetter(id[0]) && id.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
+
     private static IReadOnlyList<string> ReadTags(JsonElement array)
     {
         if (array.ValueKind != JsonValueKind.Array || array.GetArrayLength() > 4096) throw new JsonException();

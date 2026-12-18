@@ -14,6 +14,8 @@ internal sealed class ImageRegistryEditor : StackPanel
     private readonly ComboBox editor=new(){IsEditable=true};
     private readonly StackPanel editing=new(){Visibility=Visibility.Collapsed};
     private readonly TextBlock message=new(){TextWrapping=TextWrapping.Wrap};
+    private readonly TextBlock publicationReason=new() { TextWrapping=TextWrapping.Wrap, Margin=new Thickness(10,8,0,0) };
+    private bool publicationRequired;
     private readonly Func<string,Task> apply;
     internal readonly CheckBox Publication=new(){Content="Обновить на registry",Margin=new Thickness(0,8,0,0)};
     internal ImageRegistryEditor(string label,string registry,string suffix,Func<string,Task> apply)
@@ -31,7 +33,12 @@ internal sealed class ImageRegistryEditor : StackPanel
         save.Click+=async(_,_)=>await Save();
         editor.KeyDown+=async(_,e)=>{if(e.Key==Key.Enter){e.Handled=true;await Save();}else if(e.Key==Key.Escape){editing.Visibility=Visibility.Collapsed;message.Text="";}};
         editing.Children.Add(editor);editing.Children.Add(save);Children.Add(editing);Children.Add(message);
-        Children.Add(Publication);
+        var publicationRow=new DockPanel();
+        DockPanel.SetDock(Publication,Dock.Left);
+        publicationRow.Children.Add(Publication);
+        publicationReason.SetResourceReference(TextBlock.ForegroundProperty,"MutedBrush");
+        publicationRow.Children.Add(publicationReason);
+        Children.Add(publicationRow);
         SetReference(registry,suffix);
         SetKnownRegistries([]);
     }
@@ -41,12 +48,16 @@ internal sealed class ImageRegistryEditor : StackPanel
         editor.ItemsSource=new[]{"local"}.Concat(hosts).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         editor.Text=previous;
     }
-    internal void SetReference(string registry,string suffix)
+    internal void SetReference(string registry,string suffix,bool requirePublication=false)
     {
-        if(prefix.Text!=registry)Publication.IsChecked=false;
+        if(prefix.Text!=registry||publicationRequired&&!requirePublication)Publication.IsChecked=false;
         prefix.Text=registry;tail.Text=suffix;
-        Publication.IsEnabled=registry!="local";
-        if(!Publication.IsEnabled)Publication.IsChecked=false;
+        publicationRequired=registry!="local"&&requirePublication;
+        Publication.IsEnabled=registry!="local"&&!publicationRequired;
+        if(publicationRequired)Publication.IsChecked=true;
+        else if(registry=="local")Publication.IsChecked=false;
+        publicationReason.Text="Тег используется в GitLab CI. Для его замены нужна публикация в registry.";
+        publicationReason.Visibility=publicationRequired?Visibility.Visible:Visibility.Collapsed;
     }
     private async Task Save()
     {
