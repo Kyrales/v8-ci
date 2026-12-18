@@ -1434,6 +1434,33 @@ async fn client_uses_direct_argv_and_publishes_redacted_hashed_diagnostics() {
 }
 
 #[tokio::test]
+async fn client_preserves_the_runner_failure_reason_without_exposing_secrets() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("v8project.yaml"), "basePath: .\n").unwrap();
+    let runner = temp.path().join("v8-runner.exe");
+    fs::write(&runner, b"V8TR_MAINTENANCE_CODE restore-pending retain-junit").unwrap();
+    let redactions = RedactionSet::from_secrets([SecretString::new("private-token")]);
+    let mut store = RunStore::create(temp.path(), redactions.clone()).unwrap();
+    let message = "config validation failed: tools.va.epf_path is required; private-token";
+    let reply = serde_json::json!({"ok":false,"command":"push","duration_ms":0,"data":{"message":message},
+        "warnings":[],"steps":[],"error":{"code":"invalid_argument","kind":"validation","message":message}});
+    let port = RecordingPort::new([
+        Ok(process_output(0, String::from_utf8(load("version-01914.json")).unwrap(), "")),
+        Ok(process_output(2, reply.to_string(), "")),
+    ]);
+    let context = local_context(&port, &project, store.root(), &runner).await;
+    let config = effective(&project, store.root().join("steps/prepare"));
+    let outcome = RunnerClient::new(&context, &mut store, redactions)
+        .push("prepare/build", config, CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome, CommandOutcome::InfraFailed);
+    let saved = fs::read_to_string(store.root().join("run.json")).unwrap();
+    assert!(saved.contains("tools.va.epf_path is required"));
+    assert!(!saved.contains("private-token"));
+}
+
+#[tokio::test]
 async fn server_va_disables_hardware_license_search_for_test_manager() {
     let temp = tempdir().expect("temp dir");
     let project = temp.path().join("project");

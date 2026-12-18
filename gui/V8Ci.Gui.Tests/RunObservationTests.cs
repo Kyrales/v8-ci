@@ -506,6 +506,7 @@ public sealed class ExpandedRunSummaryTests
     [InlineData("test-failed", "infra-failed", "infra-failed")]
     [InlineData("succeeded", "running", "running")]
     [InlineData("succeeded", "skipped", "skipped")]
+    [InlineData("skipped", "skipped", "skipped")]
     public void VanessaTotalSumsGroupsAndUsesTheirOutcome(string first, string second, string expected)
     {
         var run = new RunObservation("id", ".", "running", false,

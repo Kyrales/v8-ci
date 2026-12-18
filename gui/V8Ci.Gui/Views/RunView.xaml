@@ -203,7 +203,7 @@
      </Border>
     </StackPanel>
    </Border>
-  </StackPanel><Border x:Name="RunGraphHost"><views:PipelineGraphView x:Name="StageGraphView" Plan="{Binding GraphPlan}" Stages="{Binding Stages}" Selection="{Binding GraphSelection}" SelectedStageIds="{Binding GraphSelectedIds}" SelectionEditable="{Binding InputsEditable}" StageSelected="StageSelected" FailureRequested="OpenTestDetail" Margin="0,12,0,0"/></Border>
+  </StackPanel><TextBlock Text="{Binding ResultFailureDescription}" Style="{StaticResource OptionalText}" Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap" Margin="0,10,0,0" AutomationProperties.LiveSetting="Polite"/><Border x:Name="RunGraphHost"><views:PipelineGraphView x:Name="StageGraphView" Plan="{Binding GraphPlan}" Stages="{Binding Stages}" Selection="{Binding GraphSelection}" SelectedStageIds="{Binding GraphSelectedIds}" SelectionEditable="{Binding InputsEditable}" StageSelected="StageSelected" FailureRequested="OpenTestDetail" Margin="0,12,0,0"/></Border>
   <StackPanel x:Name="RunLogs">
   <Expander Header="Журнал этапов" IsExpanded="False" Margin="0,12,0,0" Foreground="{DynamicResource TextBrush}">
   <StackPanel Margin="0,10,0,0">

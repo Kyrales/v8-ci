@@ -431,6 +431,39 @@ public sealed class PipelineGraphTests
 
 public sealed class MultipleVanessaGraphTests
 {
+    [Theory]
+    [InlineData("v8.test.va.barrier")]
+    [InlineData("v8.test.va.barrier.vanessa-1")]
+    public void SuccessfulTechnicalBarrierDoesNotMakeSkippedGroupsSuccessful(string barrierId)
+    {
+        PlannedStage Node(string id, int order, params string[] parents) => new(id, order, id, "") { PredecessorIds = parents };
+        var plan = new[] { Node("vanessa-1", 1) with { VaGroupIndex = 0 }, Node("vanessa-2", 2) with { VaGroupIndex = 1 },
+            Node(barrierId, 3, "vanessa-1", "vanessa-2") with { IsVaBarrier = true } };
+        var stages = new[] { new StageNode("vanessa-1", null, "", "skipped", 0, null),
+            new StageNode("vanessa-2", null, "", "skipped", 0, null), new StageNode(barrierId, null, "", "succeeded", 1, 0) };
+        foreach (var expanded in new[] { false, true })
+        {
+            var graph = PipelineGraphLayout.Build(plan, expanded);
+            var node = graph.Nodes.Single(n => n.SourceIds.Contains(barrierId));
+            Assert.Equal("skipped", PipelineGraphLayout.AggregateState(node, stages, null, plan));
+            Assert.Equal("skipped", PipelineGraphLayout.AggregateState(node, stages, ["vanessa-2", barrierId], plan));
+            var mixed = new[] { new StageNode("vanessa-1", null, "", "succeeded", 1, 100), stages[1], stages[2] };
+            Assert.Equal("skipped", PipelineGraphLayout.AggregateState(node, mixed, null, plan));
+        }
+        var collapsed = PipelineGraphLayout.Build(plan, false).Nodes.Single();
+        Assert.Equal("not-selected", PipelineGraphLayout.AggregateState(collapsed, stages, [], plan));
+        foreach (var (groupState, barrierState) in new[] { ("infra-failed", "skipped"), ("test-failed", "cancelled"), ("cancelled", "succeeded") })
+        {
+            var failed = new[] { new StageNode("vanessa-1", null, "", groupState, 1, 100), stages[1],
+                new StageNode(barrierId, null, "", barrierState, 0, null) };
+            foreach (var expanded in new[] { false, true })
+            {
+                var node = PipelineGraphLayout.Build(plan, expanded).Nodes.Single(n => n.SourceIds.Contains(barrierId));
+                Assert.Equal(groupState, PipelineGraphLayout.AggregateState(node, failed, null, plan));
+            }
+        }
+    }
+
     [Fact]
     public void ExpandedVanessaBlocksCollapseIndependentlyAndKeepTheirOwnStatus()
     {

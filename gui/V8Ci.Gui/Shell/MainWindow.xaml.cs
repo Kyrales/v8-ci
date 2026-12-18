@@ -95,6 +95,9 @@ public partial class MainWindow : Window
         { Model.Error = "Не удалось открыть проект."; }
     }
 
+    private async void RefreshProject(object sender, RoutedEventArgs e) =>
+        await Model.RefreshProjectAsync(CancellationToken.None);
+
     private void ForgetProject(object sender, RoutedEventArgs e)
     {
         if (Model.SelectedProject is not { } project) return;

@@ -8,6 +8,34 @@ namespace V8Ci.Gui.Tests;
 public sealed class DirtySwitchTests
 {
     [Fact]
+    public async Task RefreshReadsExternalChangesAfterResolvingDraft()
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-refresh-").FullName;
+        try
+        {
+            var config = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "version: 2\ndefault_pipeline: ci\n");
+            var model = new ShellViewModel(new SaveCoordinator(Path.Combine(root, "backups")),
+                operations: new V8Ci.Gui.Execution.OperationRegistry(Path.Combine(root, "operations")));
+            var project = ProjectCatalog.Resolve(root);
+            Assert.True(await model.SelectProjectAsync(project, CancellationToken.None), model.Error);
+            model.Documents!.SetYamlValue(config, ["default_pipeline"], "draft");
+            await File.WriteAllTextAsync(config, "version: 2\ndefault_pipeline: external\n");
+
+            model.ResolveDirty = (_, _) => Task.FromResult(DirtySwitchChoice.Cancel);
+            Assert.False(await model.RefreshProjectAsync(CancellationToken.None));
+            Assert.Contains("draft", model.SelectedDocument!.Draft);
+
+            model.ResolveDirty = (_, _) => Task.FromResult(DirtySwitchChoice.Discard);
+            Assert.True(await model.RefreshProjectAsync(CancellationToken.None), model.Error);
+            Assert.Equal(project.Id, model.SelectedProject!.Id);
+            Assert.Contains("external", model.SelectedDocument!.Draft);
+            Assert.False(model.Documents!.IsDirty);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task PendingDirtyDecisionPreventsConcurrentSwitchAndSave()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-switch-concurrent-" + Guid.NewGuid());

@@ -2700,10 +2700,19 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
         } else {
             runner.push("v8-prepare/push", config, cancellation).await
         };
-        outcome.map_err(|error| PrepareError::Configuration {
+        let outcome = outcome.map_err(|error| PrepareError::Configuration {
                 operation: "runner push",
                 message: self.redactions.redact(&error.to_string()),
-            })
+            })?;
+        if outcome == CommandOutcome::InfraFailed
+            && let Some(message) = runner.failure_message()
+        {
+            return Err(PrepareError::Configuration {
+                operation: "runner push",
+                message: message.to_owned(),
+            });
+        }
+        Ok(outcome)
     }
 
     async fn migrate(
@@ -2777,7 +2786,13 @@ impl PrepareOperations for RuntimePrepareOperations<'_, '_> {
                 operation: "migration logs",
                 message: self.redactions.redact(&error.to_string()),
             })?;
-        Ok(process_outcome(output))
+        let message = output.as_ref().ok().and_then(|output|
+            crate::runner::runner_failure_message(&output.stdout.text, &self.redactions));
+        let outcome = process_outcome(output);
+        if outcome == CommandOutcome::InfraFailed && let Some(message) = message {
+            return Err(PrepareError::Configuration { operation: "migration external_epf_wait", message });
+        }
+        Ok(outcome)
     }
 
     async fn run_after(
@@ -4344,7 +4359,12 @@ mod tests {
                 }
                 Ok(crate::process::ProcessOutput {
                     status: ProcessStatus::Exited(self.exit),
-                    stdout: Default::default(),
+                    stdout: crate::process::CapturedOutput {
+                        text: if self.exit == 1 {
+                            serde_json::json!({"ok":false,"error":{"message":"external EPF failed migration-secret"}}).to_string()
+                        } else { String::new() },
+                        truncated: false,
+                    },
                     stderr: Default::default(),
                     duration: Duration::ZERO,
                 })
@@ -4437,16 +4457,18 @@ mod tests {
                     ],
                     CancellationToken::new(),
                 )
-                .await
-                .unwrap();
-            assert_eq!(
-                outcome,
-                match exit {
+                .await;
+            if exit == 1 {
+                let message = outcome.unwrap_err().to_string();
+                assert!(message.contains("external EPF failed"));
+                assert!(!message.contains("migration-secret"));
+            } else {
+                assert_eq!(outcome.unwrap(), match exit {
                     0 => CommandOutcome::Succeeded,
                     -2 => CommandOutcome::Cancelled,
                     _ => CommandOutcome::InfraFailed,
-                }
-            );
+                });
+            }
             writer.finish("infra-failed").await.unwrap();
             assert!(!step.join("result.exit").exists());
             let archives = crate::diagnostics::build_diagnostics_archives(

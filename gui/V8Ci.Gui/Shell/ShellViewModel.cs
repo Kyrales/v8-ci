@@ -131,6 +131,11 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
 
     public Task<bool> SelectProjectAsync(ProjectIdentity project, CancellationToken ct) => SelectProjectAsync(project, null, ct);
 
+    internal Task<bool> RefreshProjectAsync(CancellationToken ct) =>
+        SelectedProject is { } project
+            ? SelectProjectAsync(project, Documents?.ConfigurationPath, ct, refresh: true)
+            : Task.FromResult(false);
+
     public Task<bool> SelectConfigurationAsync(string configurationPath, CancellationToken ct)
     {
         if (SelectedProject is null) return Task.FromResult(false);
@@ -139,10 +144,10 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         return SelectProjectAsync(SelectedProject, configurationPath, ct);
     }
 
-    private async Task<bool> SelectProjectAsync(ProjectIdentity project, string? configurationPath, CancellationToken ct)
+    private async Task<bool> SelectProjectAsync(ProjectIdentity project, string? configurationPath, CancellationToken ct, bool refresh = false)
     {
         ct.ThrowIfCancellationRequested();
-        if (selectedProject?.Id == project.Id && (configurationPath is null ||
+        if (!refresh && selectedProject?.Id == project.Id && (configurationPath is null ||
             string.Equals(Path.GetFullPath(configurationPath), Documents?.ConfigurationPath, StringComparison.OrdinalIgnoreCase))) return true;
         if (IsBusy) return false;
         IsBusy = true;
@@ -172,7 +177,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         var policy = await PolicyWorkspace.LoadAsync(loaded, environment, policyRoot, ct);
         policy.AutomaticallyTrustGenerated = true;
         policy.Review = draft => ReviewPolicy(draft);
-        if (configurationPath is not null) configurationPaths.Set(project, loaded.ConfigurationPath);
+        if (!refresh && configurationPath is not null) configurationPaths.Set(project, loaded.ConfigurationPath);
         if (selectedProject is { } previous)
             navigation[previous.Id] = new(SelectedSection, SelectedOperationId);
         if (Documents is not null) Documents.Changed -= DocumentsChanged;
@@ -181,7 +186,7 @@ public sealed partial class ShellViewModel : INotifyPropertyChanged
         Changed(nameof(PolicySettings));
         SelectedDocument = loaded.Get(loaded.ConfigurationPath);
         Documents.Changed += DocumentsChanged;
-        DisconnectForProjectChange();
+        if (!refresh) DisconnectForProjectChange();
         selectedProject = project;
         GitBranchName = null; Changed(nameof(GitBranchName)); Changed(nameof(HasGitBranch));
         await RefreshGitBranchAsync();

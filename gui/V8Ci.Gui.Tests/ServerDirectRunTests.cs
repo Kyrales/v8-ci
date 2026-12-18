@@ -776,6 +776,31 @@ print(json.dumps({'ok': True}))
     }
 
     [Fact]
+    public async Task PrimaryVanessaPathAndProcessingFileAreIncludedInSshPackage()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "src"));
+            Directory.CreateDirectory(Path.Combine(directory.FullName, "tools"));
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "tools/vanessa-automation-single.epf"), "processing");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.yaml"),
+                "source-set: [{name: main, type: CONFIGURATION, path: src}]\ntools: {va: {epf_path: tools/vanessa-automation-single.epf}}\n");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "v8project.local.yaml"), "tools: {platform: {path: 'C:/local-only'}}\n");
+            var config = Path.Combine(directory.FullName, "v8ci.yaml");
+            await File.WriteAllTextAsync(config, "version: 2\nprofiles: {file: {executor: {type: docker}}}\npipelines: {ci: [v8.prepare]}\n");
+            var ssh = new FakeSsh();
+            await new ServerDirectRun(ssh, new() { StateRoot = "/srv/state" }, directory.FullName).StartAsync(
+                new(directory.FullName, config, "ci", "file", null, new Dictionary<string, string>(), "ci:ready"), default);
+            using var project = JsonDocument.Parse(ssh.Files["v8project.yaml"]);
+            Assert.Equal("tools/vanessa-automation-single.epf", project.RootElement.GetProperty("tools").GetProperty("va").GetProperty("epf_path").GetString());
+            Assert.Equal("processing", ssh.Files["tools/vanessa-automation-single.epf"]);
+            Assert.DoesNotContain("v8project.local.yaml", ssh.Files.Keys);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
     public async Task ExternalDependencyFailsBeforeAnyRemoteMutation()
     {
         var directory=Directory.CreateTempSubdirectory();

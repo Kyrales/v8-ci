@@ -19,6 +19,7 @@ internal sealed class StageField(string path, string group, string key, string l
     internal string? Hint => hint;
     internal string Text { get; set; } = initial;
     internal string? SuggestedText { get; set; }
+    internal bool HasLocalValue { get; init; }
     internal bool IsSuggested => SuggestedText is not null && Text == SuggestedText;
     private string Initial { get; } = initial;
     internal bool Changed => Text != Initial;
@@ -127,9 +128,8 @@ internal sealed class StageSettingsDraft
             var keys = key.Split('.');
             // A local leaf overrides the primary file even when it explicitly contains null.
             var overridden = local?.ReadValue(keys[..^1]) is JsonObject parent && parent.ContainsKey(keys[^1]);
-            var owner = overridden ? local! : source;
-            var raw = owner.ReadValue(keys);
-            var path = owner.Document.Path;
+            var raw = source.ReadValue(keys);
+            var path = source.Document.Path;
             var text = raw is JsonArray array ? string.Join(",", array.Select(item => item?.ToString())) : raw?.ToString() ?? fallback;
             if (input == StageInput.Flag) text = text.ToLowerInvariant();
             if (input is StageInput.Seconds or StageInput.Minutes && StageField.DurationMs(text) is long ms)
@@ -138,9 +138,17 @@ internal sealed class StageSettingsDraft
                 if (ms % unit == 0) text = (ms / unit).ToString(CultureInfo.InvariantCulture);
             }
             var savedDefault = raw is null && (input == StageInput.Modes || required && name == "request_timeout" && group == AllureGroup);
+            if (overridden)
+                hint = (hint is null ? "" : hint + "\n") +
+                    "При локальном запуске значение перекрывается файлом " + Path.GetFileName(local!.Document.Path) +
+                    ". Он не передаётся по SSH. Локальное переопределение можно изменить вручную в файлах настроек.";
             var field = new StageField(path, group, key, label, input,
-                savedDefault ? "" : text, required, options ?? [], hint) { Text = text };
-            if (!overridden && string.IsNullOrWhiteSpace(raw?.ToString()) && (input is StageInput.File or StageInput.VariableFile))
+                savedDefault ? "" : text, required, options ?? [], hint)
+            {
+                Text = text,
+                HasLocalValue = overridden && !string.IsNullOrWhiteSpace(local!.ReadValue(keys)?.ToString())
+            };
+            if (string.IsNullOrWhiteSpace(raw?.ToString()) && (input is StageInput.File or StageInput.VariableFile))
                 field.Text = PathEditor.ExistingStandardFile(key, path) ?? text;
             if (environment is not null && string.IsNullOrWhiteSpace(text) && AllureVariable(key) is { } variable && !IsPrivate(variable))
                 field.Text = "${" + variable + "}";
@@ -179,11 +187,8 @@ internal sealed class StageSettingsDraft
                 string[] seconds = ["tests", "execution_timeout_seconds"];
                 var inherited = local?.ReadValue(seconds) ?? source.ReadValue(seconds);
                 var fallback = long.TryParse(inherited?.ToString(), out var s) && s is > 0 and <= 86400 ? s * 1000 : 300000;
-                var primaryLimit = source.ReadValue([..group.Split('.'), "timeouts", "total_ms"]);
-                var usesPrimary = local?.ReadValue([..group.Split('.'), "timeouts"]) is JsonObject limits && limits.ContainsKey("total_ms") && primaryLimit is not null;
-                var reset = usesPrimary ? primaryLimit!.ToString() : fallback.ToString(CultureInfo.InvariantCulture);
-                var inheritedFrom = usesPrimary ? Path.GetFileName(primary.Path)
-                    : inherited is null ? "значение по умолчанию" : "tests.execution_timeout_seconds";
+                var reset = fallback.ToString(CultureInfo.InvariantCulture);
+                var inheritedFrom = inherited is null ? "значение по умолчанию" : "tests.execution_timeout_seconds";
                 Add("timeouts.total_ms", "Общий таймаут, мс", StageInput.Milliseconds,
                     hint: $"Если поле пустое, действует {reset} мс ({inheritedFrom}). Таймаут этапа может завершить запуск раньше.");
                 if (va)
@@ -381,7 +386,7 @@ internal sealed class StageSettingsDraft
         foreach (var group in fieldsToSave.GroupBy(f => f.Group))
         {
             if (!group.Any(f => f.Changed)) continue;
-            foreach (var field in group.Where(f => f.Required && !f.Changed))
+            foreach (var field in group.Where(f => f.Required && !f.Changed && !f.HasLocalValue))
             {
                 var form = new ConfigurationForm(copy, field.Path, copy.GetFormat(copy.Get(field.Path))!);
                 if (form.ReadValue(field.Key.Split('.')) is null) edits.Add(field);

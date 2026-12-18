@@ -273,7 +273,7 @@ public sealed class PipelineGraphView : UserControl
             var observed = stages.Where(s => node.SourceIds.Contains(s.Id) && (selectedIds is null || selectedIds.Contains(s.Id) || (Plan ?? []).Any(plan => plan.Id == s.Id && plan.IsVaBarrier && plan.PredecessorIds.Any(selectedIds.Contains)))).ToArray();
             var expected = selectedIds is null ? null : selectedIds.Concat((Plan ?? [])
                 .Where(plan => plan.IsVaBarrier && plan.PredecessorIds.Any(selectedIds.Contains)).Select(plan => plan.Id)).Distinct().ToArray();
-            var state = PipelineGraphLayout.AggregateState(node, observed, expected);
+            var state = PipelineGraphLayout.AggregateState(node, stages, expected, Plan?.ToArray());
             var status = new StageNode(node.Id, null, node.Name, state, observed.Select(s => s.Attempt).DefaultIfEmpty(0).Max(), StageGraph.ElapsedMilliseconds(observed, DateTimeOffset.UtcNow));
             var card = (DockPanel)button.Content;
             var panel = (StackPanel)card.Children[^1];

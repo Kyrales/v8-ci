@@ -95,6 +95,11 @@ public sealed partial class RunViewModel
     internal string? GetStageFailure(string id) =>
         ResultIssues.LastOrDefault(issue => !issue.Warning && issue.Step == id)?.Message;
 
+    public string ResultFailureDescription => CurrentRun is not { } run ? "" : string.Join("\n",
+        run.Plan.Where(plan => run.Stages.Any(stage => stage.Id == plan.Id && stage.State == "infra-failed"))
+            .Select(plan => GetStageFailure(plan.Id) is { Length: > 0 } message ? MaskResult(plan.Name) + ": " + message : "")
+            .Where(message => message.Length > 0));
+
     internal string MaskResultDetail(string value) => MaskResult(value);
     public string ResultTestCounts => CurrentRun is { } run && run.Stages.Any(stage => stage.Id == "v8.syntax" || stage.Id.StartsWith("v8.test.", StringComparison.Ordinal) || stage.Counters is not null) ? MaskResult(ResultSummary.TestResults(run)) : "";
     public string ResultExecutionStatus => RunStatus + (Stages.Where(stage => stage.State == "running").Select(stage => stage.Name).ToArray() is { Length: > 0 } names ? " · " + string.Join(", ", names) : "");
@@ -220,7 +225,7 @@ public sealed partial class RunViewModel
     private string MaskResult(string value)
     { foreach (var secret in operationSecrets) value = value.Replace(secret, "[скрыто]", StringComparison.Ordinal); return value; }
     private void ResultChanged()
-    { foreach (var name in new[] { nameof(ResultRows), nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDuration), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultArtifacts), nameof(ResultArtifactSections) }) Changed(name); }
+    { foreach (var name in new[] { nameof(ResultRows), nameof(ResultTestCounts), nameof(ResultExecutionStatus), nameof(ResultCleanup), nameof(ShowAllureControl), nameof(ResultRunId), nameof(ResultBranchLabel), nameof(ResultStartedLabel), nameof(ResultDuration), nameof(ResultDurationLabel), nameof(ResultIssues), nameof(ResultFailureDescription), nameof(ResultArtifacts), nameof(ResultArtifactSections) }) Changed(name); }
     public string? GetArtifactFolder(ResultArtifact artifact)
     {
         if (CurrentRun is not { } run || !run.Artifacts.Any(item => ArtifactFolder(run, item.RelativePath).Equals(artifact.RelativePath, StringComparison.OrdinalIgnoreCase) &&

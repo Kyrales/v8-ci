@@ -1576,6 +1576,23 @@ fn runner_infrastructure_failure_exits_three() {
 }
 
 #[test]
+fn runner_failure_reason_is_saved_on_the_preparation_stage_for_both_contracts() {
+    for scenario in ["infra-detailed", "modern-infra-detailed"] {
+        let (temp, config) = minimal_config();
+        write_pipeline(&config, true, &["v8.prepare", "v8.test.yaxunit"]);
+        let runner = fake_runner(&temp, scenario);
+        Command::cargo_bin("v8-ci").unwrap().env("V8_CI_RUNNER", &runner)
+            .args(["--config", config.to_str().unwrap(), "run"]).assert().code(3);
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(single_run_root(&temp).join("run.json")).unwrap()).unwrap();
+        let message = record["attempt_history"]["v8.prepare"][0]["reason"]["message"].as_str().unwrap();
+        assert!(message.contains("tools.va.epf_path is required"), "{scenario}: {message}");
+        assert!(record["errors"].as_array().unwrap().iter().any(|error|
+            error["step"] == "v8.prepare" && error["message"].as_str().unwrap().contains("tools.va.epf_path is required")));
+    }
+}
+
+#[test]
 fn run_without_name_requires_an_existing_default() {
     let (temp, config) = minimal_config();
     write_pipeline(&config, false, &["v8.prepare"]);

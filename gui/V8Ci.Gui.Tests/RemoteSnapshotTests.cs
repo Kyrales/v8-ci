@@ -56,6 +56,7 @@ public sealed class RemoteSnapshotTests
                 sourceLabel: "Источник: рабочая копия из ветки feature/saved");
             Assert.Equal("Источник: рабочая копия из ветки feature/saved", display.ResultBranchLabel);
             Assert.Single(display.ResultIssues);
+            Assert.Contains("Публикация: artifact conflict", display.ResultFailureDescription);
             Assert.Equal(new[] { "Failed test · Expected failure" },
                 await display.ReadStageDetailAsync("v8.test.yaxunit", "failed", default));
             Assert.False(File.Exists(Path.Combine(local, "results/tests/yaxunit/attempt-1/recording.mp4")));

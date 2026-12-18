@@ -66,16 +66,16 @@ public sealed class StageSettingsTests : IDisposable
     }
 
     [Fact]
-    public async Task RunnerUsesEffectiveFileAndOnlyOverridesARealLimit()
+    public async Task RunnerWritesPrimaryAndReportsManualLocalOverrides()
     {
         var documents = await Load(local: "tests: {va: {timeouts: {total_ms: 90000}}}");
         var draft = new StageSettingsDraft(documents, null, "v8.test.va");
         Assert.Equal(["tests.va.params_path", "tests.va.fail_fast", "tests.va.timeouts.total_ms", "tools.va.epf_path"],
             draft.Fields.Select(f => f.Key));
         var timeout = draft.Fields.Single(f => f.Input == StageInput.Milliseconds);
-        Assert.Equal("v8project.local.yaml", Path.GetFileName(timeout.Path));
-        Assert.Equal("90000", timeout.Text);
-        Assert.Contains("123000", timeout.Hint);
+        Assert.Equal("config.yaml", Path.GetFileName(timeout.Path));
+        Assert.Equal("123000", timeout.Text);
+        Assert.Contains("v8project.local.yaml", timeout.Hint);
         draft.Save();
         Assert.False(documents.IsDirty);
         draft.Fields.Single(f => f.Input == StageInput.Flag).Text = "true";
@@ -84,7 +84,8 @@ public sealed class StageSettingsTests : IDisposable
         Assert.False(documents.IsDirty);
         timeout.Text = "81000";
         draft.Save();
-        Assert.Equal("tests: {va: {timeouts: {total_ms: 81000}}}", documents.Get(timeout.Path).Draft);
+        Assert.Equal("tests: {va: {timeouts: {total_ms: 90000}}}", documents.Get("ci/v8project.local.yaml").Draft);
+        Assert.Contains("total_ms: 81000", documents.Get(timeout.Path).Draft);
         var primary = documents.Get("ci/config.yaml");
         Assert.Contains("    fail_fast: true", primary.Draft);
         Assert.Contains("run_ms: 4500  # зарезервировано", primary.Draft);
@@ -100,7 +101,50 @@ public sealed class StageSettingsTests : IDisposable
         var reset = new StageSettingsDraft(documents, null, "v8.test.va");
         reset.Fields.Single(f => f.Input == StageInput.Milliseconds).Text = "";
         reset.Save();
-        Assert.Equal("123000", new StageSettingsDraft(documents, null, "v8.test.va").Fields.Single(f => f.Input == StageInput.Milliseconds).Text);
+        Assert.Equal("", new StageSettingsDraft(documents, null, "v8.test.va").Fields.Single(f => f.Input == StageInput.Milliseconds).Text);
+    }
+
+    [Fact]
+    public async Task ManualOverlayIsNotCopiedIntoPrimaryWhenSavingCommonSettings()
+    {
+        var documents = await Load(local: "tools: {va: {epf_path: tools/manual.epf}}\n");
+        var primary = documents.Get("ci/config.yaml");
+        documents.SetDraft(primary.Path, Runner.Replace("tools: {va: {epf_path: tools/test.epf}}", ""));
+        var before = primary.Draft;
+        var overlay = documents.Get("ci/v8project.local.yaml");
+        var draft = new StageSettingsDraft(documents, null, "v8.test.va");
+        var field = draft.Fields.Single(f => f.Key == "tools.va.epf_path");
+        Assert.Equal(primary.Path, field.Path);
+        Assert.Equal("", field.Text);
+        Assert.False(field.IsSuggested);
+        Assert.Contains("v8project.local.yaml", field.Hint);
+        Assert.Equal(before, primary.Draft);
+        draft.Save();
+        Assert.Equal(before, primary.Draft);
+        draft.Fields.Single(f => f.Input == StageInput.Flag).Text = "true";
+        draft.Save();
+        Assert.Null(documents.ReadYamlScalar(primary.Path, ["tools", "va", "epf_path"]));
+        Assert.False(overlay.IsDirty);
+        Assert.Equal(Runner, File.ReadAllText(primary.Path));
+        var reopened = new StageSettingsDraft(documents, null, "v8.test.va");
+        reopened.Fields.Single(f => f.Key == "tools.va.epf_path").Text = "tools/another.epf";
+        reopened.Save();
+        Assert.Equal("tools/another.epf", documents.ReadYamlScalar(primary.Path, ["tools", "va", "epf_path"]));
+        Assert.False(overlay.IsDirty);
+    }
+
+    [Fact]
+    public async Task EditingFlagDoesNotCopyOrRequireManualLocalParamsPath()
+    {
+        var documents = await Load(local: "tests: {va: {params_path: personal.json}}\n");
+        var primary = documents.Get("ci/config.yaml");
+        documents.SetDraft(primary.Path, Runner.Replace("    params_path: params.json\n", ""));
+        var draft = new StageSettingsDraft(documents, null, "v8.test.va");
+        draft.Fields.Single(f => f.Input == StageInput.Flag).Text = "true";
+        draft.Save();
+        Assert.Null(documents.ReadYamlScalar(primary.Path, ["tests", "va", "params_path"]));
+        Assert.True(new ConfigurationForm(documents, primary.Path, "runner").ReadValue(["tests", "va", "fail_fast"])!.GetValue<bool>());
+        Assert.False(documents.Get("ci/v8project.local.yaml").IsDirty);
     }
 
     [Theory]
