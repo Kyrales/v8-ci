@@ -8,7 +8,7 @@ namespace V8Ci.Gui.Configuration;
 
 public partial class PipelineDesigner
 {
-    private sealed record SchemeInput(ConfigurationDocument Document, string Hash, string Pipeline, string? Profile, string? Executable);
+    private sealed record SchemeInput(ConfigurationDocument Document, string Hash, string Pipeline, string? Profile, string? Executable, string? EnvironmentHash);
     private sealed record SchemeCheck(SchemeInput Input, IReadOnlyList<SchemeIssue> Issues, bool Planned = false, string? Failure = null, bool Pending = false);
     private Button checkSchemeButton = null!;
     private SchemeCheck? schemeCheck;
@@ -18,7 +18,7 @@ public partial class PipelineDesigner
         ? new(form.Document, form.Document.DraftHash, draft.Name,
             databaseProfile is { } profile && draft.ServerProfiles().Contains(profile) ? profile :
                 RunContext?.SelectedProfile?.Name ?? form.ReadValue(["default_profile"])?.ToString(),
-            RunContext?.ExecutablePath)
+            RunContext?.ExecutablePath, RunContext?.SchemeEnvironmentFingerprint)
         : null;
 
     private IReadOnlyList<SchemeIssue> CurrentIssues { get; set; } = [];

@@ -428,6 +428,13 @@ public sealed class PipelineDesignerViewTests
                 {
                     window.Show();
                     await Check("Схема корректна. План выполнения построен");
+                    environment.Set("SCHEME_TEST_VALUE", V8Ci.Gui.Security.EnvValueKind.Value, "first");
+                    await WaitFor(() => HasText("Схема изменена. Проверьте ещё раз"));
+                    await Check("Схема корректна. План выполнения построен");
+                    FindButton("Проверить схему").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    environment.Set("SCHEME_TEST_VALUE", V8Ci.Gui.Security.EnvValueKind.Value, "second");
+                    await WaitFor(() => HasText("Схема изменена. Проверьте ещё раз"));
+                    await Check("Схема корректна. План выполнения построен");
                     if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
                         RunDesignReviewTests.Capture(view, output, "scheme-check-success", (int)view.ActualWidth, 1);
                     documents.SetDraft(path, yaml.Replace("needs: [prep]", "needs: [unknown]"));

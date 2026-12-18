@@ -6,6 +6,14 @@ namespace V8Ci.Gui.Views;
 
 public sealed partial class RunViewModel
 {
+    internal string SchemeEnvironmentFingerprint => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+        System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Documents = documents.Documents.Where(file => file.IsEnvironment).OrderBy(file => file.Path, StringComparer.Ordinal)
+                .Select(file => new { file.Path, file.DraftHash }),
+            Inherited = inheritedEnvironment().OrderBy(pair => pair.Key, StringComparer.Ordinal)
+        }))));
+
     internal async Task<SchemePlanCheck> CheckSchemePlanAsync(string draftText, string pipelineName, string? profileName,
         IReadOnlyList<PipelineDraftStep> steps, IReadOnlyDictionary<string, string?> databases)
     {

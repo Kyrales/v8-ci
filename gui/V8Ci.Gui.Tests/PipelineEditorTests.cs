@@ -356,4 +356,39 @@ public sealed class PipelineDraftTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Theory]
+    [InlineData("vanessa-1")]
+    [InlineData("vanessa-2")]
+    public async Task EditingOneVanessaSlotCannotOverwriteAnEnvironmentList(string id)
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-va-variable-list-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, """
+                version: 2
+                infobase: {type: server, databases: {va: '${VA_DATABASES}'}}
+                profiles: {server: {}}
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prepare, step: v8.prepare}
+                      - {id: vanessa-1, step: v8.test.va, needs: [prepare]}
+                      - {id: vanessa-2, step: v8.test.va, needs: [prepare]}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var form = new ConfigurationForm(documents, path, "orchestrator");
+            var draft = new PipelineDraft(form, "ci");
+            foreach (var profile in new[] { "", "server" })
+            {
+                var before = documents.Get(path).Draft;
+                Assert.Contains("переменную окружения", Assert.Throws<InvalidOperationException>(
+                    () => draft.SetProfileDatabase(id, profile, "new_db")).Message);
+                Assert.Equal(before, documents.Get(path).Draft);
+                Assert.False(draft.CanUndo);
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
 }

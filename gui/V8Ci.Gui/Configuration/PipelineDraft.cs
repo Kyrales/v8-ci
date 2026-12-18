@@ -204,6 +204,8 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         var value = name?.Trim() ?? "";
         if (key == "va")
         {
+            if (before?.ToString().Contains("${", StringComparison.Ordinal) == true)
+                throw new InvalidOperationException("Список баз Vanessa задан через переменную окружения. Измените её значение в разделе «Проект», чтобы сохранить назначения остальных потоков.");
             if (value.Contains(',')) throw new InvalidOperationException("Укажите одно имя серверной базы.");
             var slot = VanessaIndex(id);
             var names = (before?.ToString() ?? "").Split(',', StringSplitOptions.TrimEntries).ToList();
