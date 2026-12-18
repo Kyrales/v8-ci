@@ -7,6 +7,7 @@ public sealed partial class RunViewModel
 {
     public bool IsRemoteMode { get; private set; }
     private string? remoteSourceLabel;
+    private string? remoteReportFailure;
     public string? StageLogUnavailableMessage { get; private set; }
     public bool HasStageLogData=>StageLogUnavailableMessage is null;
     private void SetStageLogMessage(string? message)
@@ -23,7 +24,7 @@ public sealed partial class RunViewModel
     internal Func<RunObservation,ResultArtifact,CancellationToken,Task<string>>? RemoteArtifactLoader { get; set; }
     internal Func<RunObservation, ObservedArtifact, CancellationToken, Task>? RemoteDetailLoader { get; set; }
 
-    internal async Task ObserveRemoteAsync(string root,string branch,IReadOnlyList<string> secrets,CancellationToken ct,bool resetLogs=false,string? sourceLabel=null)
+    internal async Task ObserveRemoteAsync(string root,string branch,IReadOnlyList<string> secrets,CancellationToken ct,bool resetLogs=false,string? sourceLabel=null,string? reportFailure=null)
     {
         SetStageLogMessage(null);
         var selected=resetLogs?RunLog.SelectedStageId:null;
@@ -43,6 +44,7 @@ public sealed partial class RunViewModel
         else if(resetLogs) { RunLog=new(operationSecrets); Changed(nameof(RunLog)); }
         resultBranch = branch;
         remoteSourceLabel = sourceLabel;
+        remoteReportFailure = reportFailure;
         await RefreshRunAsync(ct);
         if(resetLogs) { RunLog.SelectedStageId=selected; RunLog.AutoScroll=follow; }
         await RunLog.ReadNextPageAsync(ct);

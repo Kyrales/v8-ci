@@ -16,6 +16,115 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class ServerDirectSharedLocksTests
 {
+    [Theory]
+    [InlineData("live", "shared", "ALLURE_LOCK_ROOT")]
+    [InlineData("live", "local", null)]
+    [InlineData("disabled", "shared", null)]
+    [InlineData("dry-run", "shared", null)]
+    public void ReadGitLabAllureLock_FindsOnlySharedLiveAllure(string publishMode, string lockMode, string? expectedVariable)
+    {
+        var yaml = $$"""
+            infobase:
+              locks: { mode: shared, root: '${DATABASE_LOCK_ROOT}' }
+            report:
+              publish:
+                allure:
+                  publish_mode: {{publishMode}}
+                  locks:
+                    mode: {{lockMode}}
+                    root: ${ALLURE_LOCK_ROOT}
+            """;
+
+        Assert.Equal(expectedVariable, ServerDirectRun.ReadGitLabAllureLock(yaml)?.EnvVarName);
+    }
+
+    [Fact]
+    public void GitLabAllureRepair_FindsDockermanRunner_AndIgnoresUnrelatedContainer()
+    {
+        var script = $$"""
+            import posixpath
+            {{ServerDirectRun.GitLabAllureLockPython}}
+            mounts = [{'Type': 'bind', 'Source': '/srv/v8-ci-gitlab/runner', 'Destination': '/etc/gitlab-runner', 'RW': True}]
+            args = ['/entrypoint', 'run', '--user', 'root']
+            assert _gitlab_container_config('v8-ci-runner:18.5.0', '/usr/bin/dumb-init', args, mounts) == (
+                '/srv/v8-ci-gitlab/runner/config.toml', True)
+            assert _gitlab_container_config('other/service:18.5.0', '/usr/bin/dumb-init',
+                args + ['--config', '/etc/gitlab-runner/config.toml'], mounts) is None
+            assert _gitlab_container_config('v8-ci-runner:18.5.0', '/usr/bin/dumb-init', args, []) is None
+            assert _gitlab_container_config('v8-ci-runner:18.5.0', '/usr/bin/dumb-init', ['/entrypoint', 'verify'], mounts) is None
+            """;
+
+        var (exit, _, stderr) = RunPython(script);
+        Assert.Equal("", stderr);
+        Assert.Equal(0, exit);
+    }
+
+    [Fact]
+    public void GitLabAllureRepair_KeepsInodesAndOwners_AndSkipsReadyDirectory()
+    {
+        var script = $$"""
+            import types
+            {{ServerDirectRun.SharedLockInspectorPython}}
+            {{ServerDirectRun.GitLabAllureLockPython}}
+
+            directory = types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_gid=13, st_uid=0, st_dev=42)
+            lock_file = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=13,
+                                              st_dev=42, st_ino=33, st_nlink=1)
+            cleared = []
+            chmod_calls = []
+
+            def chmod(fd, mode):
+             node = {1: directory, 2: lock_file}[fd]
+             node.st_mode = stat.S_IFMT(node.st_mode) | mode
+             chmod_calls.append((fd, mode))
+
+            os.O_NOFOLLOW = os.O_NONBLOCK = 0
+            os.listdir = lambda fd: ['a.lock', 'unrelated.txt', '.probe.lock']
+            os.open = lambda name, *args, **kwargs: 2 if name == 'a.lock' else 3
+            os.fstat = lambda fd: {1: directory, 2: lock_file}[fd]
+            os.stat = lambda name, **kwargs: lock_file
+            os.close = cleared.append
+            os.fchmod = chmod
+            fcntl = types.SimpleNamespace(flock=lambda *args: None, LOCK_EX=1, LOCK_NB=2)
+
+            _repair_gitlab_protocol(1, 0, {13: 'ci'})
+            assert chmod_calls == [(1, 0o700), (2, 0o660)], chmod_calls
+            assert (lock_file.st_ino, lock_file.st_uid, lock_file.st_gid) == (33, 0, 13)
+            _repair_gitlab_protocol(1, 0, {13: 'ci'})
+            assert len(chmod_calls) == 2, chmod_calls
+
+            # An explicitly shared directory keeps its group and adds inheritance.
+            directory.st_mode = stat.S_IFDIR | 0o770
+            _repair_gitlab_protocol(1, 55, {13: 'ci'})
+            assert chmod_calls[-1] == (1, 0o2770), chmod_calls
+            assert directory.st_gid == 13
+
+            # Refuse to touch any file in a batch with a hardlink or active lock.
+            lock_file.st_mode = stat.S_IFREG | 0o644
+            lock_file.st_nlink = 2
+            try:
+             _repair_gitlab_protocol(1, 0, {13: 'ci'})
+             raise AssertionError('Hardlink accepted')
+            except RuntimeError as err:
+             assert 'обычным файлом' in str(err)
+            lock_file.st_nlink = 1
+            def busy(*args):
+             raise BlockingIOError()
+            fcntl.flock = busy
+            try:
+             _repair_gitlab_protocol(1, 0, {13: 'ci'})
+             raise AssertionError('Active lock accepted')
+            except RuntimeError as err:
+             assert 'активная блокировка' in str(err)
+            assert len(chmod_calls) == 3, chmod_calls
+            assert cleared == [2, 2, 2, 2, 2], cleared
+            """;
+
+        var (exit, _, stderr) = RunPython(script);
+        Assert.Equal("", stderr);
+        Assert.Equal(0, exit);
+    }
+
     [Fact]
     public async Task InspectSharedLocks_ReturnsReadyImmediately_WhenRequestsEmpty()
     {

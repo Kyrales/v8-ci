@@ -3,7 +3,7 @@ using V8Ci.Gui.Servers;
 
 namespace V8Ci.Gui.Views;
 
-internal sealed record ProviderHistoryEntry(CiPipeline Pipeline,RemoteRun? Run=null)
+internal sealed record ProviderHistoryEntry(CiPipeline Pipeline,RemoteRun? Run=null,string? ReportFailure=null)
 {
     public string PipelineLabel=>"#"+Pipeline.LocalId;
     public string RunIdLabel=>Run?.Id??Pipeline.Id;

@@ -319,8 +319,10 @@ public partial class RemoteRunsView : UserControl
     {
         if(HistoryMode) return;
         var version=++detailsVersion;
-        var jobs=project is not null && token is not null?await client.ListJobsAsync(project,token,pipeline,ct):[];
+        var gitLab=project?.Provider==CiProvider.GitLab;
+        var attempts=project is not null && token is not null?await client.ListJobsAsync(project,token,pipeline,ct,includeRetried:gitLab):[];
         if(!DetailsCurrent(connected,version)) return;
+        var jobs=gitLab?GitLabReportFailure.CurrentJobs(attempts):attempts;
         var ordered=RemoteRunSelection.Chronological(jobs);
         replacingRows=true;
         Jobs.ItemsSource=ordered;
@@ -332,8 +334,10 @@ public partial class RemoteRunsView : UserControl
         ConsoleChoice.Visibility=jobs.Count>1?Visibility.Visible:Visibility.Collapsed;
         CiDetails.Visibility=jobs.Count>0?Visibility.Visible:Visibility.Collapsed;
         RunStatus.Text=$"Сборка #{pipeline.LocalId} · {pipeline.Ref} · CI: {pipeline.Status}";
-        try { await LoadConsoleAsync(connected,selectedJob,version,ct); }
-        catch(Exception error) when(Expected(error)) { if(DetailsCurrent(connected,version)) display?.SetRemoteConsole(error.Message,selectedJob?.Name ?? "CI"); }
+        string? selectedTrace=null;
+        try { selectedTrace=await LoadConsoleAsync(connected,selectedJob,version,ct); }
+        catch(Exception error) when(Expected(error) || error is OperationCanceledException && !ct.IsCancellationRequested)
+        { if(DetailsCurrent(connected,version)) display?.SetRemoteConsole(error.Message,selectedJob?.Name ?? "CI"); }
         if(!DetailsCurrent(connected,version)) return;
         IReadOnlyList<RemoteRun> runs=[];
         if(source is not null)
@@ -352,6 +356,17 @@ public partial class RemoteRunsView : UserControl
         if(!DetailsCurrent(connected,version)) return;
         var choices=runs.OrderByDescending(run=>run.StartedAt).ToArray();
         var run=choices.FirstOrDefault(item=>item.Id==selectedRun) ?? (choices.Length==1 || choices.All(item=>item.StartedAt is not null)?choices.FirstOrDefault():null);
+        string? reportFailure=null;
+        if(project is { Provider:CiProvider.GitLab } gitLabProject && token is { } credential &&
+            (choices.Length==0 || run is not null &&
+            GitLabReportFailure.MatchesLatestRun(run,choices) && GitLabReportFailure.CanSupplement(run)) &&
+            GitLabReportFailure.FirstFailedReportJob(attempts) is { } failedReport)
+        {
+            reportFailure=failedReport.Id==selectedJob?.Id
+                ?GitLabReportFailure.Describe(selectedTrace,credential)
+                :await ReadGitLabReportFailureAsync(gitLabProject,credential,failedReport,ct);
+            if(!DetailsCurrent(connected,version)) return;
+        }
         replacingRows=true;
         ManagedRuns.ItemsSource=choices;
         ManagedRuns.SelectedItem=run;
@@ -365,7 +380,7 @@ public partial class RemoteRunsView : UserControl
             {
                 var local=await snapshot.RefreshAsync(run,display.RunLog.SelectedStageId,ct);
                 if(!DetailsCurrent(connected,version)) return;
-                await display.ObserveRemoteAsync(local,pipeline.Ref,token is null?[]:[token],ct,snapshot.LogsReset);
+                await display.ObserveRemoteAsync(local,pipeline.Ref,token is null?[]:[token],ct,snapshot.LogsReset,reportFailure:reportFailure);
                 if(!DetailsCurrent(connected,version)) return;
                 if(display.ResultIssues.FirstOrDefault(issue=>!issue.Warning) is { } failure)
                     RunStatus.Text+=$" · {failure.Step}: {failure.Message}";
@@ -386,6 +401,7 @@ public partial class RemoteRunsView : UserControl
                 var terminal=RemoteRunSelection.Terminal(pipeline.Status);
                 display?.RemoteStageLogsUnavailable(terminal);
                 RunStatus.Text+=terminal?" · Сохранённое состояние v8-ci на сервере не найдено.":" · Ожидаем состояние v8-ci на сервере.";
+                if(reportFailure is not null) RunStatus.Text+=" · "+reportFailure;
             }
         }
         if(!DetailsCurrent(connected,version)) return;
@@ -393,13 +409,14 @@ public partial class RemoteRunsView : UserControl
         if(display?.Log.Count==0) await LoadConsoleAsync(connected,selectedJob,version,ct);
     }
 
-    private async Task LoadConsoleAsync(RemoteWorkspace connected,CiJob? job,long version,CancellationToken? ct=null)
+    private async Task<string?> LoadConsoleAsync(RemoteWorkspace connected,CiJob? job,long version,CancellationToken? ct=null)
     {
         var text=job is not null && project is not null && token is not null?await client.GetJobLogAsync(project,token,job,ct ?? connected.Connection):null;
-        if(!DetailsCurrent(connected,version) || consoleJob!=job?.Id) return;
-        text=text is null?"Журнал команды CLI ещё недоступен. Ожидаем запуск задания CI.":text;
-        if(token is not null) text=text.Replace(token,"[скрыто]",StringComparison.Ordinal);
-        display?.SetRemoteConsole(text,job?.Name ?? "CI");
+        if(!DetailsCurrent(connected,version) || consoleJob!=job?.Id) return null;
+        var consoleText=text??"Журнал команды CLI ещё недоступен. Ожидаем запуск задания CI.";
+        if(token is not null) consoleText=consoleText.Replace(token,"[скрыто]",StringComparison.Ordinal);
+        display?.SetRemoteConsole(consoleText,job?.Name ?? "CI");
+        return text;
     }
 
     private async Task ChoosePipelineAsync(CiPipeline pipeline)
@@ -482,6 +499,8 @@ public partial class RemoteRunsView : UserControl
     private async void Launch(object sender,RoutedEventArgs e)
     {
         if (working || launchUnknown || HistoryMode || workspace is not { } connected || project is null || token is null || References.SelectedItem is not CiRef reference) return;
+        var launchProject = project;
+        var launchToken = token;
         if (MessageBox.Show(Window.GetWindow(this),$"Проект: {project.WebUrl}\n{(reference.IsTag ? "Тег" : "Ветка")}: {reference.Name}",
             "Запустить CI",MessageBoxButton.OKCancel,MessageBoxImage.Question,MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
         ++observationVersion;
@@ -491,7 +510,13 @@ public partial class RemoteRunsView : UserControl
         LaunchButton.IsEnabled = false;
         try
         {
-            if(connected.Profile.CiProvider=="GitLab")await ReadProviderImageAsync(connected);
+            if (launchProject.Provider == CiProvider.GitLab)
+            {
+                await ReadProviderImageAsync(connected);
+                if (!Current(connected)) return;
+                await ServerDirectRun.PrepareGitLabAllureLocksAsync(connected.Profile, connected.Ssh, client,
+                    launchProject, launchToken, reference, () => Current(connected), connected.Connection);
+            }
             if(!Current(connected))return;
             if (!launches.TryBegin(connected.Profile))
             {
@@ -501,7 +526,7 @@ public partial class RemoteRunsView : UserControl
                 return;
             }
             dispatched=true;
-            var result = await client.CreatePipelineAsync(project,token,reference,connected.Connection);
+            var result = await client.CreatePipelineAsync(launchProject,launchToken,reference,connected.Connection);
             if (result.OutcomeUnknown || result.Id is null)
             {
                 launchUnknown = true;
@@ -519,10 +544,16 @@ public partial class RemoteRunsView : UserControl
         catch (OperationCanceledException) { launchUnknown = dispatched; if(dispatched&&Current(connected)) ClearDetails(); }
         catch (HttpRequestException error) when (error.StatusCode is >= System.Net.HttpStatusCode.BadRequest and < System.Net.HttpStatusCode.InternalServerError)
         {
-            launches.Store(connected.Profile,new RemoteLaunchReceipt(focusedPipeline,false));
+            if (dispatched) launches.Store(connected.Profile,new RemoteLaunchReceipt(focusedPipeline,false));
             if (Current(connected)) Status.Text = error.Message;
+            if (!dispatched) return;
         }
-        catch (Exception error) when (Expected(error)) { launchUnknown = dispatched; if (Current(connected)) { if(dispatched)ClearDetails(); Status.Text = error.Message; } }
+        catch (Exception error) when (Expected(error))
+        {
+            launchUnknown = dispatched;
+            if (Current(connected)) { if(dispatched)ClearDetails(); Status.Text = error.Message; }
+            if (!dispatched) return;
+        }
         finally { working = false; LaunchButton.IsEnabled = !launchUnknown && Current(connected) && (connected.Profile.CiProvider!="GitLab"||providerImage is not null); }
         if (focusedPipeline is not null) await ObserveAsync(false);
     }

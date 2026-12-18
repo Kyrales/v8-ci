@@ -116,6 +116,11 @@ public partial class ServersView
                     updated = updated with { LaunchRunnerName = runner };
                 }
                 catch (HttpRequestException error) when (error.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.NotFound) { }
+                if (ssh is { } transport && verified.DefaultBranch is { Length: > 0 } branch)
+                {
+                    await ServerDirectRun.PrepareGitLabAllureLocksAsync(updated, transport, provider, verified, token,
+                        new CiRef(branch, IsTag: false), () => ReferenceEquals(ssh, transport) && !ct.IsCancellationRequested, ct);
+                }
             }
             if (entered.Length > 0) await providerSecrets.SetAsync(link.CredentialKey,"CI_TOKEN",entered);
             ct.ThrowIfCancellationRequested();
