@@ -51,7 +51,14 @@ public sealed partial class ConfigurationFormView : UserControl
         if (subscribed is not null) subscribed.Changed += SourceChanged;
     }
     private void SourceChanged(object? sender, EventArgs args)
-    { if (!mutating) { typeDrafts.Clear(); _ = Dispatcher.BeginInvoke(new Action(Rebuild)); } }
+    {
+        if (mutating) return;
+        typeDrafts.Clear();
+        if (Section == "Конвейер" && pipelineDesigner is { } designer && designer.IsPointerPressed())
+            designer.AfterPointerRelease(Rebuild);
+        else
+            _ = Dispatcher.BeginInvoke(new Action(Rebuild));
+    }
 
     private void Rebuild()
     {

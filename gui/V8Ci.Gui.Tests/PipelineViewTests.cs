@@ -351,6 +351,51 @@ public sealed class PipelineViewTests
         });
     }
 
+    [Fact]
+    public async Task EditingVanessaDoesNotReplacePressedAddStreamButton()
+    {
+        var root = Directory.CreateTempSubdirectory("v8-ci-va-click-").FullName;
+        try
+        {
+            await Sta.RunAsync(async () =>
+            {
+                var config = Path.Combine(root, "v8ci.yaml");
+                File.WriteAllText(config, """
+                    version: 2
+                    pipelines:
+                      ci:
+                        steps:
+                          - { id: prepare, step: v8.prepare }
+                          - { id: vanessa-1, step: v8.test.va, needs: [prepare] }
+                    """);
+                var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), config, CancellationToken.None,
+                    preferencesRoot: Path.Combine(root, "preferences"));
+                var view = new ConfigurationFormView { Documents = documents, Section = "Конвейер" };
+                var designer = Descendants(view).OfType<PipelineDesigner>().Single();
+                designer.SelectStage("vanessa-1");
+                var pressed = true;
+                designer.IsPointerPressed = () => pressed;
+                Button AddStream() => Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "+ Добавить поток"));
+                var target = AddStream();
+
+                Commit(Editor(view, "VA 1 · Включить теги"), "sales");
+                await Task.Delay(70);
+                await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+
+                var form = new ConfigurationForm(documents, config, "orchestrator");
+                Assert.Equal("sales", form.ReadValue(["pipelines", "ci", "steps", "1", "tag"])!.GetValue<string>());
+                Assert.Same(target, AddStream());
+                pressed = false;
+                target.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await Task.Delay(70);
+                await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Assert.Equal(2, new PipelineDraft(form, "ci").Steps.Count(step => step.Kind == "v8.test.va"));
+                Assert.Equal("sales", Editor(view, "VA 1 · Включить теги").Text);
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     private static TextBox Editor(DependencyObject view, string name) =>
         Descendants(view).OfType<TextBox>().Single(input => System.Windows.Automation.AutomationProperties.GetName(input) == name);
 

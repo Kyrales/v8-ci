@@ -7,6 +7,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using V8Ci.Gui.Security;
 using V8Ci.Gui.Views;
 
@@ -56,6 +57,34 @@ public partial class PipelineDesigner : UserControl
     private GridLength propertiesShare = new(1, GridUnitType.Star);
     private Border? graphSurface;
     private PipelineDraft? shownGraph;
+    private DispatcherTimer? pointerRefreshTimer;
+    internal Func<bool> IsPointerPressed { get; set; } = () => Mouse.LeftButton == MouseButtonState.Pressed;
+
+    internal void AfterPointerRelease(Action refresh)
+    {
+        if (!IsPointerPressed())
+        {
+            refresh();
+            return;
+        }
+
+        // A button takes focus on mouse down but normally raises Click on mouse up.
+        // Run below input priority so the click can use the existing controls.
+        var timer = pointerRefreshTimer ??= new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(20)
+        };
+        timer.Tick += OnTick;
+        timer.Start();
+
+        void OnTick(object? sender, EventArgs args)
+        {
+            if (IsPointerPressed()) return;
+            timer.Tick -= OnTick;
+            timer.Stop();
+            refresh();
+        }
+    }
 
     public PipelineDesigner()
     {
@@ -1175,8 +1204,14 @@ public partial class PipelineDesigner : UserControl
             var text = box.Text;
             var target = args.NewFocus is FrameworkElement focused
                 ? System.Windows.Automation.AutomationProperties.GetAutomationId(focused) : "";
-            Change(() => change(text));
-            RestoreEditorFocusLater(target);
+            var editedPage = page;
+            Change(() => change(text), refresh: false);
+            AfterPointerRelease(() =>
+            {
+                if (!ReferenceEquals(page, editedPage)) return;
+                Render();
+                RestoreEditorFocusLater(target);
+            });
         };
         return box;
     }
@@ -1253,12 +1288,12 @@ public partial class PipelineDesigner : UserControl
         };
     }
 
-    private void Change(Action change)
+    private void Change(Action change, bool refresh = true)
     {
         try { change(); error = null; insertion = moving = null; }
         catch (Exception failure) when (failure is InvalidOperationException or ArgumentException or FormatException)
         { error = failure.Message; }
-        Render();
+        if (refresh) Render();
     }
 
     private void PipelineName(bool rename, bool template = false, string? copyFrom = null)
