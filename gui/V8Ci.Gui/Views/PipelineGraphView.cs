@@ -247,7 +247,10 @@ public sealed class PipelineGraphView : UserControl
         failure.Click += (_, args) =>
         {
             args.Handled = true;
-            var source = (Stages ?? []).FirstOrDefault(stage => stage.State == "infra-failed" && node.SourceIds.Contains(stage.Id));
+            var sourceIds = node.SourceIds.Concat((Plan ?? [])
+                .Where(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id))
+                .SelectMany(stage => stage.PredecessorIds)).ToHashSet(StringComparer.Ordinal);
+            var source = (Stages ?? []).FirstOrDefault(stage => stage.State == "infra-failed" && sourceIds.Contains(stage.Id));
             if (source is not null) FailureRequested?.Invoke(this, new(source.SourceId, "infrastructure"));
         };
         Canvas.SetLeft(failure, positions[node.Id].X + (Selection is null ? 42 : 29));

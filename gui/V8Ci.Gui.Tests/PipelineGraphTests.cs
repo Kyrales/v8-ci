@@ -388,6 +388,32 @@ public sealed class PipelineGraphTests
         });
     }
 
+    [Fact]
+    public void ExpandedVanessaCompletionOpensTheFailedGroup()
+    {
+        Sta.Run(() => {
+            const string barrier = "v8.test.va.barrier.vanessa-1";
+            var view = new PipelineGraphView {
+                Plan = [Stage("vanessa-1", 0) with { VaGroupIndex = 0 },
+                    Stage(barrier, 1, "vanessa-1") with { IsVaBarrier = true }],
+                Stages = [new("vanessa-1", null, "VA", "infra-failed", 1, 100),
+                    new(barrier, null, "Завершение", "skipped", 0, null)],
+                Width = 700, Height = 300
+            };
+            string? opened = null;
+            view.FailureRequested += (_, args) => opened = args.Id;
+            view.Measure(new(700, 300)); view.Arrange(new(0, 0, 700, 300)); view.UpdateLayout();
+            Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "toggle-va"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            view.UpdateLayout();
+            var links = Descendants(view).OfType<Button>().Where(button =>
+                button.Content is TextBlock text && text.Text == "Ошибка инфраструктуры").ToArray();
+            Assert.Equal(2, links.Length);
+            links[^1].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("vanessa-1", opened);
+        });
+    }
+
     [Theory]
     [InlineData("infra-failed", 1)]
     [InlineData("infra-failed", 2)]
