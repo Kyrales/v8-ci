@@ -295,16 +295,17 @@ public sealed partial class ConfigurationFormView
         input.Children.Add(choose);
         choose.Click += (_, _) =>
         {
+            var current = binding.Read(profile, key);
             var menu = new ContextMenu { PlacementTarget = choose };
-            if (bound.Variable is not null && !bound.IsSecret)
+            if (current.Variable is not null && !current.IsSecret)
             {
-                var unlink = new MenuItem { Header = "Отвязать переменную", IsEnabled = bound.IsDefined };
+                var unlink = new MenuItem { Header = "Отвязать переменную", IsEnabled = current.IsDefined };
                 unlink.Click += (_, _) => Apply(() => binding.Bind(profile, key, null), true);
                 menu.Items.Add(unlink);
             }
             foreach (var name in binding.VariablesFor(key))
             {
-                var item = new MenuItem { Header = new TextBlock { Text = "${" + name + "}" }, IsChecked = name == bound.Variable };
+                var item = new MenuItem { Header = new TextBlock { Text = "${" + name + "}" }, IsChecked = name == current.Variable };
                 item.Click += (_, _) => Apply(() => binding.Bind(profile, key, name), true);
                 menu.Items.Add(item);
             }
@@ -321,12 +322,30 @@ public sealed partial class ConfigurationFormView
             choose.ContextMenu = menu;
             menu.IsOpen = true;
         };
-        if (bound.Variable is { } variable)
+        var reference = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 5, 0) };
+        reference.SetResourceReference(ForegroundProperty, "MutedBrush");
+        DockPanel.SetDock(reference, Dock.Right);
+        input.Children.Add(reference);
+        UpdateReference(bound);
+        var savedValue = bound.Value ?? "";
+
+        void UpdateReference(BoundField field)
         {
-            var reference = new TextBlock { Text = "${" + variable + "}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 5, 0) };
-            reference.SetResourceReference(ForegroundProperty, "MutedBrush");
-            DockPanel.SetDock(reference, Dock.Right);
-            input.Children.Add(reference);
+            reference.Text = field.Variable is { } variable ? "${" + variable + "}" : "";
+            reference.Visibility = field.Variable is null ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        void CommitValue(Control editor, string value)
+        {
+            if (value == savedValue) return;
+            Apply(() =>
+            {
+                binding.Edit(profile, key, value);
+                var current = binding.Read(profile, key);
+                savedValue = value;
+                UpdateReference(current);
+                editor.ToolTip = current.IsDefined ? null : "Не задан";
+            }, false);
         }
 
         if (bound.IsSecret)
@@ -365,13 +384,11 @@ public sealed partial class ConfigurationFormView
             };
             password.LostKeyboardFocus += (_, _) =>
             {
-                if (password.Visibility == Visibility.Visible && password.Password != (binding.Read(profile, key).Value ?? ""))
-                    Apply(() => binding.Edit(profile, key, password.Password), true);
+                if (password.Visibility == Visibility.Visible) CommitValue(password, password.Password);
             };
             plain.LostKeyboardFocus += (_, _) =>
             {
-                if (plain.Visibility == Visibility.Visible && plain.Text != (binding.Read(profile, key).Value ?? ""))
-                    Apply(() => binding.Edit(profile, key, plain.Text), true);
+                if (plain.Visibility == Visibility.Visible) CommitValue(plain, plain.Text);
             };
             DockPanel.SetDock(reveal, Dock.Right);
             input.Children.Insert(0, reveal);
@@ -385,11 +402,7 @@ public sealed partial class ConfigurationFormView
             var box = new TextBox { Text = bound.Value ?? "", MinHeight = 34, ToolTip = bound.IsDefined ? null : "Не задан" };
             StyleFieldEditor(box);
             System.Windows.Automation.AutomationProperties.SetName(box, label);
-            box.LostKeyboardFocus += (_, _) =>
-            {
-                if (box.Text != (binding.Read(profile, key).Value ?? ""))
-                    Apply(() => binding.Edit(profile, key, box.Text), true);
-            };
+            box.LostKeyboardFocus += (_, _) => CommitValue(box, box.Text);
             input.Children.Add(box);
         }
         body.Children.Add(ProjectFieldChrome(input));

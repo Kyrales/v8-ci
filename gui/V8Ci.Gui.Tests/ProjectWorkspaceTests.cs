@@ -46,12 +46,18 @@ public sealed class ProjectWorkspaceTests
                 Select("Подключение проекта");
                 Assert.Null(view.EditingProfile);
                 var input = Server();
+                var nextProfile = Descendants(view).OfType<Button>()
+                    .Single(button => AutomationProperties.GetName(button) == "Профиль second");
                 input.Text = "updated";
                 input.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(
                     System.Windows.Input.Keyboard.PrimaryDevice, 0, input, null)
                     { RoutedEvent = System.Windows.Input.Keyboard.LostKeyboardFocusEvent });
                 Assert.Null(view.EditingProfile);
                 Assert.Equal("updated", documents.ReadYamlScalar(path, ["infobase", "server"]));
+                Assert.Same(input, Server());
+                Assert.Contains(nextProfile, Descendants(view));
+                nextProfile.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Assert.Equal("second", view.EditingProfile);
                 foreach (var profile in new[] { "first", "second" })
                 {
                     Select("Профиль " + profile);
