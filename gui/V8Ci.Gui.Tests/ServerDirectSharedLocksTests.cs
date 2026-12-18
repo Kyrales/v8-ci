@@ -17,7 +17,23 @@ namespace V8Ci.Gui.Tests;
 public sealed class ServerDirectSharedLocksTests
 {
     [Theory]
-    [InlineData("live", "shared", "ALLURE_LOCK_ROOT")]
+    [InlineData("")]
+    [InlineData("      locks: {mode: shared, root: '${ALLURE_LOCK_ROOT}'}")]
+    public void AutomaticAllureDoesNotSendWindowsPathsOrRequireGitLabVariables(string locks)
+    {
+        var yaml = "report:\n  publish:\n    allure:\n      publish_mode: live\n" + locks;
+        Assert.Null(ServerDirectRun.ReadGitLabAllureLock(yaml));
+        var config = JsonNode.Parse("""{"report":{"publish":{"allure":{}}}}""")!;
+        if (locks.Length > 0) config["report"]!["publish"]!["allure"]!["locks"] =
+            new JsonObject { ["root"] = "${ALLURE_LOCK_ROOT}", ["mode"] = "shared" };
+        var result = ServerDirectRun.CollectAndValidateLockRequests(config, ".", new Dictionary<string,string> { ["ALLURE_LOCK_ROOT"]="F:/project/locks" });
+        Assert.Empty(result.SharedRequests);
+        Assert.Equal("/allure", Assert.Single(result.LocalLocations).Identity);
+        Assert.DoesNotContain("ALLURE_LOCK_ROOT", config.ToJsonString());
+    }
+
+    [Theory]
+    [InlineData("live", "shared", "CUSTOM_SHARED_PATH")]
     [InlineData("live", "local", null)]
     [InlineData("disabled", "shared", null)]
     [InlineData("dry-run", "shared", null)]
@@ -32,7 +48,7 @@ public sealed class ServerDirectSharedLocksTests
                   publish_mode: {{publishMode}}
                   locks:
                     mode: {{lockMode}}
-                    root: ${ALLURE_LOCK_ROOT}
+                    root: ${CUSTOM_SHARED_PATH}
             """;
 
         Assert.Equal(expectedVariable, ServerDirectRun.ReadGitLabAllureLock(yaml)?.EnvVarName);

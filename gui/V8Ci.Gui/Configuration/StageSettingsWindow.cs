@@ -238,8 +238,6 @@ internal sealed partial class StageSettingsWindow : Window
                 {
                     field.Text = choice.SelectedItem?.ToString() ?? "";
                     if (marker is not null) marker.Visibility = Visibility.Collapsed;
-                    if (field.Key == "report.publish.allure.locks.mode")
-                        foreach (var refresh in refreshBindings) refresh();
                 };
                 if (marker is null) return choice;
                 return WithSuggestionMarker(choice, marker);

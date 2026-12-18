@@ -649,7 +649,8 @@ pub struct RawAllureConfig {
     pub service_url: String,
     pub project_id: String,
     pub request_timeout: String,
-    pub locks: RawLockConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locks: Option<RawLockConfig>,
     #[serde(default)]
     pub publish_mode: PublishMode,
 }

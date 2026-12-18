@@ -14,7 +14,7 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
             .Select(match => match.Groups[1].Value);
 
     public IReadOnlyList<string> AvailableVariables => environment.Current.Entries.Select(entry => entry.Name)
-        .Concat(environment.DeclaredNames).Concat(ReferencedVariables)
+        .Concat(environment.DeclaredNames).Concat(ReferencedVariables).Where(name => !EnvironmentWorkspace.IsLegacyAllureLock(name))
         .Distinct(StringComparer.OrdinalIgnoreCase)
         .Where(variable => !IsSecretVariable(variable))
         .OrderBy(variable => variable, StringComparer.OrdinalIgnoreCase)
@@ -34,7 +34,7 @@ public sealed class ProjectFieldBinding(DocumentSet documents, EnvironmentWorksp
         };
         var secret = FieldCatalog.IsSecret(key);
         var known = environment.Current.Entries.Select(entry => entry.Name)
-            .Concat(environment.DeclaredNames).Concat(ReferencedVariables)
+            .Concat(environment.DeclaredNames).Concat(ReferencedVariables).Where(name => !EnvironmentWorkspace.IsLegacyAllureLock(name))
             .Where(name => IsSecretVariable(name) == secret).Order(StringComparer.OrdinalIgnoreCase);
         return (standard is not null && (secret || !IsSecretVariable(standard)) ? known.Prepend(standard) : known)
             .Distinct(StringComparer.OrdinalIgnoreCase);

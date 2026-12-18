@@ -27,6 +27,8 @@ public partial class DirectRunsView : UserControl
     private bool working,observing,replacingRows,active,replacingImages;
     private CancellationTokenSource? observationRequest;
     private long generation;
+    private string? launchFailure;
+    private string observedStatus = "";
     private bool historyMode;
     public bool HistoryMode
     {
@@ -82,6 +84,7 @@ public partial class DirectRunsView : UserControl
     private async void ShellChanged(object? sender,PropertyChangedEventArgs e)
     {
         if(e.PropertyName is not (nameof(ShellViewModel.Documents) or nameof(ShellViewModel.RemoteServer))) return;
+        ClearLaunchFailure();
         ++generation;
         observationRequest?.Cancel();
         ClearStageCatalog();
@@ -94,6 +97,8 @@ public partial class DirectRunsView : UserControl
     private void Reset()
     {
         ++generation;
+        observedStatus = "";
+        ClearLaunchFailure();
         ClearStageCatalog();
         if (documents is not null) documents.Changed -= SelectionInputsChanged;
         rememberedSelection = null;
@@ -104,6 +109,27 @@ public partial class DirectRunsView : UserControl
         Choices.DataContext=null; RunHost.Content=null; History.ItemsSource=null; historyRows=[]; HistoryDetails.Visibility=Visibility.Collapsed; Images.ItemsSource=null;
         UpdateButtons();
     }
+
+    private void SetObservedStatus(string message)
+    {
+        observedStatus = message;
+        if (launchFailure is null || HistoryMode) Status.Text = message;
+    }
+
+    private void ShowLaunchFailure(string message)
+    {
+        launchFailure = message;
+        Status.Text = message;
+        Status.Visibility = Visibility.Visible;
+    }
+
+    private void ClearLaunchFailure()
+    {
+        if (launchFailure is null) return;
+        launchFailure = null;
+        Status.Text = observedStatus;
+    }
+
     private bool ConfirmedImageCurrent()=>workspace is {} connected&&documents is {} project&&confirmedImage is {} image&&
         ImageEligible(connected.Profile, project, image, EffectiveExecutionProfile ?? "") &&
         (oneRunImage?.Id==image.Id&&oneRunImage.Reference==image.Reference||ServerRunImages.Direct(connected.Profile,LocalProjectKey.From(project)) is {} stored&&stored.Reference==image.Reference&&stored.Id==image.Id);
@@ -154,6 +180,7 @@ public partial class DirectRunsView : UserControl
     private async void SelectImage(object sender,SelectionChangedEventArgs e)
     {
         if(replacingImages||working||active||shell is null||Images.SelectedItem is not ServerImage image)return;
+        ClearLaunchFailure();
         var owner=shell;var projectOwner=documents;var connectionOwner=workspace;
         working=true;UpdateButtons();Status.Text="Проверка совместимости образа…";
         try{await owner.SelectRemoteImageAsync(image,workspace?.Connection??default,persist:false);oneRunImage=image;Status.Text="Образ проверен и выбран для следующего запуска.";}
@@ -229,7 +256,7 @@ public partial class DirectRunsView : UserControl
                 showingRunResult = true;
                 ClearStageCatalog();
                 selected=rows.FirstOrDefault(item=>item.Id==requested);
-                if(selected is null){display?.ClearRemoteRun();Status.Text="Выбранный запуск недоступен. Откройте другой запуск из истории.";return;}
+                if(selected is null){display?.ClearRemoteRun();SetObservedStatus("Выбранный запуск недоступен. Откройте другой запуск из истории.");return;}
             }
             selected=rows.FirstOrDefault(item=>item.Id==selected?.Id) ?? rows.FirstOrDefault();
             replacingRows=true;
@@ -240,19 +267,19 @@ public partial class DirectRunsView : UserControl
             if(HistoryMode)
             {
                 Status.Visibility=rows.Count==0?Visibility.Visible:Visibility.Collapsed;
-                Status.Text=rows.Count==0?"Прямых SSH запусков пока нет.":$"Запусков: {rows.Count} · обновлено {DateTime.Now:HH:mm:ss}";
+                SetObservedStatus(rows.Count==0?"Прямых SSH запусков пока нет.":$"Запусков: {rows.Count} · обновлено {DateTime.Now:HH:mm:ss}");
                 return;
             }
             if(selected is null)
             {
                 active=false; display?.ClearRemoteRun();
-                Status.Text=HistoryMode?"Прямых SSH запусков пока нет.":"Выберите профиль, pipeline и образ на сервере.";
+                SetObservedStatus("Выберите профиль, pipeline и образ на сервере.");
                 return;
             }
             await ReadAsync(connected,project,version,request.Token);
         }
         catch(OperationCanceledException) { }
-        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { display?.RemoteStateUnavailable(); Status.Text=error.Message; Status.Visibility=Visibility.Visible; } }
+        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { display?.RemoteStateUnavailable(); SetObservedStatus(error.Message); Status.Visibility=Visibility.Visible; } }
         finally
         {
             observationRequest=null; observing=false; UpdateButtons();
@@ -289,14 +316,15 @@ public partial class DirectRunsView : UserControl
         var console=observation.Console;
         foreach(var secret in secrets.Where(value=>value.Length>0)) console=console.Replace(secret,"[скрыто]",StringComparison.Ordinal);
         display!.SetRemoteConsole(console,$"SSH · {connected.Profile.Username}@{connected.Profile.Host}:{connected.Profile.Port}");
-        Status.Text=$"{submission.Pipeline} · {submission.Profile}"+
-            $" · {(active?"Выполняется":observation.ExitCode is { } code?$"Код завершения: {code}":"Ожидаем состояние запуска")} · обновлено {DateTime.Now:HH:mm:ss}";
+        SetObservedStatus($"{submission.Pipeline} · {submission.Profile}"+
+            $" · {(active?"Выполняется":observation.ExitCode is { } code?$"Код завершения: {code}":"Ожидаем состояние запуска")} · обновлено {DateTime.Now:HH:mm:ss}");
     }
 
     private async void Launch(object sender,RoutedEventArgs e)
     {
         if(!ConfirmedImageCurrent() || !StartButton.IsEnabled || working || workspace is not { } connected || documents is not { } project || choices is null || Images.SelectedItem is not ServerImage image || shell?.EnvironmentSettings is not { } environment) return;
-        if(project.IsDirty || project.HasUnresolvedWrites) { Status.Text="Сначала сохраните изменения проекта кнопкой «Сохранить», затем повторите запуск по SSH."; return; }
+        ClearLaunchFailure();
+        if(project.IsDirty || project.HasUnresolvedWrites) { ShowLaunchFailure("Сначала сохраните изменения проекта кнопкой «Сохранить», затем повторите запуск по SSH."); return; }
         var pipeline=choices.SelectedPipeline!;
         var profile=choices.SelectedProfile?.Name ?? project.ReadYamlScalar(project.ConfigurationPath,["default_profile"]) ?? "";
         var stageIds = RequestedStageIds;
@@ -314,6 +342,7 @@ public partial class DirectRunsView : UserControl
             UpdateLaunchProgress(value,transferClock.Elapsed);
         });
         var repairCancelled = false;
+        var submitted = false;
         try
         {
             var inherited=InheritedEnvironment();
@@ -331,6 +360,7 @@ public partial class DirectRunsView : UserControl
                 connected.Connection,progress,ensureAutoCleanup:true,
                 confirmSharedLockRepair:(plan,ct)=>ConfirmSharedLockRepairAsync(
                     connected,project,version,plan,ct,()=>repairCancelled=true));
+            submitted = true;
             if(!Current(connected,project,version)) return;
             selected=submission; active=true;showingRunResult=false; submittedImage=image;oneRunImage=null;forceImageRefresh=true;
             display!.ClearRemoteRun();
@@ -338,8 +368,7 @@ public partial class DirectRunsView : UserControl
         }
         catch(OperationCanceledException) when (repairCancelled && Current(connected,project,version))
         {
-            Status.Text = "Настройка общих блокировок отменена; сервер не изменён.";
-            Status.Visibility = Visibility.Visible;
+            ShowLaunchFailure("Настройка общих блокировок отменена; сервер не изменён.");
         }
         catch(OperationCanceledException) { }
         catch(DirectStageSelectionException error) when (Current(connected, project, version))
@@ -347,7 +376,14 @@ public partial class DirectRunsView : UserControl
             if (error.ConfigurationChanged) ClearStageCatalog();
             catalogError = error.Message;
         }
-        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { Status.Text=error.Message; Status.Visibility=Visibility.Visible; } }
+        catch(Exception error) when(Expected(error))
+        {
+            if(Current(connected,project,version))
+            {
+                if (submitted) SetObservedStatus(error.Message);
+                else ShowLaunchFailure(error.Message);
+            }
+        }
         finally { working=false; ProjectTransferBar.Visibility=Visibility.Collapsed; UpdateButtons(); }
     }
 
@@ -406,9 +442,9 @@ public partial class DirectRunsView : UserControl
         if(working || !active || selected is null || client is null || workspace is not { } connected || documents is not { } project) return;
         var version=++generation;
         working=true; UpdateButtons();
-        try { await client.CancelAsync(selected,connected.Connection); if(Current(connected,project,version)) Status.Text="Запрос отмены передан на SSH-сервер."; }
+        try { await client.CancelAsync(selected,connected.Connection); if(Current(connected,project,version)) SetObservedStatus("Запрос отмены передан на SSH-сервер."); }
         catch(OperationCanceledException) { }
-        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { Status.Text=error.Message; Status.Visibility=Visibility.Visible; } }
+        catch(Exception error) when(Expected(error)) { if(Current(connected,project,version)) { SetObservedStatus(error.Message); Status.Visibility=Visibility.Visible; } }
         finally { working=false; UpdateButtons(); }
         await ObserveAsync(false);
     }

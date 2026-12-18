@@ -138,7 +138,7 @@ public sealed class StageSettingsTests : IDisposable
     {
         var documents = await Load(local: "tests: {va: {params_path: personal.json}}\n");
         var primary = documents.Get("ci/config.yaml");
-        documents.SetDraft(primary.Path, Runner.Replace("    params_path: params.json\n", ""));
+        documents.SetDraft(primary.Path, Runner.ReplaceLineEndings("\n").Replace("    params_path: params.json\n", ""));
         var draft = new StageSettingsDraft(documents, null, "v8.test.va");
         draft.Fields.Single(f => f.Input == StageInput.Flag).Text = "true";
         draft.Save();
@@ -166,16 +166,13 @@ public sealed class StageSettingsTests : IDisposable
         Assert.Equal("https://example.org", environment.ReadValue("STAGE_TEST_SERVICE"));
         var next = new StageSettingsDraft(documents, environment, "report.publish");
         next.Bind(next.Fields.Single(f => f.Key.EndsWith(".service_url")), null);
-        next.Bind(next.Fields.Single(f => f.Key.EndsWith(".project_id")), "NEW_STAGE_TEST_ID");
-        next.Fields.Single(f => f.Key.EndsWith(".locks.mode")).Text = "local";
         next.Save();
         var yaml = documents.Get("v8ci.yaml").Draft;
         Assert.Contains("https://example.org", yaml);
-        Assert.Contains("${NEW_STAGE_TEST_ID}", yaml);
+        Assert.Contains("${STAGE_TEST_ID}", yaml);
         Assert.Contains("request_timeout: 2m # сохранить единицы", yaml);
-        Assert.Contains("locks: {mode: \"local\", root: locks}", yaml);
+        Assert.Contains("locks: {root: locks}", yaml);
         Assert.Contains(Pipeline, yaml);
-        Assert.Null(environment.ReadValue("NEW_STAGE_TEST_ID"));
         Assert.Equal(Pipeline + "\n" + Report, File.ReadAllText(Path.Combine(root, "v8ci.yaml")));
     }
 
@@ -262,10 +259,6 @@ public sealed class StageSettingsTests : IDisposable
         var documents = await Load(Report.Replace("STAGE_TEST_ID", "ALLURE_PROJECT_ID"));
         var environment = await EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
         var report = new StageSettingsDraft(documents, environment, "report.publish");
-        var id = report.Fields.Single(f => f.Key.EndsWith(".project_id"));
-        var inherited = new Dictionary<string, string>();
-        if (Environment.GetEnvironmentVariable("ALLURE_PROJECT_ID") is { } inheritedId) inherited["ALLURE_PROJECT_ID"] = inheritedId;
-        Assert.Equal((await environment.CreateSnapshotAsync(inherited))["ALLURE_PROJECT_ID"], report.Value(id));
         report.Save();
         var migration = new StageSettingsDraft(documents, environment, "v8.prepare");
         migration.Fields.Single(f => f.Input == StageInput.Minutes).Text = "60";
@@ -347,96 +340,38 @@ public sealed class StageSettingsTests : IDisposable
         var documents = await Load();
         var settings = new StageSettingsDraft(documents, null, "report.publish");
         var url = settings.Fields.Single(field => field.Key == "report.publish.allure.service_url");
-        var id = settings.Fields.Single(field => field.Key == "report.publish.allure.project_id");
         Assert.Contains("ALLURE_SERVICE_URL", settings.Variables(url));
-        Assert.Contains("ALLURE_PROJECT_ID", settings.Variables(id));
         settings.Bind(url, "ALLURE_SERVICE_URL");
         Assert.Equal("${ALLURE_SERVICE_URL}", url.Text);
         Assert.DoesNotContain("GITLAB_API_TOKEN", settings.Variables(url));
     }
 
     [Fact]
-    public async Task AllureBindsEmptyFieldsAndSavesValuesThroughTheProjectEnvironment()
+    public async Task AllureUsesCurrentBranchWithoutSavingPathsOrBranchInEnvironment()
     {
         var documents = await Load();
-        var envPath = Path.Combine(root, ".env");
-        await File.WriteAllTextAsync(envPath, "");
-        var environment = await EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
-        var settings = new StageSettingsDraft(documents, environment, "report.publish");
-        settings.Save();
-        Assert.False(documents.IsDirty);
-        var partial = new StageSettingsDraft(documents, environment, "report.publish");
-        partial.Fields.Single(field => field.Key.EndsWith(".service_url")).Text = "https://example.org";
-        partial.Fields.Single(field => field.Key.EndsWith(".locks.mode")).Text = "shared";
-        Assert.Contains("Каталог блокировок", Assert.Throws<InvalidOperationException>(partial.Save).Message);
-        Assert.False(documents.IsDirty);
-        var id = settings.Fields.Single(field => field.Key.EndsWith(".project_id"));
-        var locks = settings.Fields.Single(field => field.Key.EndsWith(".locks.root"));
-        Assert.Equal("ALLURE_PROJECT_ID", id.Variable);
-        Assert.Equal("ALLURE_LOCK_ROOT", locks.Variable);
-        settings.EditVariable(id, "template-project");
-        settings.EditVariable(locks, "build/locks");
-        Assert.False(settings.ShowsSuggestedValue(id));
-        Assert.False(settings.ShowsSuggestedValue(locks));
-        Assert.False(documents.IsDirty);
-        settings.Save();
-        Assert.Equal("", await File.ReadAllTextAsync(envPath));
-        Assert.Equal("template-project", environment.ReadValue("ALLURE_PROJECT_ID"));
-        Assert.Equal("build/locks", environment.ReadValue("ALLURE_LOCK_ROOT"));
-        Assert.DoesNotContain("report:", documents.Get("v8ci.yaml").Draft);
-        var result = await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(documents, new HashSet<string>(), CancellationToken.None);
-        Assert.True(result.Success, string.Join(" / ", result.Diagnostics));
-        Assert.Contains("template-project", await File.ReadAllTextAsync(envPath));
-        var completed = new StageSettingsDraft(documents, environment, "report.publish");
-        completed.EditVariable(completed.Fields.Single(field => field.Key.EndsWith(".service_url")), "https://example.org");
-        Assert.Equal("local", completed.Fields.Single(field => field.Key.EndsWith(".locks.mode")).Text);
-        completed.Save();
-        Assert.Contains("${ALLURE_PROJECT_ID}", documents.Get("v8ci.yaml").Draft);
-        Assert.Equal("local", documents.ReadYamlScalar("v8ci.yaml", ["report", "publish", "allure", "locks", "mode"]));
-    }
-
-    [Fact]
-    public async Task NewAllureShowsBranchAndLocalLockDirectoryWithStars()
-    {
-        var documents = await Load("report: {publish: {allure: null}}");
         var git = Directory.CreateDirectory(Path.Combine(root, ".git"));
         await File.WriteAllTextAsync(Path.Combine(git.FullName, "HEAD"), "ref: refs/heads/coverage\n");
-        await File.WriteAllTextAsync(Path.Combine(root, ".env"), "ALLURE_SERVICE_URL=https://allure.example.org\nALLURE_LOCK_ROOT=\n");
+        var envPath = Path.Combine(root, ".env");
+        await File.WriteAllTextAsync(envPath, "ALLURE_LOCK_ROOT=F:/old/path\n");
         var environment = await EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
         var settings = new StageSettingsDraft(documents, environment, "report.publish");
-        var url = settings.Fields.Single(field => field.Key.EndsWith(".service_url"));
-        url.Text = "https://allure.example.org";
-        var id = settings.Fields.Single(field => field.Key.EndsWith(".project_id"));
-        var locks = settings.Fields.Single(field => field.Key.EndsWith(".locks.root"));
-        var mode = settings.Fields.Single(field => field.Key.EndsWith(".locks.mode"));
-        Assert.Equal("coverage", settings.Value(id));
-        Assert.Equal(".v8-ci/locks", settings.Value(locks));
-        Assert.True(settings.ShowsSuggestedValue(id));
-        Assert.True(settings.ShowsSuggestedValue(locks));
-        Assert.False(settings.ShowsSuggestedValue(url));
-        mode.Text = "shared";
-        Assert.Empty(settings.Value(locks));
-        Assert.False(settings.ShowsSuggestedValue(locks));
-        mode.Text = "local";
-        Sta.Run(() =>
-        {
-            var modal = new StageSettingsWindow(settings, new TextBlock(), null);
-            Theme(modal);
-            modal.Show();
-            try
-            {
-                Assert.Equal(4, Find<TextBlock>(modal).Count(text => text.IsVisible && Equals(text.ToolTip, "Подставлено автоматически")));
-                Review((FrameworkElement)modal.Content, "allure-autofill");
-            }
-            finally { modal.Close(); }
-        });
-        Assert.False(documents.IsDirty);
-        await File.WriteAllTextAsync(Path.Combine(git.FullName, "HEAD"), "ref: refs/heads/develop\n");
         settings.Save();
-        Assert.Equal("coverage", environment.ReadValue("ALLURE_PROJECT_ID"));
-        Assert.Equal(".v8-ci/locks", environment.ReadValue("ALLURE_LOCK_ROOT"));
-        var reopened = new StageSettingsDraft(documents, environment, "report.publish");
-        Assert.DoesNotContain(reopened.Fields, reopened.ShowsSuggestedValue);
+        Assert.False(documents.IsDirty);
+        Assert.Equal(["Режим публикации", "Таймаут запроса, с", "Адрес сервиса"], settings.Fields.Select(f => f.Label));
+        var url = settings.Fields.Single(field => field.Key.EndsWith(".service_url"));
+        Assert.DoesNotContain("ALLURE_LOCK_ROOT", settings.Variables(url));
+        settings.EditVariable(url, "https://allure.example.org");
+        settings.Save();
+        var yaml = documents.Get("v8ci.yaml").Draft;
+        Assert.Contains("${ALLURE_PROJECT_ID}", yaml);
+        Assert.DoesNotContain("locks:", yaml);
+        Assert.Equal("coverage", (await environment.CreateSnapshotAsync(new Dictionary<string,string>()))["ALLURE_PROJECT_ID"]);
+        await File.WriteAllTextAsync(Path.Combine(git.FullName, "HEAD"), "ref: refs/heads/feature/42\n");
+        Assert.Equal("feature-42", (await environment.CreateSnapshotAsync(new Dictionary<string,string>()))["ALLURE_PROJECT_ID"]);
+        Assert.Null(environment.ReadValue("ALLURE_PROJECT_ID"));
+        Assert.Equal("F:/old/path", environment.ReadValue("ALLURE_LOCK_ROOT"));
+        Assert.Equal("ALLURE_LOCK_ROOT=F:/old/path\n", await File.ReadAllTextAsync(envPath));
     }
 
     [Fact]

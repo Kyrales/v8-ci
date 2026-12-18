@@ -1103,6 +1103,29 @@ fn resolve_exec(
     })
 }
 
+fn local_allure_project(source_dir: &Path) -> String {
+    for parent in source_dir.ancestors() {
+        let git = parent.join(".git");
+        if !git.exists() {
+            continue;
+        }
+        let directory = if git.is_file() {
+            std::fs::read_to_string(&git)
+                .ok()
+                .and_then(|line| line.trim().strip_prefix("gitdir: ").map(|p| parent.join(p)))
+                .unwrap_or(git)
+        } else {
+            git
+        };
+        let head = std::fs::read_to_string(directory.join("HEAD")).unwrap_or_default();
+        if let Some(branch) = head.trim().strip_prefix("ref: refs/heads/") {
+            return crate::ci_context::CiContext::slug_for_ref(branch);
+        }
+        break;
+    }
+    "local".to_owned()
+}
+
 fn resolve_allure(
     raw: &RawAllureConfig,
     source_dir: &Path,
@@ -1117,9 +1140,31 @@ fn resolve_allure(
     validate_publication("allure", &service_url)?;
     Ok(AllureConfig {
         service_url,
-        project_id: interpolate(&raw.project_id, env, policy)?,
+        project_id: match interpolate(&raw.project_id, env, policy) {
+            Err(ConfigError::MissingEnv { .. } | ConfigError::EnvNotAllowed { .. })
+                if raw.project_id == "${ALLURE_PROJECT_ID}" =>
+            {
+                local_allure_project(source_dir)
+            }
+            Ok(value) if value.trim().is_empty() => local_allure_project(source_dir),
+            result => result?,
+        },
         request_timeout: parse_duration(&raw.request_timeout)?,
-        locks: resolve_lock(&raw.locks, source_dir, env, policy)?,
+        locks: match &raw.locks {
+            Some(locks) if locks.root != "${ALLURE_LOCK_ROOT}" => {
+                resolve_lock(locks, source_dir, env, policy)?
+            }
+            legacy => LockConfig {
+                mode: LockMode::Local,
+                root: crate::user_storage::path("service/allure-locks").map_err(|error| {
+                    ConfigError::Io {
+                        path: "service/allure-locks".into(),
+                        message: error.to_string(),
+                    }
+                })?,
+                timeout: parse_duration(legacy.as_ref().map_or("30s", |locks| &locks.timeout))?,
+            },
+        },
         publish_mode: raw.publish_mode,
     })
 }
@@ -1990,6 +2035,34 @@ mod tests {
         ) -> Result<bool, ConfigError> {
             self.calls.lock().unwrap().push(format!("image_path:{path}"));
             Ok(true)
+        }
+    }
+
+    #[test]
+    fn local_allure_uses_branch_slug_and_handles_detached_head() {
+        let checkout = tempfile::tempdir().unwrap();
+        let git = checkout.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/Feature/my_branch\n").unwrap();
+        assert_eq!(local_allure_project(checkout.path()), "feature-my-branch");
+        std::fs::write(git.join("HEAD"), "deadbeef\n").unwrap();
+        assert_eq!(local_allure_project(checkout.path()), "local");
+    }
+
+    #[test]
+    fn allure_uses_stable_user_locks_without_project_environment() {
+        for locks in ["", "  locks: { mode: shared, root: '${ALLURE_LOCK_ROOT}' }\n"] {
+            let yaml = format!(
+                "version: 1\ninfobase: {{ type: file }}\nallure:\n  service_url: https://allure.example/api\n  project_id: proj\n  request_timeout: 30s\n{locks}pipelines: {{ ci: [v8.prepare, v8.test.yaxunit, report.publish] }}\n",
+            );
+            let raw: RawConfig = serde_yaml::from_str(&yaml).unwrap();
+            let config = resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+            let lock = config.allure.unwrap().locks;
+            assert_eq!(lock.mode, LockMode::Local);
+            assert_eq!(
+                lock.root,
+                crate::user_storage::path("service/allure-locks").unwrap()
+            );
         }
     }
 

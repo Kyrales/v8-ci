@@ -91,16 +91,11 @@ internal sealed class StageField(string path, string group, string key, string l
 
 internal sealed class StageSettingsDraft
 {
-    private const string AllureLockRoot = "ALLURE_LOCK_ROOT";
-    private const string AllureProjectId = "ALLURE_PROJECT_ID";
     private const string AllureGroup = "report.publish.allure";
-    private const string AllureLockModeKey = "report.publish.allure.locks.mode";
-    private const string LocalAllureLockRoot = ".v8-ci/locks";
     private readonly DocumentSet documents;
     private readonly EnvironmentWorkspace? environment;
     private readonly ProjectFieldBinding? bindings;
     private readonly bool newAllureSettings;
-    private readonly Lazy<string?> branchAllureProjectId;
     private readonly Dictionary<string, string> originals;
     private readonly Dictionary<string, string> pending = new(StringComparer.OrdinalIgnoreCase);
     internal List<StageField> Fields { get; } = [];
@@ -113,7 +108,6 @@ internal sealed class StageSettingsDraft
     {
         this.documents = documents;
         this.environment = environment;
-        branchAllureProjectId = new Lazy<string?>(SuggestedAllureProjectId);
         bindings = environment is null ? null : new ProjectFieldBinding(documents, environment);
         originals = documents.Documents.Where(d => d.IsEnvironment || d.Role is DocumentRole.Orchestrator or DocumentRole.Runner or DocumentRole.RunnerLocal)
             .ToDictionary(d => d.Path, d => d.Draft, StringComparer.OrdinalIgnoreCase);
@@ -224,21 +218,9 @@ internal sealed class StageSettingsDraft
             case "report.publish":
                 Title = "Публикация в Allure";
                 group = AllureGroup;
-                newAllureSettings = main.ReadValue(group.Split('.')) is null;
+                newAllureSettings = string.IsNullOrWhiteSpace(main.ReadValue(["report", "publish", "allure", "project_id"])?.ToString());
                 Publication();
                 Add("service_url", "Адрес сервиса", StageInput.Variable, required: true);
-                Add("project_id", "Идентификатор проекта", StageInput.Variable, required: true);
-                Add("locks.mode", "Режим блокировок", StageInput.Choice, "shared", options: ["local", "shared"]);
-                var lockRoot = ConfiguredValue(AllureLockRoot)?.Trim();
-                if (environment is not null && newAllureSettings && !IsPrivate(AllureLockRoot) &&
-                    (string.IsNullOrEmpty(lockRoot) || !lockRoot.StartsWith('/') && !Path.IsPathFullyQualified(lockRoot)))
-                {
-                    Fields[^1].Text = "local";
-                    Fields[^1].SuggestedText = "local";
-                }
-                Add("locks.timeout", "Таймаут ожидания, с", StageInput.Seconds, "30");
-                Add("locks.root", "Каталог блокировок", StageInput.Variable, required: true,
-                    hint: "Для общего режима (shared) укажите каталог, доступный всем запускам CI.");
                 break;
             case "release.publish":
                 var flic = main.ReadValue(["release", "publish", "gitflic"]) is not null;
@@ -297,49 +279,31 @@ internal sealed class StageSettingsDraft
         };
         var secret = field.Input is StageInput.Secret or StageInput.TokenName;
         return suggested.Where(name => secret || !IsPrivate(name))
-            .Concat(names.Where(name => IsPrivate(name) == secret).Order(StringComparer.OrdinalIgnoreCase))
+            .Concat(names.Where(name => !EnvironmentWorkspace.IsLegacyAllureLock(name) && IsPrivate(name) == secret).Order(StringComparer.OrdinalIgnoreCase))
             .Distinct(StringComparer.OrdinalIgnoreCase);
     }
 
     private static string? AllureVariable(string key) => key switch
     {
         "report.publish.allure.service_url" => "ALLURE_SERVICE_URL",
-        "report.publish.allure.project_id" => AllureProjectId,
-        "report.publish.allure.locks.root" => AllureLockRoot,
         _ => null
     };
 
     private string? ConfiguredValue(string name) => environment?.ReadValue(name) ?? Environment.GetEnvironmentVariable(name);
 
-    private string? SuggestedValue(StageField field) => field.Variable switch
-    {
-        AllureProjectId when string.IsNullOrWhiteSpace(ConfiguredValue(AllureProjectId)) => branchAllureProjectId.Value,
-        AllureLockRoot when environment is not null && string.IsNullOrWhiteSpace(ConfiguredValue(AllureLockRoot)) &&
-            Fields.Any(f => f.Key == AllureLockModeKey && f.Text == "local") => LocalAllureLockRoot,
-        _ => null
-    };
-
-    private string? SuggestedAllureProjectId()
-    {
-        try { return environment?.AllureProjectIdFromBranch(); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
-    }
-
-    internal bool ShowsSuggestedValue(StageField field) => field.Variable is { } name
-        ? !IsPrivate(name) && !pending.ContainsKey(name) && SuggestedValue(field) is not null
-        : field.IsSuggested;
+    internal bool ShowsSuggestedValue(StageField field) => field.Variable is null && field.IsSuggested;
 
     internal string Value(StageField field)
     {
         if (field.Variable is not { } name) return field.Input == StageInput.Secret ? "" : field.Text;
         if (field.Input != StageInput.Secret && IsPrivate(name)) return "";
-        return pending.GetValueOrDefault(name) ?? SuggestedValue(field) ?? ConfiguredValue(name) ?? "";
+        return pending.GetValueOrDefault(name) ?? ConfiguredValue(name) ?? "";
     }
 
     internal void EditVariable(StageField field, string value)
     {
         var name = field.Variable ?? throw new InvalidOperationException("Сначала выберите переменную.");
-        if (value == (ConfiguredValue(name) ?? "") && SuggestedValue(field) is null) pending.Remove(name);
+        if (value == (ConfiguredValue(name) ?? "")) pending.Remove(name);
         else pending[name] = value;
     }
 
@@ -371,10 +335,6 @@ internal sealed class StageSettingsDraft
                 if (variables.Count == 0) return;
             }
         }
-        foreach (var field in Fields)
-            if ((field.Variable == AllureLockRoot || field.Variable == AllureProjectId && field.IsSuggested) &&
-                !IsPrivate(field.Variable) && SuggestedValue(field) is { } suggestion)
-                variables.TryAdd(field.Variable, suggestion);
         if (Fields[0].Input == StageInput.VariableFile && string.IsNullOrWhiteSpace(Fields[0].Text))
             foreach (var option in Fields.Skip(1)) option.Reset();
         if (!Fields.Any(f => f.Changed) && variables.Count == 0) return;
@@ -414,6 +374,8 @@ internal sealed class StageSettingsDraft
                     IsPrivate(name) ? EnvValueKind.SecretReference : EnvValueKind.Value, value);
             }
         }
+        if (newAllureSettings && !keepAllureIncomplete && edits.Count > 0)
+            copy.SetStageValue(copy.ConfigurationPath, ["report", "publish", "allure", "project_id"], "${ALLURE_PROJECT_ID}");
         var changes = copy.Documents.Where(d => d.Draft != originals[d.Path]).ToArray();
         foreach (var change in changes)
             if (!change.IsSyntaxValid || documents.Get(change.Path).IsReadOnly)

@@ -204,9 +204,13 @@ impl CiContext {
     }
 
     pub fn ref_slug(&self) -> String {
+        Self::slug_for_ref(&self.ref_name)
+    }
+
+    pub(crate) fn slug_for_ref(name: &str) -> String {
         let mut slug = String::new();
         let mut separator = false;
-        for character in self.ref_name.chars() {
+        for character in name.chars() {
             if character.is_ascii_alphanumeric() {
                 if separator && !slug.is_empty() {
                     slug.push('-');
@@ -224,7 +228,7 @@ impl CiContext {
             use sha2::{Digest, Sha256};
             format!(
                 "ref-{}",
-                &format!("{:x}", Sha256::digest(self.ref_name.as_bytes()))[..12]
+                &format!("{:x}", Sha256::digest(name.as_bytes()))[..12]
             )
         } else {
             slug

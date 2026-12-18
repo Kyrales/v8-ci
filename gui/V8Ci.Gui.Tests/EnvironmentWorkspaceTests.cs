@@ -39,12 +39,12 @@ public sealed class EnvironmentWorkspaceTests
     }
 
     [Fact]
-    public async Task SnapshotDoesNotCreateAllureLockDirectoryBeforeExplicitPreparation()
+    public async Task SnapshotDoesNotInjectLegacyAllurePathOrEditEnvironment()
     {
         var root = Path.Combine(Path.GetTempPath(), "v8-ci-auto-allure-lock-" + Guid.NewGuid()); Directory.CreateDirectory(root);
         try
         {
-            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\nreport:\n  publish:\n    allure:\n      locks: {root: ${ALLURE_LOCK_ROOT}}\npipelines: {}\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\nreport:\n  publish:\n    allure:\n      locks: {root: '${ALLURE_LOCK_ROOT}'}\npipelines: {}\n");
             await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "workPath: work\n");
             var envPath = Path.Combine(root, ".env"); await File.WriteAllTextAsync(envPath, "# unchanged\n");
             var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
@@ -54,44 +54,6 @@ public sealed class EnvironmentWorkspaceTests
             Assert.False(Directory.Exists(Path.Combine(root, ".v8-ci")));
             Assert.Equal("# unchanged\n", await File.ReadAllTextAsync(envPath));
             Assert.False(documents.IsDirty);
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
-    [Fact]
-    public async Task ExplicitPreparationCreatesLocalAllureLockDirectoryWithoutEditingEnvironment()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "v8-ci-prepare-allure-lock-" + Guid.NewGuid()); Directory.CreateDirectory(root);
-        try
-        {
-            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\nreport:\n  publish:\n    allure:\n      locks: {mode: local, root: ${ALLURE_LOCK_ROOT}}\npipelines: {}\n");
-            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "workPath: work\n");
-            var envPath = Path.Combine(root, ".env"); await File.WriteAllTextAsync(envPath, "# unchanged\n");
-            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
-            var workspace = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "storage"), CancellationToken.None);
-            var message = workspace.PrepareLocalAllureLockRoot();
-            var snapshot = await workspace.CreateSnapshotAsync(new Dictionary<string, string>());
-            Assert.Contains("Подготовлен", message);
-            Assert.Equal(Path.Combine(root, ".v8-ci", "locks"), snapshot["ALLURE_LOCK_ROOT"]);
-            Assert.Equal("# unchanged\n", await File.ReadAllTextAsync(envPath));
-            Assert.False(documents.IsDirty);
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
-    [Fact]
-    public async Task SharedAllureLocksRequireExplicitSharedRoot()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "v8-ci-shared-allure-lock-" + Guid.NewGuid()); Directory.CreateDirectory(root);
-        try
-        {
-            await File.WriteAllTextAsync(Path.Combine(root, "v8ci.yaml"), "version: 2\nreport:\n  publish:\n    allure:\n      locks: {mode: shared, root: ${ALLURE_LOCK_ROOT}}\npipelines: {}\n");
-            await File.WriteAllTextAsync(Path.Combine(root, "v8project.yaml"), "workPath: work\n");
-            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
-            var workspace = await EnvironmentWorkspace.LoadAsync(documents, Path.Combine(root, "storage"), CancellationToken.None);
-            var error = Assert.Throws<InvalidOperationException>(() => workspace.PrepareLocalAllureLockRoot());
-            Assert.Contains("общий ALLURE_LOCK_ROOT", error.Message);
-            Assert.False(Directory.Exists(Path.Combine(root, ".v8-ci")));
         }
         finally { Directory.Delete(root, true); }
     }

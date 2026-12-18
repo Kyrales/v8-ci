@@ -139,7 +139,7 @@ internal sealed partial class ProjectCopy
     {
         if(text.StartsWith('/')||text.StartsWith('\\')||text.StartsWith('$'))
         {
-            Issue("host-path",request.TargetConfigurationPath,allureLockVariableName??"ALLURE_LOCK_ROOT","Путь другого исполнителя сохранён; проверить доступность на выбранном хосте.");
+            Issue("host-path",request.TargetConfigurationPath,allureLockVariableName??"report.publish.allure.locks.root","Путь другого исполнителя сохранён; проверить доступность на выбранном хосте.");
             return text;
         }
         return Path.IsPathFullyQualified(text)?text:Path.GetFullPath(text,Path.GetDirectoryName(config)!);

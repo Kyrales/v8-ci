@@ -496,6 +496,7 @@ public sealed partial class ConfigurationFormView : UserControl
     {
         if (form.Format is "runner" or "runner-local" && keys.SequenceEqual(new[] { "tools", "client_mcp", "extension" }) &&
             name is "source" or "artifact" && ExtensionMode(value) is { } mode && name != mode && value[name] is null) return false;
+        if (form.Format == "orchestrator" && keys is ["report", "publish", "allure"] && name is "project_id" or "locks") return false;
         if (form.Format != "orchestrator" || value.ContainsKey(name)) return true;
         var kind = value["type"] is JsonValue scalar && scalar.TryGetValue<string>(out var selected) ? selected : null;
         if (keys[^1] == "executor" && kind == "local" && name is "image" or "extra_hosts" or "mounts") return false;

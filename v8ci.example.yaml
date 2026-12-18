@@ -49,12 +49,9 @@ report:
   publish:
     allure:
       service_url: https://allure.example.invalid/api
-      project_id: example
+      project_id: ${ALLURE_PROJECT_ID}
       publish_mode: disabled
       request_timeout: 30s
-      locks:
-        mode: local
-        root: build/locks/allure
 
 release:
   publish:

@@ -60,7 +60,7 @@ internal sealed partial class ServerDirectRun
             var nested = ((config["report"] as JsonObject)?["publish"] as JsonObject)?["allure"];
             if ((nested ?? config["allure"]) is not JsonObject allure || allure["publish_mode"]?.ToString() != "live" ||
                 allure["locks"] is null) return null;
-            if (allure["locks"] is JsonObject { } locks && locks["mode"]?.ToString() == "local") return null;
+            if (allure["locks"] is JsonObject { } locks && (locks["mode"]?.ToString() == "local" || locks["root"]?.ToString() == "${ALLURE_LOCK_ROOT}")) return null;
             var scope = new JsonObject { ["allure"] = new JsonObject { ["locks"] = allure["locks"]!.DeepClone() } };
             return CollectAndValidateLockRequests(scope, AppContext.BaseDirectory, new Dictionary<string, string>(),
                 allowDeferredServerEnv: true).SharedRequests.Single();
