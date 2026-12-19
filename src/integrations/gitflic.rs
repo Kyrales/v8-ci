@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use uuid::Uuid;
 
 pub struct GitFlicPublisher {
     client: BoundedHttpClient,
@@ -187,6 +188,7 @@ impl GitFlicPublisher {
         else {
             return Ok(BTreeSet::new());
         };
+        let mut names = BTreeSet::new();
         let mut present = BTreeSet::new();
         for file in files {
             let name = file["name"]
@@ -200,13 +202,13 @@ impl GitFlicPublisher {
                 .ok_or(IntegrationError::InvalidResponse(
                     "GitFlic package contains unexpected files",
                 ))?;
-            if !present.insert(name.to_owned()) {
+            if !names.insert(name.to_owned()) {
                 return Err(IntegrationError::InvalidResponse(
                     "duplicate GitFlic package file",
                 ));
             }
             let auth = format!("token {}", self.registry_token);
-            if !self
+            if self
                 .registry_client
                 .matches_package_file(
                     &self.package_path(version, name),
@@ -217,9 +219,7 @@ impl GitFlicPublisher {
                 )
                 .await?
             {
-                return Err(IntegrationError::InvalidResponse(
-                    "GitFlic package file SHA-256 conflict",
-                ));
+                present.insert(name.to_owned());
             }
         }
         Ok(present)
@@ -235,7 +235,12 @@ impl GitFlicPublisher {
         deadline: Instant,
     ) -> Result<bool, IntegrationError> {
         let mut uploaded = false;
-        for file in &request.files {
+        let mut recheck = false;
+        let (checksums, artifacts): (Vec<_>, Vec<_>) = request
+            .files
+            .iter()
+            .partition(|file| file.metadata.relative_path.ends_with(".sha256"));
+        for file in artifacts.into_iter().chain(checksums) {
             let name = file.basename()?;
             if present.contains(name) {
                 continue;
@@ -258,26 +263,109 @@ impl GitFlicPublisher {
                         .verify_package_files(version, manifest, cancellation.clone(), deadline)
                         .await?;
                     if !present.contains(name) {
-                        return Err(IntegrationError::InvalidResponse(
-                            "GitFlic package upload could not be reconciled",
-                        ));
+                        if matches!(upload, Ok((StatusCode::CONFLICT, _))) {
+                            recheck = true;
+                            uploaded |= self
+                                .replace_conflicting_file(
+                                    version,
+                                    name,
+                                    file.bytes.clone(),
+                                    &manifest.files[name],
+                                    cancellation.clone(),
+                                    deadline,
+                                )
+                                .await?;
+                        } else {
+                            return Err(IntegrationError::GitFlicPackageFileMismatch(
+                                name.to_owned(),
+                            ));
+                        }
                     }
                 }
                 Ok((status, _)) => return Err(IntegrationError::Remote(status)),
                 Err(error) => return Err(error),
             }
         }
-        if uploaded {
+        if uploaded || recheck {
             present = self
                 .verify_package_files(version, manifest, cancellation, deadline)
                 .await?;
         }
-        if present.len() != manifest.files.len() {
-            return Err(IntegrationError::InvalidResponse(
-                "GitFlic release package is incomplete",
-            ));
+        if let Some(name) = manifest.files.keys().find(|name| !present.contains(*name)) {
+            return Err(IntegrationError::GitFlicPackageFileMismatch(name.clone()));
         }
         Ok(uploaded)
+    }
+
+    async fn replace_conflicting_file(
+        &self,
+        version: &str,
+        name: &str,
+        bytes: Vec<u8>,
+        expected: &super::PackageFile,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<bool, IntegrationError> {
+        let (path, files) = self
+            .read_package_version(version, cancellation.clone(), deadline)
+            .await?
+            .ok_or_else(|| IntegrationError::GitFlicPackageFileMismatch(name.to_owned()))?;
+        if let Some(file) = files
+            .iter()
+            .find(|file| file["name"].as_str() == Some(name))
+        {
+            let id = file["id"]
+                .as_str()
+                .filter(|id| Uuid::parse_str(id).is_ok())
+                .ok_or(IntegrationError::InvalidResponse(
+                    "invalid GitFlic package file ID",
+                ))?;
+            let auth = format!("token {}", self.registry_token);
+            if self
+                .registry_client
+                .matches_package_file(
+                    &self.package_path(version, name),
+                    (reqwest::header::AUTHORIZATION, &auth),
+                    expected,
+                    &cancellation,
+                    deadline,
+                )
+                .await?
+            {
+                return Ok(false);
+            }
+            let (status, _) = self
+                .client
+                .request(
+                    Method::POST,
+                    &format!("{path}/{}/delete", encode(id)),
+                    None,
+                    Some(&self.token),
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            if !status.is_success() && status != StatusCode::NOT_FOUND {
+                return Err(IntegrationError::Remote(status));
+            }
+        }
+        let upload = self
+            .registry_client
+            .request_raw_authenticated(
+                Method::PUT,
+                &self.package_path(version, name),
+                bytes,
+                &self.registry_token,
+                cancellation,
+                deadline,
+            )
+            .await;
+        match upload {
+            Ok((status, _)) if status.is_success() => Ok(true),
+            Ok((StatusCode::CONFLICT, _)) | Err(IntegrationError::Http) => Ok(false),
+            Ok((status, _)) => Err(IntegrationError::Remote(status)),
+            Err(error) => Err(error),
+        }
     }
 
     async fn get_tag(
@@ -392,6 +480,19 @@ impl GitFlicPublisher {
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<Option<RemoteRelease>, IntegrationError> {
+        let release = self.find_release(identity, cancellation, deadline).await?;
+        if let Some(release) = &release {
+            validate_release_manifest(release, description)?;
+        }
+        Ok(release)
+    }
+
+    async fn find_release(
+        &self,
+        identity: &ReleaseIdentity,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<Option<RemoteRelease>, IntegrationError> {
         let release = self
             .list_releases(cancellation, deadline)
             .await?
@@ -401,8 +502,48 @@ impl GitFlicPublisher {
             return Ok(None);
         };
         validate_release_identity(&release, identity)?;
-        validate_release_manifest(&release, description)?;
         Ok(Some(release))
+    }
+
+    async fn refresh_release_manifest(
+        &self,
+        release: RemoteRelease,
+        identity: &ReleaseIdentity,
+        description: &str,
+        cancellation: CancellationToken,
+        deadline: Instant,
+    ) -> Result<RemoteRelease, IntegrationError> {
+        let title = release
+            .title
+            .as_deref()
+            .ok_or_else(release_manifest_conflict)?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "title": title,
+            "description": description,
+            "tagName": identity.tag,
+            "preRelease": identity.pre_release,
+        }))?;
+        let (status, body) = self
+            .client
+            .request_json_authenticated(
+                Method::PUT,
+                &format!("{}release/{}", self.project_path(), encode(&release.id)),
+                body,
+                &self.token,
+                cancellation,
+                deadline,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(IntegrationError::Remote(status));
+        }
+        let updated: RemoteRelease = serde_json::from_slice(&body)?;
+        if updated.id != release.id {
+            return Err(release_manifest_conflict());
+        }
+        validate_release_identity(&updated, identity)?;
+        validate_release_manifest(&updated, description)?;
+        Ok(updated)
     }
 
     async fn list_tags(
@@ -993,8 +1134,13 @@ impl ReleasePublisher for GitFlicPublisher {
             validate_tag_identity(tag, &identity)?;
         }
         let existing_release = self
-            .reconcile_release(&identity, &description, cancellation.clone(), deadline)
+            .find_release(&identity, cancellation.clone(), deadline)
             .await?;
+        let refreshed_description = existing_release
+            .as_ref()
+            .map(|release| refreshed_artifact_description(release, &description))
+            .transpose()?
+            .flatten();
         if existing_tag.is_none() && existing_release.is_some() {
             return Err(IntegrationError::InvalidResponse(
                 "GitFlic release has no matching tag",
@@ -1068,9 +1214,19 @@ impl ReleasePublisher for GitFlicPublisher {
                 deadline,
             )
             .await?;
-        let release = match existing_release {
-            Some(release) => release,
-            None => {
+        let release = match (existing_release, refreshed_description) {
+            (Some(release), Some(description)) => {
+                self.refresh_release_manifest(
+                    release,
+                    &identity,
+                    &description,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?
+            }
+            (Some(release), None) => release,
+            (None, _) => {
                 let body = serde_json::to_vec(&CreateRelease {
                     title: &request.title,
                     description: &description,
@@ -1452,6 +1608,7 @@ fn parse_tag_page(body: &[u8]) -> Result<RemoteTagPage, IntegrationError> {
 #[serde(rename_all = "camelCase")]
 struct RemoteRelease {
     id: String,
+    title: Option<String>,
     tag_name: String,
     commit_id: String,
     pre_release: bool,
@@ -1551,6 +1708,40 @@ fn validate_release_manifest(
     } else {
         Err(release_manifest_conflict())
     }
+}
+
+fn refreshed_artifact_description(
+    release: &RemoteRelease,
+    description: &str,
+) -> Result<Option<String>, IntegrationError> {
+    if validate_release_manifest(release, description).is_ok() {
+        return Ok(None);
+    }
+    let actual = release
+        .description
+        .as_deref()
+        .ok_or_else(release_manifest_conflict)?;
+    let (Some((old_hash, old_links)), Some((new_hash, new_links))) = (
+        managed_artifact_section(actual)?,
+        managed_artifact_section(description)?,
+    ) else {
+        return Err(release_manifest_conflict());
+    };
+    if old_links != new_links
+        || !release
+            .attachment_files
+            .as_deref()
+            .is_some_and(<[RemoteAttachment]>::is_empty)
+        || release.title.is_none()
+        || Uuid::parse_str(&release.id).is_err()
+    {
+        return Err(release_manifest_conflict());
+    }
+    Ok(Some(actual.replacen(
+        &format!("{MANAGED_ARTIFACTS_START} {old_hash} -->"),
+        &format!("{MANAGED_ARTIFACTS_START} {new_hash} -->"),
+        1,
+    )))
 }
 
 fn release_manifest_conflict() -> IntegrationError {

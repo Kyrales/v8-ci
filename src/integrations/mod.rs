@@ -758,6 +758,8 @@ pub enum IntegrationError {
     Remote(StatusCode),
     #[error("remote service returned an invalid response: {0}")]
     InvalidResponse(&'static str),
+    #[error("GitFlic package file is missing or differs in size or SHA-256: {0}")]
+    GitFlicPackageFileMismatch(String),
     #[error("publication I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("HTTP request failed (details redacted)")]
