@@ -78,6 +78,29 @@ $staging = Join-Path ([IO.Path]::GetTempPath()) ("v8-ci-package-" + [guid]::NewG
 try {
     New-Item -ItemType Directory -Path $staging | Out-Null
     Copy-Item (Join-Path $repo 'README.md'), (Join-Path $repo 'CHANGELOG.md'), (Join-Path $repo 'assets'), $windowsDir, $linuxDir -Destination $staging -Recurse
+    # Only public guides and their examples. Local plans, credentials and generated files stay out.
+    $documentation = @(
+        'v8ci.example.yaml'
+        'docs/getting-started.md', 'docs/windows-gui.md', 'docs/gui-history-cleanup.md'
+        'docs/configuration.md', 'docs/operations.md', 'docs/security.md'
+        'docs/gui-docker-recipes.md', 'docs/registry2-gui-workflow.md', 'docs/allure-docker.md'
+        'skills/v8-ci-setup/SKILL.md', 'skills/v8-ci-setup/agents/openai.yaml'
+        'skills/v8-ci-deploy/SKILL.md', 'skills/v8-ci-deploy/agents/openai.yaml'
+        'skills/v8-ci-diagnose/SKILL.md', 'skills/v8-ci-diagnose/agents/openai.yaml'
+        'docs/development.md', 'docs/architecture.md'
+        'docs/development/gui-cli-protocol.md', 'docs/development/syntax-runner-contract.md'
+        'examples/allure/compose.yaml', 'examples/allure/.env.example'
+        'examples/syntax-needs/README.md', 'examples/syntax-needs/syntax-check-exception-file.txt'
+        'examples/syntax-needs/v8ci-parallel.yaml', 'examples/syntax-needs/v8ci-sequential.yaml'
+        'tools/ci/README.md', 'tools/ci/publication-isolation.md'
+        'tools/docker/compose.v8-ci.yml', 'tools/docker/Dockerfile.runner', 'tools/docker/.env.example'
+        'tools/docker/v8-ci-state-retention.service', 'tools/docker/v8-ci-state-retention.timer'
+    )
+    foreach ($relativePath in $documentation) {
+        $destination = Join-Path $staging $relativePath
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $destination)) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repo $relativePath) -Destination $destination -ErrorAction Stop
+    }
     $archiveVersion = $Version -replace '[^0-9A-Za-z]+', '_'
     $archive = Join-Path $releaseRoot ("v8_ci_v{0}.zip" -f $archiveVersion)
     if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }

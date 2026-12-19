@@ -88,7 +88,7 @@ flowchart TD
 - `steps` — реализации prepare/test/make/exec/publish поверх портов;
 - `infobase` — файловый и серверный жизненный цикл баз;
 - `run_store` — каталог запуска, lease, журнал, артефакты, очистка и reconciliation;
-- `integrations` — Allure Docker Service, GitFlic и Telegram;
+- `integrations` — Allure Docker Service, GitLab, GitFlic и Telegram;
 - `metrics` — безопасные метрики и диагностические агрегаты.
 
 Внутреннее ядро не должно зависеть от CLI. Планировщик не выполняет I/O, scheduler
@@ -130,7 +130,7 @@ sequenceDiagram
     participant I as Integration/HTTP
     C->>S: create (с reconciliation старых run)
     C->>P: compose executor/provider/services
-    C->>Q: run_serial(plan, StoreStepExecutor)
+    C->>Q: Выполнить план с учётом зависимостей
     Q->>S: write plan
     loop готовые узлы
         Q->>S: Pending → Ready → Running
@@ -145,11 +145,9 @@ sequenceDiagram
     C->>S: results, cleanup, finish(exit)
 ```
 
-Публичный `run` создаёт `ExecutorContext`, выполняет runtime validation, строит план
-и передаёт его вместе с `PipelineStepExecutor` в `Scheduler::run_serial`.
-`PipelineStepExecutor` — stateful composition service: он хранит prepared и
-materialized базы, номера попыток, тестовые артефакты и построенный `.cf`, а каждый
-узел диспетчеризует в реальную реализацию шага:
+Команда `run` проверяет окружение и строит план. В графовом режиме независимые
+проверки выполняются параллельно. Для последовательного плана шаги выполняются
+по очереди. Исполнитель сохраняет сведения о базах, попытках и артефактах.
 
 - `v8.prepare` выбирает `FileInfobaseProvider` для file-профиля либо
   `ServerProvider` для server-профиля, затем запускает `PrepareStep`; build проходит
@@ -158,13 +156,10 @@ materialized базы, номера попыток, тестовые артеф�
 - `v8.test.yaxunit` и `v8.test.va` материализуют назначенную базу и выполняются
   `TestStepExecutor`/`RunnerClient` с effective config и сохранением артефактов;
 - произвольный `exec` проходит через confined `ExecStep`;
-- `v8.make.cf` выбирает Designer builder для Designer sources и `ibcmd` для EDT,
-  capability-relative выделяет file-базу в `steps/v8-make-cf/infobase`, инициализирует
-  её через typed Designer operation, строит через неё effective config и сохраняет
-  проверенный CF artifact;
-- `report.publish`, `release.publish` и `notify.send` создают соответственно
-  `AllurePublisher`, `GitFlicPublisher` и `TelegramNotifier` и вызывают
-  `PublishStep` в разрешённом режиме.
+- `v8.syntax` проверяет подготовленную базу, `sonar.scan` анализирует исходники;
+- `v8.make.cf` и `v8.make.cfe` собирают конфигурацию и расширения;
+- `report.publish` отправляет результаты в Allure, `release.publish` публикует
+  релиз в GitLab или GitFlic, `notify.send` отправляет уведомление в Telegram.
 
 Назначение file-базы для `v8.make.cf` принадлежит конкретному run root. `RunStore`
 сначала проверяет всю цепочку на symlink/reparse, сохраняет ownership, затем через
@@ -261,14 +256,14 @@ Scheduler владеет автоматом:
 задаче дочерний token, а при отмене гасит и дожидается весь активный набор. Этот API
 остаётся доступным для независимых, не владеющих общим mutable state исполнителей.
 
-Публичный CLI использует `Scheduler::run_serial` и `StoreStepExecutor`. Такой
-executor получает `&mut RunStore` и сам является изменяемым: prepare должен передать
-prepared lease тестам, тесты накапливают attempts/materialized bases и report
-artifacts, а make передаёт CF в release. Последовательный запуск делает ownership и
-порядок атомарной регистрации этих ресурсов однозначными без внутреннего mutex или
-копирования state. Это осознанный composition boundary, а не ограничение DAG:
-readiness, dependency semantics, terminal fan-in, start order и классификация исхода
-в обоих режимах общие.
+Для графового плана CLI использует `Scheduler::run_graph`. Зависимости `needs`
+определяют, когда узел готов к запуску. Независимые проверки занимают до
+`scheduling.max_parallel` слотов. Синтаксис, YAxUnit и группы Vanessa используют
+раздельные базы. SonarQube может анализировать исходники во время подготовки
+базы. Отчёт Allure ждёт завершения всех групп Vanessa.
+
+Для последовательных планов CLI использует `Scheduler::run_serial`.
+В обоих режимах результаты попыток и состояние ресурсов сохраняются в `RunStore`.
 
 Retry теста происходит только после `quiesce_before_retry`, то есть после
 подтверждения, что предыдущая попытка перестала владеть процессами/ресурсами. В
@@ -466,7 +461,7 @@ exit из-за cleanup классифицируется как infrastructure.
 
 - Allure собирает только безопасные уникальные файлы результатов, сериализует публикацию
   project-lock-ом и до освобождения lock экспортирует соответствующий emailable HTML;
-- GitFlic проверяет путь, размер и SHA-256 `.cf`, создаёт/reconciles release и upload;
+- GitLab и GitFlic публикуют файлы CF и CFE с контрольными суммами SHA-256;
 - Telegram отправляет best-effort уведомление и ограниченный архив диагностики.
 - Scheduler до выполнения регистрирует в `run.json` корневой `.log` для каждого узла
   плана. Явный `StageLogHandle` проходит до subprocess boundary; полный stdout/stderr

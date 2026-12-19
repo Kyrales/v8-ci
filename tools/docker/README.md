@@ -1,6 +1,6 @@
 # Общий стек CI
 
-Для нового хоста см. [инструкцию развёртывания контура](../../docs/ai-ci-contour-setup.md).
+Для нового хоста см. [навык развёртывания v8-ci](../../skills/v8-ci-deploy/SKILL.md).
 
 `compose.v8-ci.yml` объединяет GitLab Runner и необязательный Docker Registry.
 Проектный Allure разворачивается отдельно. Публикация в registry не требуется,

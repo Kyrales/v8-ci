@@ -1,0 +1,4 @@
+interface:
+  display_name: "v8-ci · Развёртывание CI"
+  short_description: "Сервер Linux, Docker, GitLab Runner и отчёты Allure"
+  default_prompt: "Используй $v8-ci-deploy для проверки готовности сервера к развёртыванию v8-ci без изменения инфраструктуры."

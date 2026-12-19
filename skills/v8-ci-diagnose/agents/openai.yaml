@@ -1,0 +1,4 @@
+interface:
+  display_name: "v8-ci · Диагностика"
+  short_description: "Разбор ошибок GUI, сборок, тестов и отчётов v8-ci"
+  default_prompt: "Используй $v8-ci-diagnose, чтобы найти причину сбоя v8-ci по журналам без повторного запуска и изменений."

@@ -1,88 +1,68 @@
-# Начало работы
+# Первый запуск v8-ci
 
-## Требования
+Для Windows распакуйте `v8-ci.exe` и `v8-ci_gui.exe` в один каталог.
+Если предпочитаете графический интерфейс, откройте [руководство по GUI](windows-gui.md).
+Ниже приведён пример для CLI из комплекта 0.2.1.
 
-- Rust 1.85 или новее и Cargo — для сборки из исходников.
-- `v8-runner` версии `0.11.2` или `0.11.3` — для `run`.
-- Docker CLI — только для профиля `docker`.
-- Платформа 1С и лицензии — только для реальной проверки, не для `validate` и `plan`.
+## Что понадобится
 
-Host-инструменты ищутся в `PATH` и перед запуском преобразуются в канонические абсолютные
-пути. Явный путь к runner можно задать через `V8_CI_RUNNER`, к Docker CLI — через
-`V8_CI_DOCKER`; для server/release доступны `V8_CI_RAC`, `V8_CI_DESIGNER` и
-`V8_CI_IBCMD`. Относительный путь с каталогами не принимается: используйте имя из `PATH`
-или абсолютный путь.
+- Проект 1С с настроенным `v8project.yaml` для v8-runner.
+- Копия файловой базы `1Cv8.1CD` или выгрузка `.dt`.
+- Для локального запуска — платформа 1С и v8-runner.
+  Рекомендуется совместимая стабильная сборка  `v8-runner` от `0.19.14`.
+- Для [профиля Docker](gui-docker-recipes.md) инструменты 1С и runner нужны внутри образа.
 
-## Сборка
+## Проверка синтаксиса на файловой базе
 
-```powershell
-cargo build --locked --release
-.\target\release\v8-ci.exe --help
-```
-
-В Linux бинарный файл называется `target/release/v8-ci`. Готовый архив проверяйте по соседнему
-файлу SHA-256 до распаковки.
-
-Workflow `.github/workflows/portable.yml` вручную собирает на GitHub-hosted runners три
-переносимых artifact: Linux GNU, Linux musl и Windows MSVC. Каждый artifact содержит архив и
-соседний `.sha256`; job обязательно распаковывает архив и выполняет `v8-ci --help` до загрузки.
-
-## Первый файловый запуск
-
-1. Скопируйте `v8ci.example.yaml` в `v8ci.yaml`.
-2. Оставьте профиль `file` и задайте существующий `.1CD` или `.dt` через
-   `V8_CI_FILE_SEED`. Пример также содержит GitFlic в `dry-run`, поэтому ему нужен формальный
-   `V8_CI_GITFLIC_TOKEN`; удалите неиспользуемый блок `gitflic` либо задайте переменную.
-3. Создайте политику хоста вне репозитория:
+Создайте `v8ci.yaml` рядом с `v8project.yaml`. Если файл уже есть, добавьте
+нужные настройки в него, сохранив существующие профили и конвейеры.
 
 ```yaml
-allowed_env: [V8_CI_FILE_SEED, V8_CI_GITFLIC_TOKEN]
-mount_roots: []
-approved_shared_lock_roots: []
+version: 2
+default_profile: file
+default_pipeline: ci
+profiles:
+  file:
+    executor:
+      type: local
+    infobase:
+      type: file
+      seed: ${V8_CI_FILE_SEED}
+pipelines:
+  ci:
+    - v8.prepare
+    - v8.syntax
+    - v8.cleanup
 ```
 
-4. Выполните команды по порядку:
+Для примера нужна только одна переменная. Разрешите её в политике хоста
+вне репозитория, например в `C:\ci\host-policy.yaml`.
+
+```yaml
+allowed_env: [V8_CI_FILE_SEED]
+```
+
+Запустите PowerShell в каталоге проекта. Подставьте свои пути и добавьте
+каталог с `v8-ci.exe` в `PATH` на время сеанса.
 
 ```powershell
+$env:PATH = "C:\tools\v8-ci;$env:PATH"
 $env:V8_CI_FILE_SEED = 'C:\ci-data\base.dt'
-$env:V8_CI_GITFLIC_TOKEN = 'dry-run-placeholder'
 $env:V8_CI_RUNNER = 'C:\tools\v8-runner.exe'
-.\target\release\v8-ci.exe --config v8ci.yaml --policy C:\ci\host-policy.yaml validate --profile file
-.\target\release\v8-ci.exe --config v8ci.yaml --policy C:\ci\host-policy.yaml plan ci --profile file
-.\target\release\v8-ci.exe --config v8ci.yaml --policy C:\ci\host-policy.yaml run ci --profile file
+$env:V8_CI_POLICY = 'C:\ci\host-policy.yaml'
+v8-ci plan ci
+v8-ci validate
+v8-ci run ci
 ```
 
-`validate` разбирает конфигурацию и выполняет runtime-probe runner (а для Docker — контейнера).
-`plan` выполняет только статическую проверку и печатает DAG в JSON: Docker, runner и HTTP он не
-запускает. `run` создаёт отдельный каталог, материализует seed через выбранный провайдер и
-вызывает внешний runner. Имя конвейера у `run` можно опустить при наличии `default_pipeline`;
-у `plan` оно обязательно.
+`plan` показывает зависимости без запуска 1С. `validate` проверяет окружение
+и доступность runner. После успешной проверки `run` подготовит базу,
+проверит синтаксис и выполнит очистку. [Результаты и журналы](operations.md)
+появятся в `build/v8-ci/<run-id>`.
 
-При публикации Release шаг `v8.make.cf` создаёт рядом CF и его checksum. Для ветки проекта
-`example-project` это `example-project_snap.cf` и
-`example-project_snap.cf.sha256`. Любой из version tags `1.1.5.1`, `1_1_5_1`,
-`v1.1.5.1`, `v1_1_5_1` создаёт `1_1_5_1.cf` и `1_1_5_1.cf.sha256`. Оба файла загружаются без
-CF ZIP в Generic Package Registry, а GitFlic Release содержит две download-ссылки и не содержит
-attachments.
-Для live-публикации задайте API access token в `token` (REST write-права и
-`REPOSITORY_WRITE`) и transport token в `registry_token` (`WRITE_REGISTRY`, `READ_REGISTRY`).
-
-Во время `run` модуль `composition.rs` связывает выбранные настройки с реальными сервисами:
-файловым или серверным провайдером базы, local/Docker executor, `PrepareStep`, `RunnerClient`,
-тестовыми и произвольными шагами, сборкой CF и publishers. Публичный CLI выполняет DAG
-последовательно, потому что шаги совместно меняют run store и состояние подготовленной базы.
-Это не ограничение общего scheduler: его независимый интерфейс умеет параллельно выполнять
-fake-нагрузки и покрыт отдельными тестами.
-
-`--keep-failed-infobase` сохраняет базу после неуспешного запуска. После успеха payload базы
-удаляется независимо от флага.
-
-Во время `run` live-прогресс печатается в `stderr` по московскому времени (UTC+03:00): запуск и завершение run, текущий шаг,
-попытки, повторы и heartbeat долгого шага раз в 60 секунд. Строки имеют вид
-`[2026-08-26T15:42:18.317+03:00] [v8-ci] [INFO] ...`; итоговый JSON с `run_id` и `exit`
-остаётся единственным выводом в `stdout`. После YAxUnit и Vanessa Automation progress содержит
-краткий итог `total`, `passed`, `failed`, `errors` и `skipped` из структурированного ответа
-`v8-runner`.
+В [расширенном примере](../v8ci.example.yaml) конвейер называется `ci-develop`.
+Он включает тесты, выпуск CF и интеграции. Перед запуском настройте их
+[переменные и права](configuration.md) или уберите ненужные шаги и блоки.
 
 ## Коды выхода
 
@@ -92,6 +72,4 @@ fake-нагрузки и покрыт отдельными тестами.
 | `1` | Подтверждённое падение тестов |
 | `2` | Ошибка команды или конфигурации |
 | `3` | Инфраструктурная ошибка |
-| `130` | Отмена Ctrl-C, Ctrl-Break или SIGTERM |
-
-Далее: [настройка YAML](configuration.md) и [диагностика](operations.md).
+| `130` | Отмена запуска |
