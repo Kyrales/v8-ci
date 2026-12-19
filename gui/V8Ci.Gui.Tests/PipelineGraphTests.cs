@@ -222,6 +222,41 @@ public sealed class PipelineGraphTests
     private static PlannedStage Stage(string id, int order, params string[] predecessors) =>
         new(id, order, id, "") { PredecessorIds = predecessors };
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AllureReceivesTheVanessaBlockConnectionWhenItCollectsAllGroups(bool expandedVa, bool partialReport)
+    {
+        const string firstGroup = "v8.test.va.1", secondGroup = "v8.test.va.2";
+        const string barrier = "v8.test.va.barrier", report = "report.publish", cleanup = "v8.cleanup";
+        var plan = new[] {
+            Stage("v8.syntax", 1),
+            Stage(firstGroup, 2) with { VaGroupIndex = 0 },
+            Stage(secondGroup, 3) with { VaGroupIndex = 1 },
+            Stage(barrier, 4, firstGroup, secondGroup) with { IsVaBarrier = true },
+            Stage(report, 5, partialReport ? ["v8.syntax", firstGroup] : ["v8.syntax", firstGroup, secondGroup]),
+            Stage(cleanup, 6, "v8.syntax", firstGroup, secondGroup, barrier, report),
+        };
+        var graph = PipelineGraphLayout.Build(plan, expandedVa);
+        var block = expandedVa ? barrier : "v8.test.va";
+        Assert.Contains(new PipelineGraphEdge("v8.syntax", report), graph.Edges);
+        Assert.Contains(new PipelineGraphEdge(report, cleanup), graph.Edges);
+        if (partialReport)
+        {
+            Assert.Contains(new PipelineGraphEdge(firstGroup, report), graph.Edges);
+            Assert.Contains(new PipelineGraphEdge(block, cleanup), graph.Edges);
+            Assert.DoesNotContain(new PipelineGraphEdge(block, report), graph.Edges);
+        }
+        else
+        {
+            Assert.Contains(new PipelineGraphEdge(block, report), graph.Edges);
+            Assert.DoesNotContain(new PipelineGraphEdge(block, cleanup), graph.Edges);
+            Assert.DoesNotContain(new PipelineGraphEdge(firstGroup, report), graph.Edges);
+            Assert.DoesNotContain(new PipelineGraphEdge(secondGroup, report), graph.Edges);
+        }
+    }
+
     private static PlannedStage[] SyntaxAlongsideSequentialVaPlan() => [
         Stage("v8.prepare", 0),
         Stage("v8.syntax", 1, "v8.prepare"),
@@ -393,11 +428,16 @@ public sealed class PipelineGraphTests
     {
         Sta.Run(() => {
             const string barrier = "v8.test.va.barrier.vanessa-1";
+            var stages = new ObservableCollection<StageNode> {
+                new("vanessa-1", null, "VA", "infra-failed", 1, 100),
+                new("vanessa-2", null, "VA", "running", 1, null),
+                new(barrier, null, "Завершение", "waiting", 0, null)
+            };
             var view = new PipelineGraphView {
                 Plan = [Stage("vanessa-1", 0) with { VaGroupIndex = 0 },
-                    Stage(barrier, 1, "vanessa-1") with { IsVaBarrier = true }],
-                Stages = [new("vanessa-1", null, "VA", "infra-failed", 1, 100),
-                    new(barrier, null, "Завершение", "skipped", 0, null)],
+                    Stage("vanessa-2", 1) with { VaGroupIndex = 1 },
+                    Stage(barrier, 2, "vanessa-1", "vanessa-2") with { IsVaBarrier = true }],
+                Stages = stages,
                 Width = 700, Height = 300
             };
             string? opened = null;
@@ -406,6 +446,13 @@ public sealed class PipelineGraphTests
             Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "toggle-va"))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             view.UpdateLayout();
+            var completion = Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, barrier));
+            Assert.Contains("Ожидает", System.Windows.Automation.AutomationProperties.GetName(completion));
+            Assert.Single(Descendants(view).OfType<Button>(), button =>
+                button.Content is TextBlock text && text.Text == "Ошибка инфраструктуры");
+
+            stages[1] = new("vanessa-2", null, "VA", "succeeded", 1, 200);
+            stages[2] = new(barrier, null, "Завершение", "skipped", 0, null);
             var links = Descendants(view).OfType<Button>().Where(button =>
                 button.Content is TextBlock text && text.Text == "Ошибка инфраструктуры").ToArray();
             Assert.Equal(2, links.Length);
