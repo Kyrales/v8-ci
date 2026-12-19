@@ -305,66 +305,156 @@ async fn gitflic_cfe_dry_run_includes_the_extension_and_checksum() {
 }
 
 #[tokio::test]
-async fn gitflic_cfe_release_reconciles_partial_upload_and_rejects_changed_bytes() {
+async fn gitflic_republication_reconciles_files_and_verifies_the_result() {
     use serde_json::json;
-    for conflict in [false, true] {
-        let request = cfe_only_release_request();
-        let basename = request.files[0]
+
+    const FILE_ID: &str = "11111111-2222-4333-8444-555555555555";
+    for scenario in [
+        "missing",
+        "changed",
+        "checksum",
+        "identical",
+        "conflict",
+        "concurrent_match",
+        "read_failure",
+        "verify_failure",
+        "existing_cfe",
+    ] {
+        let snapshot = scenario == "changed";
+        let (request, tag, version) = if snapshot {
+            (
+                direct_release_request(RefKind::Branch, "develop", "snapshot"),
+                "snapshot-0123456789ab",
+                "0.74565.6785451",
+            )
+        } else {
+            (cfe_only_release_request(), "v1.2.3.4", "1.2.3.4")
+        };
+        let filename = request.files[0]
             .metadata
             .relative_path
             .rsplit('/')
             .next()
-            .unwrap();
+            .unwrap()
+            .to_owned();
+        let basename = filename.as_str();
+        let checksum = format!("{basename}.sha256");
+        let complete = [basename, checksum.as_str()];
         let list = json!({
             "_embedded":{"simplePackageInfoModelList":[{"id":"package","name":"project","type":"generic"}]},
             "page":{"totalPages":1,"number":0,"totalElements":1},
         });
         let file_list = |names: &[&str]| {
             json!({
-                "version":"1.2.3.4",
-                "packageFiles": names.iter().map(|name| json!({"name":name})).collect::<Vec<_>>(),
-            })
+                "version":version,
+                "packageFiles": names.iter().map(|name| json!({"name":name, "id":FILE_ID})).collect::<Vec<_>>(),
+            }).to_string().into_bytes()
         };
+        let matching_file = request.files[0].bytes.clone();
+        let matching_checksum = request.files[1].bytes.clone();
+        let different_file = vec![b'x'; matching_file.len()];
+        let different_checksum = vec![b'x'; matching_checksum.len()];
+        let registry_list = list.to_string().into_bytes();
+        let release_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let existing_description = format!(
+            "Ручной текст\n\n<!-- v8-ci release artifacts v1: {} -->\n- [Колонтитулы.cfe](https://registry.gitflic.test/project/group/project/package/-/generic/project/1.2.3.4/{basename})\n- [Колонтитулы.cfe.sha256](https://registry.gitflic.test/project/group/project/package/-/generic/project/1.2.3.4/{checksum})\n<!-- end v8-ci release artifacts -->\nПримечание",
+            "a".repeat(64)
+        );
+        let existing_release = json!({
+            "id":release_id,"tagName":"v1.2.3.4","commitId":request.context.commit_sha,
+            "title":"Ручной заголовок","preRelease":false,"attachmentFiles":null,
+            "description":existing_description,
+        });
         let mut replies = vec![
             (
                 "200 OK",
-                json!({"name":"v1.2.3.4","commitId":request.context.commit_sha})
+                json!({"name":tag,"commitId":request.context.commit_sha})
                     .to_string()
                     .into_bytes(),
             ),
-            ("200 OK", b"[]".to_vec()),
-            ("200 OK", list.to_string().into_bytes()),
-            ("200 OK", file_list(&[basename]).to_string().into_bytes()),
             (
                 "200 OK",
-                if conflict {
-                    b"corrupted".to_vec()
+                if scenario == "existing_cfe" {
+                    json!([existing_release]).to_string().into_bytes()
                 } else {
-                    request.files[0].bytes.clone()
+                    b"[]".to_vec()
                 },
             ),
+            ("200 OK", registry_list.clone()),
         ];
-        if !conflict {
+        let expect_checksum_present =
+            matches!(scenario, "checksum" | "identical" | "concurrent_match");
+        let initial_names = if expect_checksum_present {
+            &complete[..]
+        } else {
+            &complete[..1]
+        };
+        replies.push(("200 OK", file_list(initial_names)));
+        replies.push(match scenario {
+            "read_failure" => ("503 Service Unavailable", Vec::new()),
+            "changed" | "conflict" | "verify_failure" | "existing_cfe" | "concurrent_match" => {
+                ("200 OK", different_file.clone())
+            }
+            _ => ("200 OK", matching_file.clone()),
+        });
+        if expect_checksum_present {
+            replies.push((
+                "200 OK",
+                if matches!(scenario, "identical" | "concurrent_match") {
+                    matching_checksum.clone()
+                } else {
+                    different_checksum
+                },
+            ));
+        }
+        if scenario == "conflict" {
             replies.extend([
-                ("200 OK", list.to_string().into_bytes()),
-                (
-                    "200 OK",
-                    file_list(&[basename, &format!("{basename}.sha256")])
-                        .to_string()
-                        .into_bytes(),
-                ),
-                ("200 OK", request.files[0].bytes.clone()),
-                ("200 OK", request.files[1].bytes.clone()),
-                (
-                    "200 OK",
-                    json!({
-                        "id":"release","tagName":"v1.2.3.4","commitId":request.context.commit_sha,
-                        "preRelease":false,"attachmentFiles":null,
-                    })
-                    .to_string()
-                    .into_bytes(),
-                ),
+                ("409 Conflict", Vec::new()),
+                ("200 OK", registry_list.clone()),
+                ("200 OK", file_list(&complete[..1])),
+                ("200 OK", different_file.clone()),
+                ("200 OK", registry_list.clone()),
+                ("200 OK", file_list(&complete[..1])),
+                ("200 OK", different_file.clone()),
+                ("200 OK", Vec::new()),
             ]);
+        }
+        if scenario == "concurrent_match" {
+            replies.extend([
+                ("409 Conflict", Vec::new()),
+                ("200 OK", registry_list.clone()),
+                ("200 OK", file_list(&complete)),
+                ("200 OK", different_file.clone()),
+                ("200 OK", matching_checksum.clone()),
+                ("200 OK", registry_list.clone()),
+                ("200 OK", file_list(&complete)),
+                ("200 OK", matching_file.clone()),
+            ]);
+        }
+        if !matches!(scenario, "identical" | "read_failure") {
+            replies.extend([
+                ("200 OK", registry_list),
+                ("200 OK", file_list(&complete)),
+                (
+                    "200 OK",
+                    if scenario == "verify_failure" {
+                        different_file
+                    } else {
+                        matching_file
+                    },
+                ),
+                ("200 OK", matching_checksum),
+            ]);
+        }
+        let failed = matches!(scenario, "read_failure" | "verify_failure");
+        if !failed {
+            replies.push((
+                "200 OK",
+                json!({"id":if scenario == "existing_cfe" { release_id } else { "release" },"tagName":tag,"commitId":request.context.commit_sha,
+                    "preRelease":snapshot,"attachmentFiles":null})
+                .to_string()
+                .into_bytes(),
+            ));
         }
         let (endpoint, trace, server) = scripted_gitflic_server(replies, false);
         let publisher = GitFlicPublisher::for_local_test(
@@ -382,39 +472,75 @@ async fn gitflic_cfe_release_reconciles_partial_upload_and_rejects_changed_bytes
                 Instant::now() + Duration::from_secs(3),
             )
             .await;
-        if conflict {
-            assert!(matches!(
-                result,
-                Err(IntegrationError::InvalidResponse(
-                    "GitFlic package file SHA-256 conflict"
-                ))
-            ));
-        } else {
-            assert!(
-                matches!(
-                    result,
-                    Ok(ReleasePublication::Published { uploaded: true, .. })
-                ),
-                "{result:?}"
-            );
+        match scenario {
+            "read_failure" => assert!(
+                matches!(result, Err(IntegrationError::Remote(status)) if status.as_u16() == 503)
+            ),
+            "verify_failure" => assert!(
+                matches!(&result, Err(IntegrationError::GitFlicPackageFileMismatch(name)) if name.ends_with(".cfe"))
+            ),
+            _ => assert!(
+                matches!(result, Ok(ReleasePublication::Published { uploaded, .. }) if uploaded != matches!(scenario, "identical" | "concurrent_match")),
+                "{scenario}: {result:?}"
+            ),
         }
         server.join().unwrap();
         let trace = trace.lock().unwrap();
         let uploads: Vec<_> = trace
             .iter()
-            .filter(|item| item.starts_with("PUT "))
+            .filter(|item| {
+                item.starts_with("PUT ")
+                    && item.lines().next().unwrap().contains("/package/-/generic/")
+            })
+            .map(|item| {
+                item.lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+            })
             .collect();
-        if conflict {
-            assert!(uploads.is_empty());
-            assert!(!trace.iter().any(|item| item.starts_with("POST ")));
-        } else {
-            assert_eq!(uploads.len(), 1);
-            assert!(uploads[0].contains(".cfe.sha256 "));
-            assert!(
-                trace
-                    .iter()
-                    .any(|item| item.starts_with("POST ") && item.contains("[Колонтитулы.cfe]"))
-            );
+        let expected = match scenario {
+            "changed" | "verify_failure" | "existing_cfe" => vec![basename, checksum.as_str()],
+            "conflict" => vec![basename, basename, checksum.as_str()],
+            "concurrent_match" => vec![basename],
+            "identical" | "read_failure" => vec![],
+            _ => vec![checksum.as_str()],
+        };
+        assert_eq!(uploads, expected, "{scenario}");
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|item| item.starts_with("POST /registry/"))
+                .count(),
+            usize::from(scenario == "conflict")
+        );
+        if scenario == "conflict" {
+            assert!(trace.iter().any(|item| item.starts_with(&format!(
+                "POST /registry/project/group/project/package/package/1.2.3.4/{FILE_ID}/delete "
+            ))));
+        }
+        assert_eq!(
+            trace
+                .iter()
+                .any(|item| item.starts_with("POST /project/group/project/release ")),
+            !failed && scenario != "existing_cfe"
+        );
+        if scenario == "existing_cfe" {
+            let update = trace
+                .iter()
+                .find(|line| line.starts_with("PUT /project/group/project/release/"))
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_str(update.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["title"], "Ручной заголовок");
+            let description = body["description"].as_str().unwrap();
+            assert!(description.starts_with("Ручной текст") && description.ends_with("Примечание"));
+            assert!(!description.contains(&"a".repeat(64)));
         }
     }
 }
@@ -2960,7 +3086,21 @@ fn scripted_gitflic_server(
                 continue;
             }
             server_trace.lock().unwrap().push(request.clone());
-            if request.starts_with("PUT ") && request.contains("/package/-/generic/") {
+            if request.starts_with("PUT ")
+                && request
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains("/package/-/generic/")
+            {
+                if responses
+                    .front()
+                    .is_some_and(|(status, _)| *status == "409 Conflict")
+                {
+                    let (status, body) = responses.pop_front().unwrap();
+                    send_fixture_response(&mut stream, status, &body);
+                    continue;
+                }
                 if legacy_cf_fixture {
                     package.upload(&request);
                 }
@@ -2998,7 +3138,8 @@ fn scripted_gitflic_server(
                     }
                 }
             }
-            if request.starts_with("POST /project/group/project/release ")
+            if (request.starts_with("POST /project/group/project/release ")
+                || request.starts_with("PUT /project/group/project/release/"))
                 && let (Some(request_body), Ok(mut response)) = (
                     request.split_once("\r\n\r\n").map(|(_, body)| body),
                     serde_json::from_slice::<serde_json::Value>(&body),
