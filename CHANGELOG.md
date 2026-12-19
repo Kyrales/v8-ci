@@ -4,11 +4,11 @@
 
 ## [0.2.1] - 2026-12-14
 
-[PR #31](https://github.com/Kyrales/v8-ci/pull/31)
+Повышение редакции в связи с переходом на более упрощенный интерфейс управления в GUI . Основной PR: [PR #31](https://github.com/Kyrales/v8-ci/pull/31)
 
 ### Интеграция с v8-runner-rust
 
-- Поддержка v8-runner-rust 0.19.14. В новом режиме все операции с 1С выполняет v8-runner, а v8-ci управляет конвейером. [Релиз v0.19.14](https://github.com/Kyrales/v8-runner-rust/releases/tag/v0.19.14)
+- Поддержка v8-runner-rust 0.19.14. В новом режиме все операции с 1С выполняет v8-runner, а v8-ci управляет конвейером. [Релиз v0.19.14](https://github.com/Kyrales/v8-runner-rust/releases/tag/v0.19.14) по версии https://github.com/IngvarConsulting/v8-runner-rust
 
 ### GUI
 
@@ -19,7 +19,6 @@
 
 ### Исправления
 
-- В конструкторе конвейера действие по первому щелчку выполняется сразу после редактирования поля. [PR #31](https://github.com/Kyrales/v8-ci/pull/31).
 - Автоматический выбор каталога блокировок Allure и сохранение ошибок запуска по SSH при обновлении экрана. [PR #31](https://github.com/Kyrales/v8-ci/pull/31).
 - GUI автоматически настраивает права на каталог блокировок Allure для GitLab и показывает причину сбоя публикации на схеме. [PR #31](https://github.com/Kyrales/v8-ci/pull/31).
 - Рабочий CI-образ GitLab обновляется с обязательной публикацией в registry и откатом при сбое. [PR #31](https://github.com/Kyrales/v8-ci/pull/31).
