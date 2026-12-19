@@ -30,7 +30,18 @@ public static class PipelineGraphLayout
             Sources = group.Select(stage => stage.Id).ToArray(), Order = group.Min(stage => stage.Order)
         }).OrderBy(stage => stage.Order).ToArray();
         var ids = source.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
-        var edges = stages.SelectMany(s => s.PredecessorIds.Select(p => new PipelineGraphEdge(Map(p), Map(s.Id))))
+        var edges = stages.SelectMany(stage =>
+        {
+            IEnumerable<string> predecessors = stage.PredecessorIds;
+            if (stage.Kind == "report.publish" || stage.Id == "report.publish")
+            {
+                // In the graph, an Allure report covering every group collects the Vanessa block as a whole.
+                var collectedBlocks = barriers.Where(barrier => barrier.PredecessorIds.Count > 0 &&
+                    barrier.PredecessorIds.All(stage.PredecessorIds.Contains));
+                predecessors = predecessors.Concat(collectedBlocks.Select(barrier => barrier.Id));
+            }
+            return predecessors.Select(parent => new PipelineGraphEdge(Map(parent), Map(stage.Id)));
+        })
             .Where(e => e.SourceId != e.TargetId && ids.Contains(e.SourceId) && ids.Contains(e.TargetId)).Distinct().ToList();
         var incoming = ids.ToDictionary(id => id, id => edges.Where(e => e.TargetId == id).Select(e => e.SourceId).ToArray());
         var layers = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -73,20 +84,26 @@ public static class PipelineGraphLayout
         IReadOnlyList<PlannedStage>? plan = null)
     {
         var barrierPlan = plan?.FirstOrDefault(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id));
-        if (barrierPlan is not null && node.SourceIds.Count == 1)
-            node = node with { SourceIds = [..node.SourceIds, ..barrierPlan.PredecessorIds] };
-        var expected = node.SourceIds.Where(id => selectedIds is null || selectedIds.Contains(id) || id == "v8.test.va.barrier" && selectedIds.Any(value => value.StartsWith("v8.test.va.", StringComparison.Ordinal))).ToArray();
+        var expandedBarrier = node.SourceIds.Count == 1 ? barrierPlan : null;
+        var sources = expandedBarrier is null ? node.SourceIds : [..node.SourceIds, ..expandedBarrier.PredecessorIds];
+        var expected = sources.Where(id => selectedIds is null || selectedIds.Contains(id) ||
+            (barrierPlan is not null ? id == barrierPlan.Id && barrierPlan.PredecessorIds.Any(selectedIds.Contains) :
+                id == "v8.test.va.barrier" && selectedIds.Any(value => value.StartsWith("v8.test.va.", StringComparison.Ordinal)))).ToArray();
         if (expected.Length == 0) return "not-selected";
-        var states = observed.Where(s => expected.Contains(s.Id)).Select(s => s.State).ToArray();
+        var observedStages = observed.Where(s => expected.Contains(s.Id)).ToArray();
+        var states = observedStages.Select(s => s.State).ToArray();
         if (states.Length > 0 && states.All(state => state == "not-selected")) return "not-selected";
+        var explicitBarrier = barrierPlan?.Id ?? node.SourceIds.FirstOrDefault(id =>
+            id == "v8.test.va.barrier" || id.StartsWith("v8.test.va.barrier.", StringComparison.Ordinal));
+        var barrier = observedStages.FirstOrDefault(stage => stage.Id == explicitBarrier);
+        if (expandedBarrier is not null && barrier?.State is null or "waiting" or "pending" or "ready" or "running")
+            return barrier?.State == "running" ? "running" : "waiting";
         states = states.Where(state => state != "not-selected").ToArray();
         foreach (var failure in new[] { "infra-failed", "test-failed", "interrupted", "running", "cancelled", "ready" })
             if (states.Contains(failure)) return failure;
-        var explicitBarrier = node.SourceIds.FirstOrDefault(id => id == "v8.test.va.barrier" || id.StartsWith("v8.test.va.barrier.", StringComparison.Ordinal));
-        if (explicitBarrier is not null && observed.FirstOrDefault(stage => stage.Id == explicitBarrier) is { } barrier &&
-            barrier.State is not ("waiting" or "pending" or "ready"))
+        if (barrier is not null && barrier.State is not ("waiting" or "pending" or "ready"))
         {
-            var members = observed.Where(stage => stage.Id != explicitBarrier && expected.Contains(stage.Id)).ToArray();
+            var members = observedStages.Where(stage => stage.Id != explicitBarrier).ToArray();
             if (barrier.State == "succeeded" && members.Length == expected.Count(id => id != explicitBarrier) &&
                 members.Length > 0 && members.Any(stage => stage.State == "skipped") &&
                 members.All(stage => stage.State is "succeeded" or "skipped")) return "skipped";
