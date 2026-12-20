@@ -2,12 +2,14 @@ use super::{
     BoundedHttpClient, EmailableReport, EmailableUnavailableReason, IntegrationError,
     PublicationEvidence, ReportPublication, ReportPublisher, ReportRequest, reject_reparse_chain,
 };
-use crate::config::{LockMode, PublishMode};
+mod auth;
+use crate::config::{AllureAuth, LockMode, PublishMode};
 use crate::infobase::lock::{
     DatabaseLockKey, LockAccessMode, LockOwner, acquire_with_mode, inspect_shared_lock_dir,
     inspect_shared_protocol_files, verify_exclusive_semantics_with_mode,
 };
 use async_trait::async_trait;
+pub(crate) use auth::check_connection;
 use reqwest::Method;
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
@@ -21,7 +23,9 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[derive(Clone)]
 pub struct AllurePublisher {
+    auth: Option<AllureAuth>,
     client: BoundedHttpClient,
     project_id: String,
     lock_root: PathBuf,
@@ -38,12 +42,18 @@ impl AllurePublisher {
         lock_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
         Ok(Self {
+            auth: None,
             client: BoundedHttpClient::new(allure_api_base(endpoint), connect_timeout)?,
             project_id,
             lock_root,
             lock_timeout,
             lock_mode: LockMode::Shared,
         })
+    }
+
+    pub fn with_auth(mut self, auth: Option<AllureAuth>) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub fn with_lock_mode(mut self, mode: LockMode) -> Self {
@@ -60,6 +70,7 @@ impl AllurePublisher {
         lock_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
         Ok(Self {
+            auth: None,
             client: BoundedHttpClient::for_local_test(allure_api_base(endpoint), connect_timeout)?,
             project_id,
             lock_root,
@@ -133,16 +144,21 @@ impl ReportPublisher for AllurePublisher {
             }
             result = &mut acquisition => result.map_err(|_| IntegrationError::LockWorker)??,
         };
-        self.ensure_project(&cancellation, deadline).await?;
+        let mut session = self.clone();
+        if let Some(auth) = &self.auth {
+            auth::login(&mut session.client, auth, &cancellation, deadline).await?;
+        }
+        session.ensure_project(&cancellation, deadline).await?;
         let project = urlencoding(&self.project_id);
-        self.expect_success(
-            Method::GET,
-            &format!("allure-docker-service/clean-results?project_id={project}"),
-            None,
-            &cancellation,
-            deadline,
-        )
-        .await?;
+        session
+            .expect_success(
+                Method::GET,
+                &format!("allure-docker-service/clean-results?project_id={project}"),
+                None,
+                &cancellation,
+                deadline,
+            )
+            .await?;
         for batch in files.chunks(100) {
             let mut form = Form::new();
             for path in batch {
@@ -153,7 +169,7 @@ impl ReportPublisher for AllurePublisher {
                 let part = Part::stream_with_length(body, length).file_name(name);
                 form = form.part("files[]", part);
             }
-            self.expect_multipart_success(
+            session.expect_multipart_success(
                 &format!(
                     "allure-docker-service/send-results?project_id={project}&force_project_creation=true"
                 ),
@@ -163,7 +179,7 @@ impl ReportPublisher for AllurePublisher {
             )
             .await?;
         }
-        let body = self
+        let body = session
             .expect_success(
                 Method::GET,
                 &format!("allure-docker-service/generate-report?project_id={project}"),
@@ -178,11 +194,19 @@ impl ReportPublisher for AllurePublisher {
                 value
                     .pointer("/data/report_url")
                     .and_then(|value| value.as_str())
-                    .filter(|value| !value.trim().is_empty())
+                    .filter(|value| {
+                        Url::parse(value).is_ok_and(|url| {
+                            matches!(url.scheme(), "http" | "https")
+                                && url.username().is_empty()
+                                && url.password().is_none()
+                                && url.query().is_none()
+                                && url.fragment().is_none()
+                        }) && !session.contains_session_data(value)
+                    })
                     .map(str::to_owned)
             })
             .ok_or(IntegrationError::InvalidResponse("missing data.report_url"))?;
-        let emailable = self
+        let emailable = session
             .fetch_emailable(&project, &cancellation, deadline)
             .await;
         drop(lease);
@@ -196,6 +220,20 @@ impl ReportPublisher for AllurePublisher {
 }
 
 impl AllurePublisher {
+    fn contains_session_data(&self, text: &str) -> bool {
+        self.client.headers.iter().any(|(name, value)| {
+            let Ok(value) = value.to_str() else {
+                return true;
+            };
+            let secret = if name == reqwest::header::COOKIE {
+                value.strip_prefix("access_token_cookie=").unwrap_or(value)
+            } else {
+                value
+            };
+            !secret.is_empty() && text.contains(secret)
+        })
+    }
+
     async fn fetch_emailable(
         &self,
         project: &str,
@@ -236,7 +274,7 @@ impl AllurePublisher {
                 };
             }
         };
-        if !status.is_success() {
+        if !status.is_success() || self.contains_session_data(&String::from_utf8_lossy(&bytes)) {
             return EmailableReport::Unavailable {
                 reason: EmailableUnavailableReason::HttpStatus,
             };
@@ -294,7 +332,7 @@ impl AllurePublisher {
             )
             .await?;
         if !status.is_success() {
-            return Err(IntegrationError::Remote(status));
+            return Err(auth::status_error(status, self.auth.is_some()));
         }
         Ok(())
     }
@@ -311,7 +349,7 @@ impl AllurePublisher {
             .request_multipart(Method::POST, path, form, cancellation.clone(), deadline)
             .await?;
         if !status.is_success() {
-            return Err(IntegrationError::Remote(status));
+            return Err(auth::status_error(status, self.auth.is_some()));
         }
         Ok(body)
     }
@@ -329,7 +367,7 @@ impl AllurePublisher {
             .request(method, path, body, None, cancellation.clone(), deadline)
             .await?;
         if !status.is_success() {
-            return Err(IntegrationError::Remote(status));
+            return Err(auth::status_error(status, self.auth.is_some()));
         }
         Ok(body)
     }

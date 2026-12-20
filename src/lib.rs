@@ -131,6 +131,9 @@ async fn run_cli_inner(
             "invocation cancellation requested".into(),
         ));
     }
+    if matches!(cli.command, Command::AllureCheck) {
+        return integrations::allure::check_connection(cancellation).await;
+    }
     let docker_options = cli.docker_options();
     if cli.execution_image.is_some()
         && !matches!(
@@ -301,7 +304,10 @@ async fn run_cli_inner(
         Command::Validate { profile, .. }
         | Command::Plan { profile, .. }
         | Command::Run { profile, .. } => profile.clone(),
-        Command::Continue { .. } | Command::Cleanup { .. } | Command::Clean { .. } => {
+        Command::AllureCheck
+        | Command::Continue { .. }
+        | Command::Cleanup { .. }
+        | Command::Clean { .. } => {
             unreachable!("managed command returned before config loading")
         }
     };
@@ -359,7 +365,10 @@ async fn run_cli_inner(
         Command::Run { pipeline, .. } => pipeline
             .clone()
             .or_else(|| raw.default_pipeline().map(str::to_owned)),
-        Command::Continue { .. } | Command::Cleanup { .. } | Command::Clean { .. } => {
+        Command::AllureCheck
+        | Command::Continue { .. }
+        | Command::Cleanup { .. }
+        | Command::Clean { .. } => {
             unreachable!("managed command returned before config loading")
         }
     };
@@ -585,7 +594,10 @@ async fn run_cli_inner(
             )
             .await
         }
-        Command::Continue { .. } | Command::Cleanup { .. } | Command::Clean { .. } => {
+        Command::AllureCheck
+        | Command::Continue { .. }
+        | Command::Cleanup { .. }
+        | Command::Clean { .. } => {
             unreachable!("managed command returned before config loading")
         }
     }

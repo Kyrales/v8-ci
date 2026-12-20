@@ -1945,6 +1945,245 @@ async fn report_disabled_and_dry_run_do_not_need_a_server_and_dry_run_persists_e
     assert!(evidence.contains("allure-report") && !evidence.contains("token"));
 }
 
+fn run_allure_probe(endpoint: &Url, auth: bool) -> (bool, String) {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_v8-ci"))
+        .arg("allure-check")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = serde_json::json!({"service_url": endpoint.as_str()});
+    if auth {
+        input["username"] = "test-admin".into();
+        input["password"] = "do-not-print".into();
+    }
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!message.contains("do-not-print") && !message.contains("private-cookie"));
+    (output.status.success(), message)
+}
+
+#[test]
+fn allure_check_reports_server_protection_and_refuses_viewer_without_writes() {
+    for (enabled, status, body, expected) in [
+        (true, "401 Unauthorized", "do-not-print", "Неверный логин"),
+        (true, "200 OK", r#"{"data":{"roles":["viewer"]}}"#, "Viewer"),
+        (true, "404 Not Found", "{}", "отключена"),
+        (false, "401 Unauthorized", "{}", "включена"),
+        (
+            false,
+            "200 OK",
+            r#"{"data":{"security_enabled":1}}"#,
+            "включена",
+        ),
+        (
+            false,
+            "200 OK",
+            r#"{"data":{"security_enabled":0}}"#,
+            "отключена",
+        ),
+    ] {
+        let (endpoint, trace, server) = scripted_status_server(vec![
+            ("200 OK", br#"{"data":{"version":"2.44.0"}}"#.to_vec()),
+            (status, body.as_bytes().to_vec()),
+        ]);
+        let (ok, msg) = run_allure_probe(&endpoint, enabled);
+        assert!(msg.contains(expected), "{msg}");
+        assert_eq!(ok, !enabled && body.contains(":0"));
+        server.join().unwrap();
+        assert_eq!(trace.lock().unwrap().len(), 2);
+    }
+}
+
+fn protected_allure_server(
+    count: usize,
+) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Url::parse(&format!("http://{}/proxy", listener.local_addr().unwrap())).unwrap();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let record = trace.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = String::from_utf8(read_http_request(&mut stream)).unwrap();
+            let line = request.lines().next().unwrap();
+            assert!(line.contains(" /proxy/allure-docker-service/"));
+            let (extra, body) = if line.contains("/login ") {
+                (
+                    "Set-Cookie: access_token_cookie=private-cookie; Path=/; HttpOnly\r\nSet-Cookie: csrf_access_token=csrf-value; Path=/\r\nSet-Cookie: refresh_token_cookie=unused; Path=/\r\n",
+                    r#"{"data":{"roles":["admin"]}}"#,
+                )
+            } else if line.contains("/version ") {
+                ("", r#"{"data":{"version":"2.44.0"}}"#)
+            } else if line.contains("/generate-report?") {
+                (
+                    "",
+                    r#"{"data":{"report_url":"https://reports.invalid/report"}}"#,
+                )
+            } else if line.contains("/emailable-report/") {
+                ("Content-Type: text/html\r\n", "<html>ok</html>")
+            } else {
+                ("", r#"{"data":{"projects":{},"security_enabled":1}}"#)
+            };
+            record.lock().unwrap().push(request);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (endpoint, trace, server)
+}
+
+#[test]
+fn allure_check_uses_protected_read_and_preserves_url_prefix() {
+    let (endpoint, trace, server) = protected_allure_server(3);
+    let (ok, msg) = run_allure_probe(&endpoint, true);
+    assert!(
+        ok && msg.contains("2.44.0") && msg.contains("Admin"),
+        "{msg}"
+    );
+    server.join().unwrap();
+    let trace = trace.lock().unwrap();
+    assert!(
+        trace[2].starts_with("GET ") && trace[2].contains("access_token_cookie=private-cookie")
+    );
+}
+
+#[test]
+fn allure_check_refuses_login_redirect_and_expired_session() {
+    for (status, expected) in [
+        ("302 Found", "перенаправляет"),
+        ("401 Unauthorized", "истекла"),
+    ] {
+        let (endpoint, trace, server) = scripted_status_server(vec![
+            ("200 OK", br#"{"data":{"version":"2.44.0"}}"#.to_vec()),
+            (
+                "200 OK\r\nSet-Cookie: access_token_cookie=private-cookie; Path=/\r\nSet-Cookie: csrf_access_token=csrf; Path=/",
+                br#"{"data":{"roles":["admin"]}}"#.to_vec(),
+            ),
+            (status, b"private-cookie".to_vec()),
+        ]);
+        let (ok, msg) = run_allure_probe(&endpoint, true);
+        assert!(!ok && msg.contains(expected), "{msg}");
+        server.join().unwrap();
+        assert_eq!(trace.lock().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn allure_auth_does_not_publish_login_material_in_report_url() {
+    let (endpoint, _, _server) = scripted_status_server(vec![
+        (
+            "200 OK\r\nSet-Cookie: access_token_cookie=private-cookie; Path=/\r\nSet-Cookie: csrf_access_token=csrf; Path=/",
+            br#"{"data":{"roles":["admin"]}}"#.to_vec(),
+        ),
+        ("200 OK", br#"{"data":{"projects":{"p":{}}}}"#.to_vec()),
+        ("200 OK", vec![]),
+        ("200 OK", vec![]),
+        (
+            "200 OK",
+            br#"{"data":{"report_url":"https://reports.invalid/private-cookie"}}"#.to_vec(),
+        ),
+    ]);
+    let work = tempdir().unwrap();
+    let result = work.path().join("result.json");
+    fs::write(&result, b"{}").unwrap();
+    let publisher = AllurePublisher::for_local_test(
+        endpoint,
+        "p".into(),
+        work.path().join("locks"),
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_auth(Some(v8_ci::config::AllureAuth {
+        username: SecretString::new("tester"),
+        password: SecretString::new("do-not-print"),
+    }));
+    let publication = publisher
+        .publish(
+            ReportRequest {
+                results_root: work.path().to_owned(),
+                results: vec![result],
+            },
+            PublishMode::Live,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+    assert!(!format!("{publication:?}").contains("private-cookie"));
+}
+
+#[tokio::test]
+async fn allure_auth_covers_every_publication_request_and_never_reuses_login() {
+    let (endpoint, trace, server) = protected_allure_server(14);
+    let work = tempdir().unwrap();
+    let result = work.path().join("result.json");
+    fs::write(&result, b"{}").unwrap();
+    let publisher = AllurePublisher::for_local_test(
+        endpoint,
+        "p".into(),
+        work.path().join("locks"),
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_auth(Some(v8_ci::config::AllureAuth {
+        username: SecretString::new("tester"),
+        password: SecretString::new("do-not-print"),
+    }));
+    for _ in 0..2 {
+        let publication = publisher
+            .publish(
+                ReportRequest {
+                    results_root: work.path().to_owned(),
+                    results: vec![result.clone()],
+                },
+                PublishMode::Live,
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            publication,
+            ReportPublication::Published {
+                emailable: EmailableReport::Available { .. },
+                ..
+            }
+        ));
+        assert!(!format!("{publication:?}").contains("private-cookie"));
+    }
+    server.join().unwrap();
+    for requests in trace.lock().unwrap().chunks(7) {
+        assert!(requests[0].starts_with("POST /proxy/allure-docker-service/login "));
+        assert!(!requests[0].contains("private-cookie"));
+        assert!(requests[0].contains("do-not-print"));
+        for request in &requests[1..] {
+            assert!(request.contains("access_token_cookie=private-cookie"));
+            assert!(!request.contains("do-not-print") && !request.contains("unused"));
+            if request.starts_with("POST ") {
+                assert!(request.to_lowercase().contains("x-csrf-token: csrf-value"));
+            }
+        }
+    }
+}
+
 fn recording_server(
     requests: usize,
 ) -> (Url, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {

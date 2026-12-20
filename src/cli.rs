@@ -251,6 +251,8 @@ impl SegmentBoundary {
 
 #[derive(Subcommand)]
 pub enum Command {
+    #[command(hide = true)]
+    AllureCheck,
     #[command(group(clap::ArgGroup::new("frontier").args(["through", "before"])))]
     Validate {
         #[command(flatten)]
