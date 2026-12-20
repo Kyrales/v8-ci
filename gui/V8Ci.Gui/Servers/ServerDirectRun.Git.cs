@@ -19,7 +19,7 @@ internal sealed partial class ServerDirectRun
 
     private static async Task<string?> CaptureAllureOriginAsync(string directory, CancellationToken ct)
     {
-        var value = await QueryGitAsync(directory, ["remote", "get-url", "--all", "origin"], ct);
+        var value = await QueryGitAsync(directory, ["config", "--get-all", "remote.origin.url"], ct);
         if (value is null || value.Length > 4096 || value.Any(char.IsControl)) return null;
         if (!value.Contains("://", StringComparison.Ordinal))
             return Regex.IsMatch(value, @"\A[A-Za-z0-9_-]+@[A-Za-z0-9.-]+:[/A-Za-z0-9_.-]+\z") ? value : null;

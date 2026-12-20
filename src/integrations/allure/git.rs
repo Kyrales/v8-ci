@@ -35,7 +35,7 @@ impl BranchSource {
             None => {
                 let bytes = self
                     .git(
-                        &["remote", "get-url", "--all", "origin"],
+                        &["config", "--get-all", "remote.origin.url"],
                         MAX_ORIGIN,
                         cancel,
                         deadline,
@@ -151,6 +151,22 @@ impl Repository {
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> Option<BTreeSet<String>> {
+        let effective = self
+            .source
+            .git(
+                &["ls-remote", "--get-url", "--", &self.endpoint],
+                MAX_ORIGIN,
+                cancel,
+                deadline,
+            )
+            .await?;
+        if std::str::from_utf8(&effective)
+            .ok()?
+            .trim_end_matches(['\r', '\n'])
+            != self.endpoint
+        {
+            return None;
+        }
         let bytes = self
             .source
             .git(
@@ -359,6 +375,52 @@ mod tests {
             };
             assert_eq!(result.identity, expected);
             assert_eq!(context.ref_slug(), "feature-demo");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_instead_of_for_configured_and_explicit_origins() {
+        let checkout = tempfile::tempdir().unwrap();
+        let origin = "https://git.example/team/repo.git";
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["remote", "add", "origin", origin],
+            vec![
+                "config",
+                "url.http://127.0.0.1:9/foreign.git.insteadOf",
+                origin,
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(checkout.path())
+                    .args(args)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        for remote in [None, Some(origin.to_owned())] {
+            let source = BranchSource::new(checkout.path(), remote);
+            let repo = source.resolve(&cancel, deadline).await.unwrap();
+            assert_eq!(repo.identity, origin);
+            let effective = source
+                .git(
+                    &["ls-remote", "--get-url", "--", origin],
+                    MAX_ORIGIN,
+                    &cancel,
+                    deadline,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                std::str::from_utf8(&effective).unwrap().trim(),
+                "http://127.0.0.1:9/foreign.git"
+            );
+            assert!(repo.branch_ids(&cancel, deadline).await.is_none());
         }
     }
 
