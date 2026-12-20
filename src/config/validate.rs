@@ -1131,14 +1131,40 @@ fn resolve_allure(
     source_dir: &Path,
     env: &dyn EnvSource,
     policy: &HostPolicy,
-    _redactions: &mut RedactionSet,
+    redactions: &mut RedactionSet,
 ) -> Result<AllureConfig, ConfigError> {
     let service_url = parse_url(
         &interpolate(&raw.service_url, env, policy)?,
         "allure.service_url",
     )?;
     validate_publication("allure", &service_url)?;
+    let auth = if let Some(auth) = raw.auth.as_ref().filter(|auth| auth.enabled) {
+        let mut credential = |value: &Option<String>, field: &str| {
+            let missing = || ConfigError::InvalidIntegrationEndpoint {
+                integration: "allure".into(),
+                reason: format!("Не задано значение {field} для входа в Allure"),
+            };
+            let secret = resolve_secret(
+                value.as_deref().ok_or_else(missing)?,
+                field,
+                env,
+                policy,
+                redactions,
+            )?;
+            if secret.expose_secret().trim().is_empty() {
+                return Err(missing());
+            }
+            Ok(secret)
+        };
+        Some(AllureAuth {
+            username: credential(&auth.username, "allure.auth.username")?,
+            password: credential(&auth.password, "allure.auth.password")?,
+        })
+    } else {
+        None
+    };
     Ok(AllureConfig {
+        auth,
         service_url,
         project_id: match interpolate(&raw.project_id, env, policy) {
             Err(ConfigError::MissingEnv { .. } | ConfigError::EnvNotAllowed { .. })

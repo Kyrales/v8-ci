@@ -28,7 +28,7 @@ impl SecretRef {
         &self.0
     }
 
-    fn from_interpolation(value: &str) -> Option<Result<Self, SnapshotError>> {
+    pub(super) fn from_interpolation(value: &str) -> Option<Result<Self, SnapshotError>> {
         value
             .strip_prefix("${")
             .and_then(|value| value.strip_suffix('}'))

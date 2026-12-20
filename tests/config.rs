@@ -57,6 +57,72 @@ impl EnvSource for TestEnv {
     }
 }
 
+#[test]
+fn allure_auth_only_resolves_enabled_references_and_redacts_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v8ci.yaml");
+    let env = TestEnv::new(&[
+        ("LOGIN", "TAdmin"),
+        ("CUSTOM", "private-value"),
+        ("EMPTY", " "),
+    ]);
+    let mut policy = HostPolicy::deny_all();
+    policy
+        .allowed_env
+        .extend(["LOGIN".into(), "CUSTOM".into(), "EMPTY".into()]);
+    for version in [1, 2] {
+        let config = |auth: &str| {
+            let prefix = if version == 1 {
+                "allure:"
+            } else {
+                "report:\n  publish:\n    allure:"
+            };
+            let indent = if version == 1 { "  " } else { "      " };
+            fs::write(&path, format!(
+                "version: {version}\ninfobase: {{type: file}}\n{prefix}\n{indent}service_url: https://allure.example.org/\n{indent}project_id: main\n{indent}request_timeout: 30s\n{indent}{auth}\npipelines: {{ci: [v8.prepare, v8.test.yaxunit, report.publish]}}"
+            )).unwrap();
+            load_config(&path, &env)
+        };
+        let resolve = |auth| resolve_config(config(auth)?, Selection::default(), &policy);
+        let before = env.reads();
+        for auth in [
+            "",
+            "auth: {enabled: false}",
+            "auth: {enabled: false, username: '${ABSENT}', password: '${MISSING}'}",
+        ] {
+            resolve(auth).expect("no auth reads");
+        }
+        assert_eq!(env.reads(), before);
+        let on = "auth: {enabled: true, username: '${LOGIN}', password: '${CUSTOM}'}";
+        let resolved = resolve(on).expect("valid auth");
+        assert_eq!(resolved.redactions.redact("private-value"), "[REDACTED]");
+        assert!(!format!("{:?}", resolved.allure).contains("private-value"));
+        if version == 2 {
+            let snapshot = config(on)
+                .unwrap()
+                .canonical_snapshot(&Selection {
+                    pipeline: Some("ci".to_owned()),
+                    profile: None,
+                })
+                .unwrap();
+            assert!(
+                !serde_json::to_string(&snapshot)
+                    .unwrap()
+                    .contains("private-value")
+            );
+        }
+        for auth in [
+            "auth: {enabled: true}",
+            "auth: {enabled: false, password: literal}",
+            "auth: {enabled: true, username: admin, password: '${CUSTOM}'}",
+            "auth: {enabled: true, username: '${LOGIN}', password: '${EMPTY}'}",
+            "auth: {enabled: true, username: '${LOGIN}', password: '${DENIED}'}",
+        ] {
+            assert!(resolve(auth).is_err(), "{auth}");
+        }
+    }
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/config")
