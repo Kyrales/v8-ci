@@ -2167,7 +2167,7 @@ async fn allure_auth_covers_every_publication_request_and_never_reuses_login() {
                 ..
             }
         ));
-        assert!(!format!("{publication:?}").contains("do-not-print"));
+        assert!(!format!("{publication:?}").contains("private-cookie"));
     }
     server.join().unwrap();
     for requests in trace.lock().unwrap().chunks(7) {
