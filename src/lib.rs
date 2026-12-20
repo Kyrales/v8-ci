@@ -679,6 +679,14 @@ impl EnvSource for ProcessEnv {
     fn clone_box(&self) -> Box<dyn EnvSource> {
         Box::new(*self)
     }
+
+    fn allure_branch_context(&self) -> Option<(String, Option<String>)> {
+        let branch = std::env::var("V8CI_ALLURE_AUTO_BRANCH").ok()?;
+        if !integrations::allure::git::valid_branch(&branch) {
+            return None;
+        }
+        Some((branch, std::env::var("V8CI_ALLURE_GIT_ORIGIN").ok()))
+    }
 }
 
 fn load_policy(path: Option<&std::path::Path>) -> Result<HostPolicy, AppError> {
@@ -908,6 +916,13 @@ impl EnvSource for ManagedCiEnv {
 
     fn clone_box(&self) -> Box<dyn EnvSource> {
         Box::new(self.clone())
+    }
+
+    fn allure_branch_context(&self) -> Option<(String, Option<String>)> {
+        Some((
+            self.context.ref_name.clone(),
+            Some(integrations::allure::git::context_remote(&self.context)?),
+        ))
     }
 }
 

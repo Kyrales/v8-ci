@@ -1423,7 +1423,20 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         ) {
             Ok(publisher) => publisher
                 .with_lock_mode(config.locks.mode)
-                .with_auth(config.auth.clone()),
+                .with_auth(config.auth.clone())
+                .with_provenance(
+                    crate::integrations::allure::git::BranchSource::new(
+                        &project_root(self.config),
+                        config
+                            .branch_context
+                            .as_ref()
+                            .and_then(|(_, remote)| remote.clone()),
+                    ),
+                    config
+                        .branch_context
+                        .as_ref()
+                        .map(|(branch, _)| branch.clone()),
+                ),
             Err(error) => return infra(&self.config.redactions, "report.configure", error),
         };
         let request = ReportRequest {

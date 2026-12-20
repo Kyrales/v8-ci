@@ -381,6 +381,7 @@ mod tests {
         config.project = primary;
         config.allure = Some(crate::config::AllureConfig {
             auth: None,
+            branch_context: None,
             service_url: "https://reports.example.org".parse().unwrap(),
             project_id: "syntax-tests".into(),
             request_timeout: Duration::from_secs(5),

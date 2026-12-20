@@ -3,6 +3,8 @@ use super::{
     PublicationEvidence, ReportPublication, ReportPublisher, ReportRequest, reject_reparse_chain,
 };
 mod auth;
+pub(crate) mod git;
+pub(crate) mod provenance;
 use crate::config::{AllureAuth, LockMode, PublishMode};
 use crate::infobase::lock::{
     DatabaseLockKey, LockAccessMode, LockOwner, acquire_with_mode, inspect_shared_lock_dir,
@@ -31,6 +33,7 @@ pub struct AllurePublisher {
     lock_root: PathBuf,
     lock_timeout: Duration,
     lock_mode: LockMode,
+    provenance: Option<(git::BranchSource, Option<String>)>,
 }
 
 impl AllurePublisher {
@@ -48,6 +51,7 @@ impl AllurePublisher {
             lock_root,
             lock_timeout,
             lock_mode: LockMode::Shared,
+            provenance: None,
         })
     }
 
@@ -58,6 +62,15 @@ impl AllurePublisher {
 
     pub fn with_lock_mode(mut self, mode: LockMode) -> Self {
         self.lock_mode = mode;
+        self
+    }
+
+    pub(crate) fn with_provenance(
+        mut self,
+        source: git::BranchSource,
+        branch: Option<String>,
+    ) -> Self {
+        self.provenance = Some((source, branch));
         self
     }
 
@@ -76,6 +89,7 @@ impl AllurePublisher {
             lock_root,
             lock_timeout,
             lock_mode: LockMode::Local,
+            provenance: None,
         })
     }
 }
@@ -148,8 +162,33 @@ impl ReportPublisher for AllurePublisher {
         if let Some(auth) = &self.auth {
             auth::login(&mut session.client, auth, &cancellation, deadline).await?;
         }
-        session.ensure_project(&cancellation, deadline).await?;
+        let created = session.ensure_project(&cancellation, deadline).await?;
         let project = urlencoding(&self.project_id);
+        let properties = if let Some((source, branch)) = &self.provenance {
+            let metadata_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+            let mut evidence = None;
+            if let Some(branch) = branch.as_ref().filter(|branch| git::valid_branch(branch))
+                && let Some(repository) = source.resolve(&cancellation, metadata_deadline).await
+            {
+                let expected = provenance::Provenance {
+                    repository: repository.identity,
+                    branch: branch.clone(),
+                };
+                if created
+                    || session
+                        .project_provenance(&self.project_id, &cancellation, metadata_deadline)
+                        .await
+                        .as_ref()
+                        == Some(&expected)
+                {
+                    evidence = Some(expected);
+                }
+            }
+            let path = files.iter().find(|path| provenance::is_properties(path));
+            provenance::attach(path.map(PathBuf::as_path), evidence.as_ref()).await
+        } else {
+            None
+        };
         session
             .expect_success(
                 Method::GET,
@@ -159,15 +198,37 @@ impl ReportPublisher for AllurePublisher {
                 deadline,
             )
             .await?;
-        for batch in files.chunks(100) {
+        let mut properties = properties;
+        let existing_properties = files.iter().any(|path| provenance::is_properties(path));
+        let append_properties = properties.is_some() && !existing_properties;
+        let batch_count = (files.len() + usize::from(append_properties)).div_ceil(100);
+        for batch_index in 0..batch_count {
             let mut form = Form::new();
-            for path in batch {
+            for path in files.iter().skip(batch_index * 100).take(100) {
+                if provenance::is_properties(path)
+                    && let Some(bytes) = properties.take()
+                {
+                    form = form.part(
+                        "files[]",
+                        Part::bytes(bytes).file_name(provenance::properties_name()),
+                    );
+                    continue;
+                }
                 let name = result_file_name(path);
                 let length = fs::metadata(path)?.len();
                 let file = tokio::fs::File::open(path).await?;
                 let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
                 let part = Part::stream_with_length(body, length).file_name(name);
                 form = form.part("files[]", part);
+            }
+            if append_properties
+                && batch_index + 1 == batch_count
+                && let Some(bytes) = properties.take()
+            {
+                form = form.part(
+                    "files[]",
+                    Part::bytes(bytes).file_name(provenance::properties_name()),
+                );
             }
             session.expect_multipart_success(
                 &format!(
@@ -302,7 +363,7 @@ impl AllurePublisher {
         &self,
         cancellation: &CancellationToken,
         deadline: Instant,
-    ) -> Result<(), IntegrationError> {
+    ) -> Result<bool, IntegrationError> {
         let body = self
             .expect_success(
                 Method::GET,
@@ -312,13 +373,15 @@ impl AllurePublisher {
                 deadline,
             )
             .await?;
-        let exists = serde_json::from_slice::<serde_json::Value>(&body)
+        let projects = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|value| value.pointer("/data/projects").cloned())
-            .and_then(|projects| projects.as_object().cloned())
-            .is_some_and(|projects| projects.contains_key(&self.project_id));
-        if exists {
-            return Ok(());
+            .and_then(|projects| projects.as_object().cloned());
+        if projects
+            .as_ref()
+            .is_some_and(|projects| projects.contains_key(&self.project_id))
+        {
+            return Ok(false);
         }
         let payload = serde_json::to_vec(&serde_json::json!({ "id": self.project_id }))?;
         let (status, _) = self
@@ -334,7 +397,7 @@ impl AllurePublisher {
         if !status.is_success() {
             return Err(auth::status_error(status, self.auth.is_some()));
         }
-        Ok(())
+        Ok(projects.is_some() && status == reqwest::StatusCode::CREATED)
     }
 
     async fn expect_multipart_success(

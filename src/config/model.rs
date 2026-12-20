@@ -12,6 +12,10 @@ use url::Url;
 pub trait EnvSource: Send + Sync {
     fn get(&self, name: &str) -> Result<Option<String>, EnvError>;
     fn clone_box(&self) -> Box<dyn EnvSource>;
+    #[doc(hidden)]
+    fn allure_branch_context(&self) -> Option<(String, Option<String>)> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -1603,6 +1607,7 @@ pub struct ExecSpec {
 #[derive(Clone, Debug)]
 pub struct AllureConfig {
     pub auth: Option<AllureAuth>,
+    pub branch_context: Option<(String, Option<String>)>,
     pub service_url: Url,
     pub project_id: String,
     pub request_timeout: Duration,

@@ -1103,7 +1103,7 @@ fn resolve_exec(
     })
 }
 
-fn local_allure_project(source_dir: &Path) -> String {
+fn local_allure_branch(source_dir: &Path) -> Option<String> {
     for parent in source_dir.ancestors() {
         let git = parent.join(".git");
         if !git.exists() {
@@ -1119,11 +1119,11 @@ fn local_allure_project(source_dir: &Path) -> String {
         };
         let head = std::fs::read_to_string(directory.join("HEAD")).unwrap_or_default();
         if let Some(branch) = head.trim().strip_prefix("ref: refs/heads/") {
-            return crate::ci_context::CiContext::slug_for_ref(branch);
+            return Some(branch.to_owned());
         }
         break;
     }
-    "local".to_owned()
+    None
 }
 
 fn resolve_allure(
@@ -1163,18 +1163,37 @@ fn resolve_allure(
     } else {
         None
     };
+    let placeholder = raw.project_id == "${ALLURE_PROJECT_ID}";
+    let mut branch_context = None;
+    let supplied_context = env.allure_branch_context();
+    let project_id = match interpolate(&raw.project_id, env, policy) {
+        Err(ConfigError::MissingEnv { .. } | ConfigError::EnvNotAllowed { .. }) if placeholder => {
+            branch_context = supplied_context
+                .or_else(|| local_allure_branch(source_dir).map(|name| (name, None)));
+            branch_context.as_ref().map_or_else(
+                || "local".into(),
+                |(name, _)| crate::ci_context::CiContext::slug_for_ref(name),
+            )
+        }
+        Ok(value) if value.trim().is_empty() => {
+            branch_context = local_allure_branch(source_dir).map(|name| (name, None));
+            branch_context.as_ref().map_or_else(
+                || "local".into(),
+                |(name, _)| crate::ci_context::CiContext::slug_for_ref(name),
+            )
+        }
+        Ok(value) if placeholder => {
+            branch_context = supplied_context
+                .filter(|(name, _)| crate::ci_context::CiContext::slug_for_ref(name) == value);
+            value
+        }
+        result => result?,
+    };
     Ok(AllureConfig {
         auth,
+        branch_context,
         service_url,
-        project_id: match interpolate(&raw.project_id, env, policy) {
-            Err(ConfigError::MissingEnv { .. } | ConfigError::EnvNotAllowed { .. })
-                if raw.project_id == "${ALLURE_PROJECT_ID}" =>
-            {
-                local_allure_project(source_dir)
-            }
-            Ok(value) if value.trim().is_empty() => local_allure_project(source_dir),
-            result => result?,
-        },
+        project_id,
         request_timeout: parse_duration(&raw.request_timeout)?,
         locks: match &raw.locks {
             Some(locks) if locks.root != "${ALLURE_LOCK_ROOT}" => {
@@ -2070,9 +2089,12 @@ mod tests {
         let git = checkout.path().join(".git");
         std::fs::create_dir(&git).unwrap();
         std::fs::write(git.join("HEAD"), "ref: refs/heads/Feature/my_branch\n").unwrap();
-        assert_eq!(local_allure_project(checkout.path()), "feature-my-branch");
+        assert_eq!(
+            local_allure_branch(checkout.path()).as_deref(),
+            Some("Feature/my_branch")
+        );
         std::fs::write(git.join("HEAD"), "deadbeef\n").unwrap();
-        assert_eq!(local_allure_project(checkout.path()), "local");
+        assert_eq!(local_allure_branch(checkout.path()), None);
     }
 
     #[test]

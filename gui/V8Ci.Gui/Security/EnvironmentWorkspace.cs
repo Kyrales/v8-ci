@@ -230,6 +230,8 @@ public sealed class EnvironmentWorkspace
             .ToDictionary(entry => entry.Name, entry => entry.Value!, StringComparer.OrdinalIgnoreCase);
         var current = Current;
         var inheritedValues = new Dictionary<string, string>(inherited, StringComparer.OrdinalIgnoreCase);
+        inheritedValues.Remove("V8CI_ALLURE_AUTO_BRANCH");
+        inheritedValues.Remove("V8CI_ALLURE_GIT_ORIGIN");
         foreach (var name in UnusedAllureAuthVariables(onlyStageIds))
         {
             current.Set(name, EnvValueKind.Unset, null);
@@ -238,17 +240,19 @@ public sealed class EnvironmentWorkspace
         var snapshot = await EnvironmentSnapshot.CreateAsync(documents.Project.Id, current, inheritedValues, protectedValues: secrets, allowMissingSecrets: onlyStageIds is not null);
         if (!includeAllureProjectIdFallback) return snapshot;
         if (ResolveAllureProjectIdFallback(snapshot, onlyStageIds) is not { } projectId) return snapshot;
-        return new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
-            new Dictionary<string, string>(snapshot, StringComparer.OrdinalIgnoreCase) { ["ALLURE_PROJECT_ID"] = projectId });
+        var result = new Dictionary<string, string>(snapshot, StringComparer.OrdinalIgnoreCase) { ["ALLURE_PROJECT_ID"] = projectId };
+        if (AllureBranchFromCheckout() is { } branch && AllureProjectIdFromBranch(branch) == projectId)
+            result["V8CI_ALLURE_AUTO_BRANCH"] = branch;
+        return new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(result);
     }
 
     public string? ResolveAllureProjectIdFallback(IReadOnlyDictionary<string, string> snapshot, IReadOnlyList<string>? onlyStageIds = null)
     {
         if (!RequiresAllureFor(onlyStageIds) || !string.IsNullOrWhiteSpace(snapshot.GetValueOrDefault("ALLURE_PROJECT_ID"))) return null;
-        return AllureProjectIdFromBranch();
+        return AllureProjectIdFromBranch(AllureBranchFromCheckout() ?? "local");
     }
 
-    private string AllureProjectIdFromBranch()
+    private string? AllureBranchFromCheckout()
     {
         var gitPath = Path.Combine(documents.Project.RepositoryPath, ".git");
         // Linked worktrees and submodules store a pointer instead of a .git directory.
@@ -261,7 +265,11 @@ public sealed class EnvironmentWorkspace
         var headPath = Path.Combine(gitPath, "HEAD");
         var head = File.Exists(headPath) ? File.ReadAllText(headPath).Trim() : "";
         const string prefix = "ref: refs/heads/";
-        var branch = head.StartsWith(prefix, StringComparison.Ordinal) ? head[prefix.Length..] : "local";
+        return head.StartsWith(prefix, StringComparison.Ordinal) ? head[prefix.Length..] : null;
+    }
+
+    private static string AllureProjectIdFromBranch(string branch)
+    {
         var projectId = Regex.Replace(branch.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
         if (projectId.Length > 0) return projectId[..Math.Min(128, projectId.Length)];
         var digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(branch));
