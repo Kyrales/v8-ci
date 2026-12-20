@@ -2,6 +2,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using V8Ci.Gui.Configuration;
 
@@ -174,8 +175,9 @@ public sealed class EnvironmentWorkspace
     {
         if (value is not null && (value.Contains('\0') || Encoding.UTF8.GetByteCount(value) > 512 * 1024)) throw new ArgumentException("Недопустимое значение переменной.");
         var stored = ReadStored();
-        var allurePassword = ProjectFieldBinding.Reference(documents.ReadYamlScalar(documents.ConfigurationPath,
-            ["report", "publish", "allure", "auth", "password"]));
+        var config = documents.Get(documents.ConfigurationPath);
+        var allurePassword = config.IsSyntaxValid && FieldValidation.ToJson(config.YamlRoot) is JsonObject root
+            ? ProjectFieldBinding.Reference(AllureSettings(root)?["auth"]?["password"]?.ToString()) : null;
         if (name.Equals(allurePassword, StringComparison.OrdinalIgnoreCase) ||
             stored.Entries.Any(entry => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && entry.ProtectInPlainSource))
         {
@@ -268,22 +270,23 @@ public sealed class EnvironmentWorkspace
         return head.StartsWith(prefix, StringComparison.Ordinal) ? head[prefix.Length..] : null;
     }
 
-    private static string AllureProjectIdFromBranch(string branch)
+    internal static string AllureProjectIdFromBranch(string branch)
     {
-        var projectId = Regex.Replace(branch.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
+        var projectId = Regex.Replace(branch, "[^A-Za-z0-9]+", "-").Trim('-').ToLowerInvariant();
         if (projectId.Length > 0) return projectId[..Math.Min(128, projectId.Length)];
         var digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(branch));
         return "ref-" + Convert.ToHexStringLower(digest)[..12];
     }
 
     internal static bool IsLegacyAllureLock(string name) => name.Equals("ALLURE_LOCK_ROOT", StringComparison.OrdinalIgnoreCase);
+    internal static JsonObject? AllureSettings(JsonObject root) => root["version"]?.ToString() == "1"
+        ? root["allure"] as JsonObject : root["report"]?["publish"]?["allure"] as JsonObject;
 
     internal IEnumerable<string> UnusedAllureAuthVariables(IReadOnlyList<string>? stageKinds)
     {
         var document = documents.Get(documents.ConfigurationPath);
-        if (!document.IsSyntaxValid || FieldValidation.ToJson(document.YamlRoot) is not System.Text.Json.Nodes.JsonObject root ||
-            root["report"]?["publish"]?["allure"] is not System.Text.Json.Nodes.JsonObject allure ||
-            allure["auth"] is not System.Text.Json.Nodes.JsonObject auth ||
+        if (!document.IsSyntaxValid || FieldValidation.ToJson(document.YamlRoot) is not JsonObject root ||
+            AllureSettings(root) is not { } allure || allure["auth"] is not JsonObject auth ||
             (auth["enabled"]?.ToString() == "true" && (stageKinds is null || stageKinds.Contains("report.publish"))))
             return [];
         var names = new[] { auth["username"]?.ToString(), auth["password"]?.ToString() }

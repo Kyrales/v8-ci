@@ -1,4 +1,4 @@
-use crate::ci_context::{CiContext, RefKind};
+use crate::ci_context::{CiContext, CiProvider, RefKind};
 use base64::Engine;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -182,6 +182,10 @@ fn parse_refs(bytes: &[u8]) -> Option<BTreeSet<String>> {
             return None;
         }
         ids.insert(CiContext::slug_for_ref(branch));
+        if branch.contains('K') {
+            // Older Windows GUI builds lowercased the Kelvin sign to ASCII before slugging.
+            ids.insert(CiContext::slug_for_ref(&branch.replace('K', "k")));
+        }
     }
     (!ids.is_empty()).then_some(ids)
 }
@@ -202,48 +206,68 @@ pub(crate) fn valid_branch(value: &str) -> bool {
 }
 
 pub(crate) fn context_remote(context: &CiContext) -> Option<String> {
-    (context.ref_kind == RefKind::Branch).then(|| format!("{}.git", context.project.as_str()))
+    if context.ref_kind != RefKind::Branch {
+        return None;
+    }
+    let mut url = Url::parse(context.project.as_str()).ok()?;
+    let prefix = if context.provider == CiProvider::Gitflic {
+        "/project"
+    } else {
+        ""
+    };
+    url.set_path(&format!("{prefix}{}.git", url.path()));
+    Some(url.into())
 }
 
 fn repository_identity(endpoint: &str) -> Option<String> {
-    let parsed = if endpoint.contains("://") {
-        Url::parse(endpoint).ok()?
-    } else {
+    if !endpoint.contains("://") {
         let (user_host, path) = endpoint.split_once(':')?;
-        if !user_host.contains('@') {
+        let (user, host) = user_host.split_once('@')?;
+        if !valid_origin_component(user)
+            || !valid_origin_component(host)
+            || !valid_origin_path(path)
+        {
             return None;
         }
-        Url::parse(&format!(
-            "ssh://{user_host}/{}",
-            path.trim_start_matches('/')
-        ))
-        .ok()?
-    };
+        // GitFlic SaaS documents exactly this SSH route as the HTTPS clone counterpart.
+        if user == "git" && host.eq_ignore_ascii_case("gitflic.ru") && gitflic_cloud_project(path) {
+            return Some(format!("https://gitflic.ru/project/{path}"));
+        }
+        // SCP-style paths are relative to the SSH user's home unless they begin with '/'.
+        return Some(format!("scp:{user}@{}:{path}", host.to_ascii_lowercase()));
+    }
+    let parsed = Url::parse(endpoint).ok()?;
+    let (_, raw_location) = endpoint.split_once("://")?;
+    let (_, raw_path) = raw_location.split_once('/')?;
     if !matches!(parsed.scheme(), "http" | "https" | "ssh")
         || parsed.password().is_some()
-        || (!parsed.username().is_empty() && parsed.scheme() != "ssh")
+        || (parsed.scheme() == "ssh" && !valid_origin_component(parsed.username()))
+        || (parsed.scheme() != "ssh" && !parsed.username().is_empty())
         || parsed.query().is_some()
         || parsed.fragment().is_some()
+        || !valid_origin_path(raw_path)
     {
         return None;
     }
-    let path = parsed.path().trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    if path.split('/').count() < 2
-        || path.split('/').any(|part| {
-            part.is_empty()
-                || !part
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-        })
-    {
-        return None;
-    }
-    let host = parsed.host_str()?;
-    let host = parsed
-        .port()
-        .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
-    Some(format!("{host}/{path}"))
+    parsed.host_str()?;
+    Some(parsed.to_string())
+}
+
+fn gitflic_cloud_project(path: &str) -> bool {
+    !path.starts_with('/') && path.ends_with(".git") && path.split('/').count() == 2
+}
+
+fn valid_origin_path(path: &str) -> bool {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    path.split('/').count() >= 2 && path.split('/').all(valid_origin_component)
+}
+
+fn valid_origin_component(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
 }
 
 #[cfg(test)]
@@ -266,31 +290,74 @@ mod tests {
         assert!(parse_refs(refs.trim_end().as_bytes()).is_none());
         assert!(parse_refs(format!("{refs}{oid}\trefs/heads/bad..name\n").as_bytes()).is_none());
         assert!(parse_refs(b"").is_none());
+        let legacy = format!("{oid}\trefs/heads/feature/K/demo\n");
+        assert_eq!(
+            parse_refs(legacy.as_bytes()).unwrap(),
+            BTreeSet::from(["feature-demo".into(), "feature-k-demo".into()])
+        );
     }
 
     #[test]
-    fn repository_identity_ignores_transport_and_rejects_embedded_http_credentials() {
-        assert_eq!(
-            repository_identity("git@git.example:org/project.git"),
-            repository_identity("https://git.example/org/project")
-        );
+    fn repository_identity_separates_ssh_users_paths_and_transports() {
+        let identities = [
+            "git@git.example:org/project.git",
+            "git@git.example:/org/project.git",
+            "alice@git.example:org/project.git",
+            "ssh://git@git.example/org/project.git",
+            "ssh://alice@git.example/org/project.git",
+            "https://git.example/org/project",
+            "https://git.example/org/project.git",
+        ]
+        .into_iter()
+        .map(|origin| repository_identity(origin).unwrap())
+        .collect::<BTreeSet<_>>();
+        assert_eq!(identities.len(), 7);
         assert!(repository_identity("https://token@git.example/org/project.git").is_none());
         assert!(repository_identity("ext::arbitrary transport").is_none());
+        let gitflic = repository_identity("https://gitflic.ru/project/team/project.git");
+        assert_eq!(
+            repository_identity("git@gitflic.ru:team/project.git"),
+            gitflic
+        );
+        assert_ne!(
+            repository_identity("alice@gitflic.ru:team/project.git"),
+            gitflic
+        );
+        assert_ne!(
+            repository_identity("git@gitflic.ru:/team/project.git"),
+            gitflic
+        );
     }
 
     #[tokio::test]
     async fn verified_gitlab_and_gitflic_contexts_resolve_without_checkout() {
         let variables = std::collections::BTreeMap::from([
-            ("CI_SERVER_URL", "https://git.example"), ("CI_PROJECT_NAMESPACE", "team"),
-            ("CI_PROJECT_NAME", "project"), ("CI_COMMIT_REF_NAME", "feature/demo"),
-            ("CI_PIPELINE_ID", "37"), ("CI_COMMIT_SHA", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ("CI_SERVER_URL", "https://git.example"),
+            ("CI_PROJECT_NAMESPACE", "team"),
+            ("CI_PROJECT_NAME", "project"),
+            ("CI_COMMIT_REF_NAME", "feature/demo"),
+            ("CI_PIPELINE_ID", "37"),
+            ("CI_COMMIT_SHA", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         ]);
         let get = |name: &str| variables.get(name).map(|value| (*value).to_owned());
         let dir = tempfile::tempdir().unwrap();
-        for context in [CiContext::from_gitlab(get).unwrap(), CiContext::from_gitflic(get).unwrap()] {
+        for context in [
+            CiContext::from_gitlab(get).unwrap(),
+            CiContext::from_gitflic(get).unwrap(),
+        ] {
             let source = BranchSource::new(dir.path(), context_remote(&context));
-            let result = source.resolve(&CancellationToken::new(), Instant::now() + std::time::Duration::from_secs(2)).await.unwrap();
-            assert_eq!(result.identity, "git.example/team/project");
+            let result = source
+                .resolve(
+                    &CancellationToken::new(),
+                    Instant::now() + std::time::Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            let expected = match context.provider {
+                CiProvider::Gitlab => "https://git.example/team/project.git",
+                CiProvider::Gitflic => "https://git.example/project/team/project.git",
+            };
+            assert_eq!(result.identity, expected);
             assert_eq!(context.ref_slug(), "feature-demo");
         }
     }
@@ -307,8 +374,15 @@ mod tests {
                 request.push(stream.read_u8().await.unwrap());
             }
             assert!(request.starts_with(b"GET /team/repo.git/info/refs"));
-            let body = format!("{}\trefs/heads/feature/one\n{}\trefs/heads/main\n", "a".repeat(40), "b".repeat(40));
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let body = format!(
+                "{}\trefs/heads/feature/one\n{}\trefs/heads/main\n",
+                "a".repeat(40),
+                "b".repeat(40)
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
             stream.write_all(response.as_bytes()).await.unwrap();
         });
         let dir = tempfile::tempdir().unwrap();
@@ -316,8 +390,10 @@ mod tests {
         let cancel = CancellationToken::new();
         let deadline = Instant::now() + std::time::Duration::from_secs(8);
         let repo = source.resolve(&cancel, deadline).await.unwrap();
-        assert_eq!(repo.branch_ids(&cancel, deadline).await,
-            Some(BTreeSet::from(["feature-one".into(), "main".into()])));
+        assert_eq!(
+            repo.branch_ids(&cancel, deadline).await,
+            Some(BTreeSet::from(["feature-one".into(), "main".into()]))
+        );
         server.await.unwrap();
     }
 }

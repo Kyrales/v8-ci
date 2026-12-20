@@ -341,7 +341,7 @@ mod tests {
             let index_calls = AtomicUsize::new(0);
             let detail_calls = AtomicUsize::new(0);
             let evidence = Provenance {
-                repository: format!("{addr}/team/repo"),
+                repository: format!("http://{addr}/team/repo.git"),
                 branch: "old".into(),
             };
             loop {

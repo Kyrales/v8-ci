@@ -355,6 +355,8 @@ internal sealed class StageSettingsDraft
     {
         if (IsAllure && AllureAuthEnabled) ValidateAllureCredentials();
         var variables = new Dictionary<string, string>(pending, StringComparer.OrdinalIgnoreCase);
+        var hasCredentialDraft = Fields.Where(IsAllureCredential).Any(field =>
+            field.Variable is { } name && (variables.ContainsKey(name) || field.Changed && !field.IsSuggested));
         var keepAllureIncomplete = false;
         if (newAllureSettings)
         {
@@ -362,7 +364,7 @@ internal sealed class StageSettingsDraft
                 string.IsNullOrWhiteSpace(Value(field)));
             if (missing is not null)
             {
-                if (Fields.Any(field => field.Changed && !field.IsSuggested))
+                if (hasCredentialDraft || Fields.Any(field => field.Changed && !field.IsSuggested))
                     throw new InvalidOperationException($"Для сохранения настроек Allure заполните поле «{missing.Label}».");
                 keepAllureIncomplete = true;
                 if (variables.Count == 0) return;
@@ -379,7 +381,8 @@ internal sealed class StageSettingsDraft
         if (IsAllure && !AllureAuthEnabled)
         {
             var hasAuth = documents.ReadYamlScalar(documents.ConfigurationPath, ["report", "publish", "allure", "auth", "enabled"]) is not null;
-            edits.RemoveAll(f => IsAllureCredential(f) && (!hasAuth || f.IsSuggested));
+            if (!hasAuth && hasCredentialDraft) edits.Add(AllureField("auth.enabled"));
+            if (!hasCredentialDraft) edits.RemoveAll(f => IsAllureCredential(f) && (!hasAuth || f.IsSuggested));
         }
         foreach (var group in fieldsToSave.GroupBy(f => f.Group))
         {

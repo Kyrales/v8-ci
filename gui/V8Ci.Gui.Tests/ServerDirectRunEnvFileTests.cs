@@ -37,7 +37,9 @@ public sealed class ServerDirectRunEnvFileTests
     [InlineData(true, "publish", true)]
     [InlineData(false, "publish", false)]
     [InlineData(true, "hook", false)]
-    public void AllureCredentialsAreForwardedOnlyForSelectedAuthorizedPublication(bool auth, string selected, bool expected)
+    [InlineData(false, "publish", false, true)]
+    [InlineData(true, "publish", true, true)]
+    public void AllureCredentialsAreForwardedOnlyForSelectedAuthorizedPublication(bool auth, string selected, bool expected, bool legacy = false)
     {
         var config = System.Text.Json.Nodes.JsonNode.Parse("""
             {
@@ -51,6 +53,12 @@ public sealed class ServerDirectRunEnvFileTests
             }
             """)!.AsObject();
         config["report"]!["publish"]!["allure"]!["auth"]!["enabled"] = auth;
+        if (legacy)
+        {
+            config["version"] = 1;
+            config["allure"] = config["report"]!["publish"]!["allure"]!.DeepClone();
+            config.Remove("report");
+        }
         var names = ServerDirectRun.CollectUsedEnvironmentNames(config, new(), "ci", [selected]);
         Assert.Equal(expected, names.Contains("CUSTOM_USER"));
         Assert.Equal(expected, names.Contains("CUSTOM_PASSWORD"));

@@ -444,6 +444,33 @@ public sealed class StageSettingsTests : IDisposable
     }
 
     [Fact]
+    public void AllureBranchSlugMatchesCliForNonAsciiLetters() =>
+        Assert.Equal("feature-demo", EnvironmentWorkspace.AllureProjectIdFromBranch("feature/K/demo"));
+
+    [Fact]
+    public async Task AllureFirstDisablePreservesEnteredCredentialsWithoutForwardingThem()
+    {
+        var documents = await Load();
+        File.WriteAllText(Path.Combine(root, ".env"), "EXISTING=ok\n");
+        var env = await EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
+        var settings = new StageSettingsDraft(documents, env, "report.publish");
+        StageField Field(string key) => settings.Fields.Single(f => f.Key.EndsWith("." + key));
+        settings.EditVariable(Field("service_url"), "http://localhost:5050/");
+        Field("enabled").Text = "true";
+        settings.EditVariable(Field("username"), "admin");
+        settings.Bind(Field("password"), "CUSTOM_ACCESS");
+        settings.EditVariable(Field("password"), "secret-canary");
+        Field("enabled").Text = "false";
+        settings.Save();
+        Assert.Contains("enabled: false", documents.Get("v8ci.yaml").Draft);
+        Assert.Contains("${CUSTOM_ACCESS}", documents.Get("v8ci.yaml").Draft);
+        Assert.DoesNotContain("secret-canary", documents.Get(".env").Draft);
+        Assert.DoesNotContain("CUSTOM_ACCESS", (await env.CreateSnapshotAsync(new Dictionary<string, string>())).Keys);
+        settings = new StageSettingsDraft(documents, env, "report.publish");
+        Assert.Equal("secret-canary", settings.Value(Field("password")));
+    }
+
+    [Fact]
     public async Task AllureProbeUsesUncommittedDraftAndClearsDisabledCredentials()
     {
         var documents = await Load();

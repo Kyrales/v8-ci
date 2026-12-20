@@ -313,12 +313,12 @@ def build_worker_environment(base_env, request, root=None):
         var names = new HashSet<string>(StringComparer.Ordinal);
         var selectedSteps = SelectedPipelineSteps.Read(effective["pipelines"]?[pipeline], onlyStages).ToArray();
         var referenceSource = effective;
-        if (effective["report"]?["publish"]?["allure"]?["auth"] is JsonObject auth &&
+        if (V8Ci.Gui.Security.EnvironmentWorkspace.AllureSettings(effective)?["auth"] is JsonObject auth &&
             (auth["enabled"] is not JsonValue enabled || !enabled.TryGetValue<bool>(out var value) || !value ||
              !selectedSteps.Any(step => step.Kind == "report.publish")))
         {
             referenceSource = (JsonObject)effective.DeepClone();
-            ((JsonObject)referenceSource["report"]!["publish"]!["allure"]!).Remove("auth");
+            V8Ci.Gui.Security.EnvironmentWorkspace.AllureSettings(referenceSource)!.Remove("auth");
         }
         CollectNodeReferences(referenceSource, names);
         CollectNodeReferences(runnerConfig, names);
