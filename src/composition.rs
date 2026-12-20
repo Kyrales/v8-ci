@@ -1436,7 +1436,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                         .branch_context
                         .as_ref()
                         .map(|(branch, _)| branch.clone()),
-                ),
+                )
+                .with_cleanup(self.active_stage_log()),
             Err(error) => return infra(&self.config.redactions, "report.configure", error),
         };
         let request = ReportRequest {

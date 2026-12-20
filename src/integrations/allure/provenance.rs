@@ -21,7 +21,7 @@ pub(crate) struct Provenance {
 }
 
 impl Provenance {
-    fn marker(&self) -> String {
+    pub(super) fn marker(&self) -> String {
         let hex = |value: &str| {
             value
                 .bytes()
@@ -117,6 +117,17 @@ impl AllurePublisher {
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> Option<Provenance> {
+        self.project_evidence(id, cancel, deadline)
+            .await
+            .map(|(_, evidence)| evidence)
+    }
+
+    pub(super) async fn project_evidence(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Option<(u64, Provenance)> {
         if !valid_project_id(id) {
             return None;
         }
@@ -132,6 +143,11 @@ impl AllurePublisher {
         if detail.id != id || !valid_history(&detail.reports_id) {
             return None;
         }
+        let report_number = detail
+            .reports_id
+            .iter()
+            .filter_map(|id| id.parse::<u64>().ok())
+            .max()?;
         let mut evidence = None;
         for report in detail.reports_id {
             let path = format!("{base}/reports/{report}/widgets/environment.json");
@@ -149,7 +165,7 @@ impl AllurePublisher {
             }
             evidence = Some(latest);
         }
-        evidence
+        Some((report_number, evidence?))
     }
 }
 
@@ -199,31 +215,67 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires an isolated Allure Docker Service 2.44.0 at V8CI_TEST_ALLURE_URL"]
     async fn repeated_publication_preserves_metadata_and_unknown_origin() {
-        let endpoint = std::env::var("V8CI_TEST_ALLURE_URL").unwrap().parse().unwrap();
+        let endpoint = std::env::var("V8CI_TEST_ALLURE_URL")
+            .unwrap()
+            .parse()
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let id = format!("v8ci35-origin-{}", std::process::id());
         let path = dir.path().join(PROPERTIES);
         std::fs::write(&path, "custom.setting=keep\n").unwrap();
-        let base = AllurePublisher::new(endpoint, id.clone(), dir.path().join("locks"),
-            Duration::from_secs(15), Duration::from_secs(3)).unwrap().with_lock_mode(LockMode::Local);
-        let source = super::super::git::BranchSource::new(dir.path(), Some("https://git.example/group/project.git".into()));
+        let base = AllurePublisher::new(
+            endpoint,
+            id.clone(),
+            dir.path().join("locks"),
+            Duration::from_secs(15),
+            Duration::from_secs(3),
+        )
+        .unwrap()
+        .with_lock_mode(LockMode::Local);
+        let source = super::super::git::BranchSource::new(
+            dir.path(),
+            Some("https://git.example/group/project.git".into()),
+        );
         let cancel = CancellationToken::new();
         let deadline = || Instant::now() + Duration::from_secs(90);
         let mut observed = vec![];
         for index in 0..4 {
-            let publisher = base.clone().with_provenance(source.clone(), (index != 2).then(|| id.clone()));
-            let request = ReportRequest { results_root: dir.path().into(), results: vec![path.clone()] };
-            publisher.publish(request, PublishMode::Live, cancel.clone(), deadline()).await.unwrap();
+            let publisher = base
+                .clone()
+                .with_provenance(source.clone(), (index != 2).then(|| id.clone()));
+            let request = ReportRequest {
+                results_root: dir.path().into(),
+                results: vec![path.clone()],
+            };
+            publisher
+                .publish(request, PublishMode::Live, cancel.clone(), deadline())
+                .await
+                .unwrap();
             let evidence = base.project_provenance(&id, &cancel, deadline()).await;
             let body = base.expect_success(Method::GET,
                 &format!("allure-docker-service/projects/{id}/reports/latest/widgets/environment.json"),
                 None, &cancel, deadline()).await.unwrap();
             let entries: Vec<Property> = serde_json::from_slice(&body).unwrap();
-            observed.push((evidence.is_some(), entries.iter().any(|entry| entry.name == "custom.setting" && entry.values == ["keep"])));
+            observed.push((
+                evidence.is_some(),
+                entries
+                    .iter()
+                    .any(|entry| entry.name == "custom.setting" && entry.values == ["keep"]),
+            ));
         }
-        base.expect_success(Method::DELETE, &format!("allure-docker-service/projects/{id}"),
-            None, &cancel, deadline()).await.unwrap();
-        assert_eq!(observed, [(true,true), (true,true), (false,true), (false,true)]);
+        base.expect_success(
+            Method::DELETE,
+            &format!("allure-docker-service/projects/{id}"),
+            None,
+            &cancel,
+            deadline(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            observed,
+            [(true, true), (true, true), (false, true), (false, true)]
+        );
     }
 
     #[tokio::test]

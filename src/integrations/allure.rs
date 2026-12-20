@@ -3,6 +3,7 @@ use super::{
     PublicationEvidence, ReportPublication, ReportPublisher, ReportRequest, reject_reparse_chain,
 };
 mod auth;
+mod cleanup;
 pub(crate) mod git;
 pub(crate) mod provenance;
 use crate::config::{AllureAuth, LockMode, PublishMode};
@@ -34,6 +35,8 @@ pub struct AllurePublisher {
     lock_timeout: Duration,
     lock_mode: LockMode,
     provenance: Option<(git::BranchSource, Option<String>)>,
+    cleanup_enabled: bool,
+    cleanup_log: Option<crate::stage_log::StageLogHandle>,
 }
 
 impl AllurePublisher {
@@ -52,6 +55,8 @@ impl AllurePublisher {
             lock_timeout,
             lock_mode: LockMode::Shared,
             provenance: None,
+            cleanup_enabled: false,
+            cleanup_log: None,
         })
     }
 
@@ -62,6 +67,12 @@ impl AllurePublisher {
 
     pub fn with_lock_mode(mut self, mode: LockMode) -> Self {
         self.lock_mode = mode;
+        self
+    }
+
+    pub(crate) fn with_cleanup(mut self, log: Option<crate::stage_log::StageLogHandle>) -> Self {
+        self.cleanup_enabled = true;
+        self.cleanup_log = log;
         self
     }
 
@@ -90,6 +101,8 @@ impl AllurePublisher {
             lock_timeout,
             lock_mode: LockMode::Local,
             provenance: None,
+            cleanup_enabled: false,
+            cleanup_log: None,
         })
     }
 }
@@ -271,6 +284,9 @@ impl ReportPublisher for AllurePublisher {
             .fetch_emailable(&project, &cancellation, deadline)
             .await;
         drop(lease);
+        if self.cleanup_enabled {
+            session.cleanup(&cancellation).await;
+        }
         Ok(ReportPublication::Published {
             project_id: self.project_id.clone(),
             report_url,

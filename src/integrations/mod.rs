@@ -603,6 +603,32 @@ impl BoundedHttpClient {
         Ok((status, content_type, body))
     }
 
+    pub(crate) async fn head(
+        &self,
+        path: &str,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<reqwest::header::HeaderMap, IntegrationError> {
+        if cancellation.is_cancelled() {
+            return Err(IntegrationError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(IntegrationError::Deadline);
+        }
+        let builder = self.request_builder(Method::HEAD, path)?
+            .header(reqwest::header::CACHE_CONTROL, "no-cache");
+        let response = await_http(builder.send(), cancellation, deadline)
+            .await?
+            .map_err(http_error)?;
+        if response.status().is_redirection() {
+            return Err(IntegrationError::OriginDrift);
+        }
+        if response.status() != StatusCode::OK {
+            return Err(IntegrationError::Remote(response.status()));
+        }
+        Ok(response.headers().clone())
+    }
+
     async fn send_bounded(
         &self,
         builder: reqwest::RequestBuilder,
