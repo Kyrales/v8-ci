@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Media;
 using V8Ci.Gui.Security;
 using static V8Ci.Gui.Configuration.ConfigurationFormView;
@@ -17,7 +18,7 @@ public partial class PipelineDesigner
         try
         {
             var settings = new StageSettingsDraft(form!.Documents, EnvironmentSettings, kind);
-            var dialog = new StageSettingsWindow(settings, Icon(icon), PathPicker);
+            var dialog = new StageSettingsWindow(settings, Icon(icon), PathPicker, RunContext?.ExecutablePath);
             if (Window.GetWindow(this) is { } owner) dialog.Owner = owner;
             if (dialog.ShowDialog() == true)
             {
@@ -41,8 +42,12 @@ internal sealed partial class StageSettingsWindow : Window
     private readonly TextBlock message = new() { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, FontSize = 13 };
     private readonly List<FrameworkElement> migrationOptions = [];
     private readonly List<Action> refreshBindings = [];
+    private readonly List<FrameworkElement> allureCredentials = [];
+    private readonly TextBlock probeMessage = LabelText("");
+    private CancellationTokenSource? activeProbe;
 
-    internal StageSettingsWindow(StageSettingsDraft settings, FrameworkElement icon, Func<string, string?, bool, string?>? picker)
+    internal StageSettingsWindow(StageSettingsDraft settings, FrameworkElement icon, Func<string, string?, bool, string?>? picker,
+        string? executable = null)
     {
         this.settings = settings;
         this.picker = picker;
@@ -62,7 +67,13 @@ internal sealed partial class StageSettingsWindow : Window
         Content = layout;
         var heading = new StackPanel { Orientation = Orientation.Horizontal };
         heading.Children.Add(icon);
-        heading.Children.Add(LabelText(settings.Title, 19, "TextBrush", true));
+        if (settings.IsAllure)
+        {
+            var title = LabelText("Публикация в ", 19, "TextBrush", true);
+            title.Inlines.Add(Link("Allure Docker Service", "https://github.com/fescobar/allure-docker-service"));
+            heading.Children.Add(title);
+        }
+        else heading.Children.Add(LabelText(settings.Title, 19, "TextBrush", true));
         var top = Divider(heading, true);
         DockPanel.SetDock(top, Dock.Top);
         layout.Children.Add(top);
@@ -107,10 +118,76 @@ internal sealed partial class StageSettingsWindow : Window
                 body.Children.Add(Editors(group));
             }
         }
+        if (settings.IsAllure)
+        {
+            var probe = new Button { Content = "Проверить подключение", HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 12, 0, 4) };
+            probe.Click += async (_, _) =>
+            {
+                using var request = new CancellationTokenSource();
+                activeProbe = request;
+                probe.IsEnabled = false;
+                probeMessage.Text = "Проверяем подключение…";
+                probeMessage.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+                try
+                {
+                    var result = await settings.CheckAllureAsync(executable ?? Path.Combine(AppContext.BaseDirectory, "v8-ci.exe"), request.Token);
+                    if (!request.IsCancellationRequested)
+                    {
+                        probeMessage.Text = result.Message;
+                        probeMessage.SetResourceReference(TextBlock.ForegroundProperty, result.Success ? "TextBrush" : "ErrorBrush");
+                    }
+                }
+                catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+                {
+                    if (!request.IsCancellationRequested)
+                    {
+                        probeMessage.Text = ex is InvalidOperationException ? ex.Message : "Не удалось выполнить проверку Allure.";
+                        probeMessage.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");
+                    }
+                }
+                finally
+                {
+                    activeProbe = null;
+                    probe.IsEnabled = true;
+                }
+            };
+            body.Children.Add(probe);
+            AutomationProperties.SetLiveSetting(probeMessage, AutomationLiveSetting.Polite);
+            body.Children.Add(probeMessage);
+            Closed += (_, _) => InvalidateAllureProbe();
+            UpdateAllureCredentials();
+        }
         UpdateMigration();
         var scroll = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         layout.Children.Add(scroll);
+    }
+
+    private Hyperlink Link(string label, string url)
+    {
+        var link = new Hyperlink(new Run(label)) { NavigateUri = new Uri(url) };
+        link.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
+        link.RequestNavigate += (_, args) => Attempt(() =>
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(args.Uri.AbsoluteUri) { UseShellExecute = true }); }
+            catch (System.ComponentModel.Win32Exception) { throw new IOException("Не удалось открыть ссылку."); }
+        });
+        return link;
+    }
+
+    private void UpdateAllureCredentials()
+    {
+        foreach (var panel in allureCredentials)
+            panel.Visibility = settings.AllureAuthEnabled ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void InvalidateAllureProbe()
+    {
+        if (!settings.IsAllure) return;
+        activeProbe?.Cancel();
+        probeMessage.Text = "";
     }
 
     private static Border Divider(UIElement content, bool top)
@@ -182,7 +259,10 @@ internal sealed partial class StageSettingsWindow : Window
         foreach (var field in fields)
         {
             var wide = field.Input is StageInput.Text or StageInput.File or StageInput.Modes or StageInput.Secret
-                or StageInput.Variable or StageInput.VariableFile or StageInput.TokenName or StageInput.Milliseconds || field.Key == "tests.va.fail_fast";
+                or StageInput.Variable or StageInput.VariableFile or StageInput.TokenName or StageInput.Milliseconds ||
+                field.Key == "tests.va.fail_fast" || settings.IsAllure;
+            if (field.Key is "report.publish.allure.service_url" or "report.publish.allure.request_timeout")
+                wide = false;
             if (wide) column = 0;
             if (column == 0) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             var panel = new StackPanel { Margin = new Thickness(column == 0 ? 0 : 7, 9, wide || column == 1 ? 0 : 7, 2),
@@ -201,12 +281,18 @@ internal sealed partial class StageSettingsWindow : Window
             {
                 var note = LabelText(hint, 12);
                 note.Margin = new Thickness(0, 5, 0, 0);
+                if (field.Key == "report.publish.allure.auth.enabled")
+                {
+                    note.Inlines.Add(new Run(" "));
+                    note.Inlines.Add(Link("Инструкция", "https://github.com/fescobar/allure-docker-service#security"));
+                }
                 panel.Children.Add(note);
             }
             Grid.SetRow(panel, grid.RowDefinitions.Count - 1);
             Grid.SetColumn(panel, column);
             Grid.SetColumnSpan(panel, wide ? 2 : 1);
             grid.Children.Add(panel);
+            if (StageSettingsDraft.IsAllureCredential(field)) allureCredentials.Add(panel);
             if (field.Group == "prepare.migration" && field.Input != StageInput.VariableFile) migrationOptions.Add(panel);
             column = wide ? 0 : 1 - column;
         }
@@ -229,7 +315,12 @@ internal sealed partial class StageSettingsWindow : Window
             case StageInput.Flag:
                 var flag = new CheckBox { Content = field.Label, IsChecked = bool.TryParse(field.Text, out var value) && value,
                     VerticalContentAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 8, 0, 2) };
-                flag.Click += (_, _) => field.Text = flag.IsChecked == true ? "true" : "false";
+                flag.Click += (_, _) =>
+                {
+                    field.Text = flag.IsChecked == true ? "true" : "false";
+                    UpdateAllureCredentials();
+                    InvalidateAllureProbe();
+                };
                 return flag;
             case StageInput.Choice:
                 var choice = new ComboBox { ItemsSource = field.Options, SelectedItem = field.Text, MinHeight = 35 };
@@ -250,6 +341,7 @@ internal sealed partial class StageSettingsWindow : Window
                 input.TextChanged += (_, _) =>
                 {
                     field.Text = input.Text;
+                    InvalidateAllureProbe();
                     if (suggestion is not null) suggestion.Visibility = Visibility.Collapsed;
                 };
                 return suggestion is null ? input : WithSuggestionMarker(input, suggestion);

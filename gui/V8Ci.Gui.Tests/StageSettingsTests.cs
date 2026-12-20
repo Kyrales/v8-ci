@@ -215,13 +215,14 @@ public sealed class StageSettingsTests : IDisposable
         notify.Save();
         Assert.DoesNotContain("telegram", documents.Get("v8ci.yaml").Draft);
         var report = new StageSettingsDraft(documents, null, "report.publish");
-        foreach (var field in report.Fields.Where(f => f.Input == StageInput.Variable))
-            field.Text = field.Key.EndsWith("_url") ? "https://example.org" : "test";
+        report.Fields.Single(f => f.Key.EndsWith("_url")).Text = "https://example.org";
         report.Save();
         var yaml = documents.Get("v8ci.yaml");
         Assert.True(yaml.IsSyntaxValid);
         Assert.Contains(Pipeline, yaml.Draft);
-        Assert.Contains("request_timeout: \"30s\"", yaml.Draft);
+        Assert.Contains("request_timeout: \"300s\"", yaml.Draft);
+        Assert.Contains("live", yaml.Draft);
+        Assert.DoesNotContain("auth:", yaml.Draft);
         Assert.Contains("web-client", yaml.Draft);
         Assert.DoesNotContain("providers", yaml.Draft);
         Assert.False(StageSettingsDraft.Supports("exec"));
@@ -358,7 +359,7 @@ public sealed class StageSettingsTests : IDisposable
         var settings = new StageSettingsDraft(documents, environment, "report.publish");
         settings.Save();
         Assert.False(documents.IsDirty);
-        Assert.Equal(["Режим публикации", "Таймаут запроса, с", "Адрес сервиса"], settings.Fields.Select(f => f.Label));
+        Assert.Equal(["Адрес сервиса", "Таймаут публикации, с", "Включена авторизация", "Логин", "Пароль"], settings.Fields.Select(f => f.Label));
         var url = settings.Fields.Single(field => field.Key.EndsWith(".service_url"));
         Assert.DoesNotContain("ALLURE_LOCK_ROOT", settings.Variables(url));
         settings.EditVariable(url, "https://allure.example.org");
@@ -372,6 +373,99 @@ public sealed class StageSettingsTests : IDisposable
         Assert.Null(environment.ReadValue("ALLURE_PROJECT_ID"));
         Assert.Equal("F:/old/path", environment.ReadValue("ALLURE_LOCK_ROOT"));
         Assert.Equal("ALLURE_LOCK_ROOT=F:/old/path\n", await File.ReadAllTextAsync(envPath));
+    }
+
+    [Fact]
+    public async Task AllureAuthPreservesExplicitModeAndDoesNotSaveDisabledDefaults()
+    {
+        var documents = await Load(Report.Replace("request_timeout:", "publish_mode: dry-run\n      request_timeout:"));
+        var environment = await EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
+        var settings = new StageSettingsDraft(documents, environment, "report.publish");
+        Assert.DoesNotContain(settings.Fields, f => f.Key.EndsWith("publish_mode"));
+        settings.Fields.Single(f => f.Input == StageInput.Seconds).Text = "60";
+        settings.Save();
+        var yaml = documents.Get("v8ci.yaml").Draft;
+        Assert.Contains("publish_mode: dry-run", yaml);
+        Assert.DoesNotContain("auth:", yaml);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AllureAuthDraftProtectsCredentialsIncludingCustomParameters(bool plain)
+    {
+        var documents = await Load();
+        if (plain) File.WriteAllText(Path.Combine(root, ".env"), "EXISTING=ok\n");
+        var env = await EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
+        var settings = new StageSettingsDraft(documents, env, "report.publish");
+        StageField Field(string key) => settings.Fields.Single(f => f.Key.EndsWith("." + key));
+        settings.EditVariable(Field("service_url"), "http://localhost:5050/");
+        Assert.Equal("ALLURE_USERNAME", Field("username").Variable);
+        Assert.Equal("ALLURE_PASSWORD", Field("password").Variable);
+        Field("enabled").Text = "true";
+        Assert.Throws<InvalidOperationException>(settings.Save);
+        settings.Bind(Field("password"), "CUSTOM_ACCESS");
+        settings.EditVariable(Field("username"), "admin");
+        settings.EditVariable(Field("password"), "never-in-plaintext");
+        Assert.False(documents.IsDirty);
+        settings.Save();
+        var yaml = documents.Get("v8ci.yaml").Draft;
+        Assert.Contains("enabled: true", yaml);
+        Assert.Contains("${CUSTOM_ACCESS}", yaml);
+        Assert.Contains("${ALLURE_USERNAME}", yaml);
+        Assert.DoesNotContain("never-in-plaintext", yaml);
+        Assert.Equal("never-in-plaintext", env.ReadValue("CUSTOM_ACCESS"));
+        Assert.Equal("never-in-plaintext", (await env.CreateSnapshotAsync(new Dictionary<string,string>()))["CUSTOM_ACCESS"]);
+        Assert.Equal(EnvValueKind.SecretReference, env.Current.Entries.Single(e => e.Name == "CUSTOM_ACCESS").Kind);
+        if (plain) Assert.DoesNotContain("never-in-plaintext", documents.Get(".env").Draft);
+        PolicyDraft Policy() => new PolicyBuilder(root).Build(documents.Project, documents, false);
+        Assert.Contains("CUSTOM_ACCESS", Policy().AllowedEnv);
+        settings = new StageSettingsDraft(documents, env, "report.publish");
+        Field("enabled").Text = "false";
+        settings.Save();
+        Assert.DoesNotContain("CUSTOM_ACCESS", Policy().AllowedEnv);
+        Assert.DoesNotContain("CUSTOM_ACCESS", (await env.CreateSnapshotAsync(new Dictionary<string,string>())).Keys);
+        settings = new StageSettingsDraft(documents, env, "report.publish");
+        Assert.Equal("never-in-plaintext", settings.Value(Field("password")));
+        Field("enabled").Text = "true";
+        settings.EditVariable(Field("password"), "replacement");
+        settings.Save();
+        Assert.Equal("replacement", env.ReadValue("CUSTOM_ACCESS"));
+        settings = new StageSettingsDraft(documents, env, "report.publish");
+        settings.EditVariable(Field("password"), "");
+        Field("enabled").Text = "false";
+        settings.Save();
+        Assert.True(string.IsNullOrEmpty(env.ReadValue("CUSTOM_ACCESS")));
+        env.Remove("CUSTOM_ACCESS");
+        env.Set("CUSTOM_ACCESS", EnvValueKind.Value, "environment-edit");
+        Assert.Equal(EnvValueKind.SecretReference, env.Current.Entries.Single(e => e.Name == "CUSTOM_ACCESS").Kind);
+        Assert.Equal("environment-edit", env.ReadValue("CUSTOM_ACCESS"));
+        if (plain) Assert.DoesNotContain("environment-edit", documents.Get(".env").Draft);
+    }
+
+    [Fact]
+    public async Task AllureProbeUsesUncommittedDraftAndClearsDisabledCredentials()
+    {
+        var documents = await Load();
+        File.WriteAllText(Path.Combine(root, ".env"), "EXISTING=ok\n");
+        var environment = await EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
+        var draft = new StageSettingsDraft(documents, environment, "report.publish");
+        StageField Field(string key) => draft.Fields.Single(f => f.Key.EndsWith("." + key));
+        draft.EditVariable(Field("service_url"), "http://localhost:5050/new");
+        Field("enabled").Text = "true";
+        draft.EditVariable(Field("username"), "unsaved-admin");
+        draft.EditVariable(Field("password"), "unsaved-password");
+        var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
+        var result = await draft.CheckAllureAsync(executable, CancellationToken.None);
+        Assert.True(result.Success);
+        Assert.Contains("Allure with credentials", result.Message);
+        Assert.DoesNotContain("unsaved-password", result.Message);
+        Field("enabled").Text = "false";
+        result = await draft.CheckAllureAsync(executable, CancellationToken.None);
+        Assert.True(result.Success);
+        Assert.Equal("Allure without credentials", result.Message);
+        Assert.False(documents.IsDirty);
+        Assert.Null(environment.ReadValue("ALLURE_PASSWORD"));
     }
 
     [Fact]

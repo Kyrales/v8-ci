@@ -76,6 +76,7 @@ public sealed class CliInvocation
         this.process = process; Identity = identity;
         readOnlyProbe = snapshot.Kind == OperationKind.Plan && (snapshot.Arguments.SequenceEqual(new[] { "--version" }) ||
             snapshot.Arguments.SequenceEqual(new[] { "--help" }) || snapshot.Arguments.Count == 2 && snapshot.Arguments[1] == "--help" ||
+            snapshot.Arguments.SequenceEqual(new[] { "allure-check" }) ||
             DockerRuntime.IsInspectionArguments(snapshot.Arguments) ||
             snapshot.Arguments.Count >= 5 && snapshot.Arguments[0] == "--config" &&
             snapshot.Arguments[2] == "plan" && snapshot.Arguments[^1] == "--draft-stdin" ||

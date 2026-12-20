@@ -34,6 +34,30 @@ public sealed class ServerDirectRunEnvFileTests
     }
 
     [Theory]
+    [InlineData(true, "publish", true)]
+    [InlineData(false, "publish", false)]
+    [InlineData(true, "hook", false)]
+    public void AllureCredentialsAreForwardedOnlyForSelectedAuthorizedPublication(bool auth, string selected, bool expected)
+    {
+        var config = System.Text.Json.Nodes.JsonNode.Parse("""
+            {
+                "report": {"publish": {"allure": {"auth": {
+                    "enabled": false, "username": "${CUSTOM_USER}", "password": "${CUSTOM_PASSWORD}"
+                }}}},
+                "pipelines": {"ci": {"steps": [
+                    {"id": "publish", "step": "report.publish"},
+                    {"id": "hook", "step": "exec", "env": ["OTHER_ENV"]}
+                ]}}
+            }
+            """)!.AsObject();
+        config["report"]!["publish"]!["allure"]!["auth"]!["enabled"] = auth;
+        var names = ServerDirectRun.CollectUsedEnvironmentNames(config, new(), "ci", [selected]);
+        Assert.Equal(expected, names.Contains("CUSTOM_USER"));
+        Assert.Equal(expected, names.Contains("CUSTOM_PASSWORD"));
+        Assert.Equal(selected == "hook", names.Contains("OTHER_ENV"));
+    }
+
+    [Theory]
     [InlineData(false, null)]
     [InlineData(true, "")]
     public void ValidateCiEnvFilePath_MissingOrEmpty_ReturnsNull(bool present, string? value)

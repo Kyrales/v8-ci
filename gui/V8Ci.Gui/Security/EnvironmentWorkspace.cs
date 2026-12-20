@@ -16,6 +16,7 @@ public sealed class EnvironmentWorkspace
         public string Name { get; set; } = "";
         public EnvValueKind Kind { get; set; }
         public string? Value { get; set; }
+        public bool ProtectInPlainSource { get; set; }
     }
     private sealed class StoredEnvironment
     {
@@ -131,10 +132,13 @@ public sealed class EnvironmentWorkspace
         get
         {
             var stored = ReadStored();
-            if (stored.Source == EnvironmentSource.PlainFile) return EnvDocument.Parse(documents.Get(stored.PlainPath!).Draft);
-            var env = EnvDocument.Parse("");
+            var env = stored.Source == EnvironmentSource.PlainFile
+                ? EnvDocument.Parse(documents.Get(stored.PlainPath!).Draft) : EnvDocument.Parse("");
             foreach (var entry in stored.Entries)
+            {
+                if (stored.Source == EnvironmentSource.PlainFile && !entry.ProtectInPlainSource) continue;
                 env.Set(entry.Name, entry.Kind, entry.Kind == EnvValueKind.SecretReference ? entry.Name : entry.Value);
+            }
             return env;
         }
     }
@@ -142,14 +146,42 @@ public sealed class EnvironmentWorkspace
     public string? ReadValue(string name)
     {
         var stored = ReadStored();
-        if (stored.Source == EnvironmentSource.PlainFile) return Current[name];
         var entry = stored.Entries.FirstOrDefault(entry => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (stored.Source == EnvironmentSource.PlainFile && entry?.ProtectInPlainSource != true)
+            return Current[name];
         return entry?.Kind switch { EnvValueKind.Unset or null => null, EnvValueKind.Empty => "", _ => entry.Value };
+    }
+    internal void SetProtectedSecret(string name, string value)
+    {
+        if (!EnvDocument.ValidName(name) || value.Contains('\0') || Encoding.UTF8.GetByteCount(value) > 512 * 1024)
+            throw new ArgumentException("Недопустимое значение переменной.");
+        var stored = ReadStored();
+        if (stored.Source == EnvironmentSource.PlainFile)
+        {
+            var plain = EnvDocument.Parse(documents.Get(stored.PlainPath!).Draft);
+            if (plain.Entries.Any(entry => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+            {
+                plain.Set(name, EnvValueKind.Unset, null);
+                documents.SetDraft(stored.PlainPath!, plain.Text);
+            }
+        }
+        stored.Entries.RemoveAll(entry => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        stored.Entries.Add(new() { Name = name, Kind = value.Length == 0 ? EnvValueKind.Empty : EnvValueKind.SecretReference,
+            Value = value, ProtectInPlainSource = true });
+        WriteStored(stored);
     }
     public void Set(string name, EnvValueKind kind, string? value)
     {
         if (value is not null && (value.Contains('\0') || Encoding.UTF8.GetByteCount(value) > 512 * 1024)) throw new ArgumentException("Недопустимое значение переменной.");
         var stored = ReadStored();
+        var allurePassword = ProjectFieldBinding.Reference(documents.ReadYamlScalar(documents.ConfigurationPath,
+            ["report", "publish", "allure", "auth", "password"]));
+        if (name.Equals(allurePassword, StringComparison.OrdinalIgnoreCase) ||
+            stored.Entries.Any(entry => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && entry.ProtectInPlainSource))
+        {
+            SetProtectedSecret(name, value ?? "");
+            return;
+        }
         if (stored.Source == EnvironmentSource.PlainFile)
         {
             var env = Current;
@@ -175,7 +207,7 @@ public sealed class EnvironmentWorkspace
         {
             var env = Current; env.Set(name, EnvValueKind.Unset, null); documents.SetDraft(stored.PlainPath!, env.Text);
         }
-        else stored.Entries.RemoveAll(entry => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        stored.Entries.RemoveAll(entry => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
         stored.DeclaredNames.RemoveAll(declared => declared.Equals(name, StringComparison.OrdinalIgnoreCase));
         WriteStored(stored);
     }
@@ -193,9 +225,17 @@ public sealed class EnvironmentWorkspace
     public async Task<IReadOnlyDictionary<string, string>> CreateSnapshotAsync(IReadOnlyDictionary<string, string> inherited, IReadOnlyList<string>? onlyStageIds = null, bool includeAllureProjectIdFallback = true)
     {
         var stored = ReadStored();
-        var secrets = stored.Source == EnvironmentSource.Protected ? stored.Entries.Where(entry => entry.Kind == EnvValueKind.SecretReference)
-            .ToDictionary(entry => entry.Name, entry => entry.Value!, StringComparer.OrdinalIgnoreCase) : null;
-        var snapshot = await EnvironmentSnapshot.CreateAsync(documents.Project.Id, Current, inherited, protectedValues: secrets, allowMissingSecrets: onlyStageIds is not null);
+        var secrets = stored.Entries.Where(entry => entry.Kind == EnvValueKind.SecretReference &&
+                (stored.Source == EnvironmentSource.Protected || entry.ProtectInPlainSource))
+            .ToDictionary(entry => entry.Name, entry => entry.Value!, StringComparer.OrdinalIgnoreCase);
+        var current = Current;
+        var inheritedValues = new Dictionary<string, string>(inherited, StringComparer.OrdinalIgnoreCase);
+        foreach (var name in UnusedAllureAuthVariables(onlyStageIds))
+        {
+            current.Set(name, EnvValueKind.Unset, null);
+            inheritedValues.Remove(name);
+        }
+        var snapshot = await EnvironmentSnapshot.CreateAsync(documents.Project.Id, current, inheritedValues, protectedValues: secrets, allowMissingSecrets: onlyStageIds is not null);
         if (!includeAllureProjectIdFallback) return snapshot;
         if (ResolveAllureProjectIdFallback(snapshot, onlyStageIds) is not { } projectId) return snapshot;
         return new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
@@ -229,6 +269,22 @@ public sealed class EnvironmentWorkspace
     }
 
     internal static bool IsLegacyAllureLock(string name) => name.Equals("ALLURE_LOCK_ROOT", StringComparison.OrdinalIgnoreCase);
+
+    internal IEnumerable<string> UnusedAllureAuthVariables(IReadOnlyList<string>? stageKinds)
+    {
+        var document = documents.Get(documents.ConfigurationPath);
+        if (!document.IsSyntaxValid || FieldValidation.ToJson(document.YamlRoot) is not System.Text.Json.Nodes.JsonObject root ||
+            root["report"]?["publish"]?["allure"] is not System.Text.Json.Nodes.JsonObject allure ||
+            allure["auth"] is not System.Text.Json.Nodes.JsonObject auth ||
+            (auth["enabled"]?.ToString() == "true" && (stageKinds is null || stageKinds.Contains("report.publish"))))
+            return [];
+        var names = new[] { auth["username"]?.ToString(), auth["password"]?.ToString() }
+            .OfType<string>().Select(ProjectFieldBinding.Reference).OfType<string>();
+        allure.Remove("auth");
+        var remaining = root.ToJsonString();
+        return names.Where(name => !remaining.Contains("${" + name + "}", StringComparison.OrdinalIgnoreCase) &&
+            !remaining.Contains('"' + name + '"', StringComparison.OrdinalIgnoreCase)).ToArray();
+    }
 
     public bool RequiresAllureProjectId => documents.Get(documents.ConfigurationPath).Draft.Contains("${ALLURE_PROJECT_ID}", StringComparison.Ordinal);
     public bool RequiresAllureFor(IReadOnlyList<string>? onlyStageIds) => RequiresAllureProjectId && (onlyStageIds is null || onlyStageIds.Contains("report.publish", StringComparer.Ordinal));

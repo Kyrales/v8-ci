@@ -149,6 +149,9 @@ public sealed partial class PolicyBuilder(string? policiesRoot = null)
                 }
         var allure = usedSteps.Contains("report.publish") ? root["report"]?["publish"]?["allure"] as JsonObject : null;
         Fields(allure, "report.publish.allure", "service_url", "project_id");
+        if (allure?["auth"] is JsonObject auth && auth["enabled"] is JsonValue enabled &&
+            enabled.TryGetValue<bool>(out var authEnabled) && authEnabled)
+            Fields(auth, "report.publish.allure.auth", "username", "password");
         if (allure?["locks"] is JsonObject reportLocks && Text(reportLocks["root"]) != "${ALLURE_LOCK_ROOT}")
             Lock(reportLocks, "report.publish.allure.locks");
         if (usedSteps.Contains("release.publish"))

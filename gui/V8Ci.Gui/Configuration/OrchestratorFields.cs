@@ -90,6 +90,10 @@ internal static class OrchestratorFields
             Add(prefix + ".request_timeout", "Duration", "Интеграции", "duration");
         }
         Texts("report.publish.allure.", "Интеграции", "service_url", "project_id"); Locks("report.publish.allure.locks", "Интеграции");
+        Add("report.publish.allure.auth", "Object", "Интеграции", "object");
+        Add("report.publish.allure.auth.enabled", "Boolean", "Интеграции", "boolean");
+        Add("report.publish.allure.auth.username", "Text", "Интеграции", "env-reference");
+        Add("report.publish.allure.auth.password", "Text", "Интеграции", "env-reference");
         Add("sonar", "Object", "Интеграции", "object");
         Add("sonar.properties_file", "Path", "Интеграции", "path");
         Add("sonar.server_url", "Text", "Интеграции", "string");
@@ -115,7 +119,8 @@ internal static class OrchestratorFields
         {
             "project", "default_profile", "default_pipeline", "executor", "infobase", "profiles.*.executor", "profiles.*.infobase",
             "prepare.migration.close_epf", "prepare.after.*.cwd", "prepare.after.*.timeout",
-            "report.publish.allure", "release.publish.gitflic", "release.publish.gitflic.registry_token", "release.publish.gitlab", "release.publish.gitlab.registry_token", "notify.send.telegram",
+            "report.publish.allure", "report.publish.allure.auth", "report.publish.allure.auth.username", "report.publish.allure.auth.password",
+            "release.publish.gitflic", "release.publish.gitflic.registry_token", "release.publish.gitlab", "release.publish.gitlab.registry_token", "notify.send.telegram",
             "pipelines.*.*.timeout", "pipelines.*.*.retry", "pipelines.*.*.command", "pipelines.*.*.args", "pipelines.*.*.cwd", "pipelines.*.*.env"
         };
         foreach (var prefix in new[] { "infobase", "profiles.*.infobase" })

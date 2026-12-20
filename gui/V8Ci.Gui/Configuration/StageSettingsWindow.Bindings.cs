@@ -48,6 +48,7 @@ internal sealed partial class StageSettingsWindow
             }
             UpdateSuggestion();
             UpdateMigration();
+            InvalidateAllureProbe();
         }
 
         void UpdateSuggestion() => suggested.Visibility = settings.ShowsSuggestedValue(field)
@@ -98,6 +99,7 @@ internal sealed partial class StageSettingsWindow
                     Attempt(() =>
                     {
                         settings.Bind(field, name);
+                        InvalidateAllureProbe();
                         foreach (var refresh in refreshBindings) refresh();
                         menu.IsOpen = false;
                     });

@@ -101,6 +101,11 @@ internal sealed class StageSettingsDraft
     internal List<StageField> Fields { get; } = [];
     internal string Title { get; }
     internal bool CanEditVariables => environment is not null;
+    internal bool IsAllure => Fields.Any(f => f.Key == AllureGroup + ".service_url");
+    internal bool AllureAuthEnabled => AllureField("auth.enabled").Text == "true";
+    private StageField AllureField(string key) => Fields.Single(f => f.Key == AllureGroup + "." + key);
+    internal static bool IsAllureCredential(StageField field) =>
+        field.Key is AllureGroup + ".auth.username" or AllureGroup + ".auth.password";
     internal static bool Supports(string kind) => kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit" or "v8.test.va"
         or "sonar.scan" or "report.publish" or "release.publish" or "notify.send";
 
@@ -131,7 +136,7 @@ internal sealed class StageSettingsDraft
                 var unit = input == StageInput.Minutes ? 60000 : 1000;
                 if (ms % unit == 0) text = (ms / unit).ToString(CultureInfo.InvariantCulture);
             }
-            var savedDefault = raw is null && (input == StageInput.Modes || required && name == "request_timeout" && group == AllureGroup);
+            var savedDefault = raw is null && (input == StageInput.Modes || required && name == "request_timeout" && group == AllureGroup && newAllureSettings);
             if (overridden)
                 hint = (hint is null ? "" : hint + "\n") +
                     "При локальном запуске значение перекрывается файлом " + Path.GetFileName(local!.Document.Path) +
@@ -144,7 +149,8 @@ internal sealed class StageSettingsDraft
             };
             if (string.IsNullOrWhiteSpace(raw?.ToString()) && (input is StageInput.File or StageInput.VariableFile))
                 field.Text = PathEditor.ExistingStandardFile(key, path) ?? text;
-            if (environment is not null && string.IsNullOrWhiteSpace(text) && AllureVariable(key) is { } variable && !IsPrivate(variable))
+            if (environment is not null && string.IsNullOrWhiteSpace(text) && AllureVariable(key) is { } variable &&
+                (input == StageInput.Secret || !IsPrivate(variable)))
                 field.Text = "${" + variable + "}";
             if (field.Changed) field.SuggestedText = field.Text;
             Fields.Add(field);
@@ -216,11 +222,17 @@ internal sealed class StageSettingsDraft
                 Add("scanner.transport", "Передача файлов", StageInput.Choice, "auto", options: ["auto", "mount", "copy"]);
                 break;
             case "report.publish":
-                Title = "Публикация в Allure";
+                Title = "Публикация в Allure Docker Service";
                 group = AllureGroup;
-                newAllureSettings = string.IsNullOrWhiteSpace(main.ReadValue(["report", "publish", "allure", "project_id"])?.ToString());
-                Publication();
-                Add("service_url", "Адрес сервиса", StageInput.Variable, required: true);
+                newAllureSettings = main.ReadValue(["report", "publish", "allure"]) is null;
+                Add("service_url", "Адрес сервиса", StageInput.Variable, required: true,
+                    hint: "HTTP передаёт данные открытым текстом.");
+                Add("request_timeout", "Таймаут публикации, с", StageInput.Seconds, newAllureSettings ? "300" : "30", true,
+                    hint: "Общее время на вход, ожидание блокировки и публикацию. Увеличьте лимит при большом числе вложений.");
+                Add("auth.enabled", "Включена авторизация", StageInput.Flag, "false",
+                    hint: "Для публикации нужен Admin. Задайте SECURITY_ENABLED=1, SECURITY_USER=admin и SECURITY_PASS=ваш_пароль, затем пересоздайте контейнер.");
+                Add("auth.username", "Логин", StageInput.Variable);
+                Add("auth.password", "Пароль", StageInput.Secret);
                 break;
             case "release.publish":
                 var flic = main.ReadValue(["release", "publish", "gitflic"]) is not null;
@@ -286,6 +298,8 @@ internal sealed class StageSettingsDraft
     private static string? AllureVariable(string key) => key switch
     {
         "report.publish.allure.service_url" => "ALLURE_SERVICE_URL",
+        "report.publish.allure.auth.username" => "ALLURE_USERNAME",
+        "report.publish.allure.auth.password" => "ALLURE_PASSWORD",
         _ => null
     };
 
@@ -319,8 +333,27 @@ internal sealed class StageSettingsDraft
             pending.Remove(previous);
     }
 
+    private void ValidateAllureCredentials()
+    {
+        foreach (var field in Fields.Where(IsAllureCredential))
+            if (field.Variable is null || string.IsNullOrWhiteSpace(Value(field)))
+                throw new InvalidOperationException($"Заполните поле «{field.Label}» и выберите переменную окружения.");
+    }
+
+    internal Task<(bool Success, string Message)> CheckAllureAsync(string executable, CancellationToken ct)
+    {
+        var endpoint = AllureField("service_url");
+        var url = Value(endpoint);
+        endpoint.ValidateUrl(url);
+        if (AllureAuthEnabled) ValidateAllureCredentials();
+        return Execution.AllureProbe.CheckAsync(documents.Project, executable, url,
+            AllureAuthEnabled ? Value(AllureField("auth.username")) : null,
+            AllureAuthEnabled ? Value(AllureField("auth.password")) : null, ct);
+    }
+
     internal void Save()
     {
+        if (IsAllure && AllureAuthEnabled) ValidateAllureCredentials();
         var variables = new Dictionary<string, string>(pending, StringComparer.OrdinalIgnoreCase);
         var keepAllureIncomplete = false;
         if (newAllureSettings)
@@ -329,7 +362,7 @@ internal sealed class StageSettingsDraft
                 string.IsNullOrWhiteSpace(Value(field)));
             if (missing is not null)
             {
-                if (Fields[0].Text != "disabled" || Fields.Any(field => field.Changed && !field.IsSuggested))
+                if (Fields.Any(field => field.Changed && !field.IsSuggested))
                     throw new InvalidOperationException($"Для сохранения настроек Allure заполните поле «{missing.Label}».");
                 keepAllureIncomplete = true;
                 if (variables.Count == 0) return;
@@ -343,6 +376,11 @@ internal sealed class StageSettingsDraft
         var copy = documents.StageSettingsCopy();
         IReadOnlyList<StageField> fieldsToSave = keepAllureIncomplete ? [] : Fields;
         var edits = fieldsToSave.Where(f => f.Changed).ToList();
+        if (IsAllure && !AllureAuthEnabled)
+        {
+            var hasAuth = documents.ReadYamlScalar(documents.ConfigurationPath, ["report", "publish", "allure", "auth", "enabled"]) is not null;
+            edits.RemoveAll(f => IsAllureCredential(f) && (!hasAuth || f.IsSuggested));
+        }
         foreach (var group in fieldsToSave.GroupBy(f => f.Group))
         {
             if (!group.Any(f => f.Changed)) continue;
@@ -370,12 +408,20 @@ internal sealed class StageSettingsDraft
                     throw new InvalidOperationException("Секретную переменную нельзя редактировать в открытом поле.");
                 foreach (var endpoint in related.Where(field => field.Key.EndsWith("_url", StringComparison.Ordinal)))
                     if (value.Length > 0) endpoint.ValidateUrl(value);
+                if (related.Any(f => f.Key == AllureGroup + ".auth.password"))
+                {
+                    workspace.SetProtectedSecret(name, value);
+                    continue;
+                }
                 workspace.Set(name, value.Length == 0 ? EnvValueKind.Empty :
                     IsPrivate(name) ? EnvValueKind.SecretReference : EnvValueKind.Value, value);
             }
         }
         if (newAllureSettings && !keepAllureIncomplete && edits.Count > 0)
+        {
             copy.SetStageValue(copy.ConfigurationPath, ["report", "publish", "allure", "project_id"], "${ALLURE_PROJECT_ID}");
+            copy.SetStageValue(copy.ConfigurationPath, ["report", "publish", "allure", "publish_mode"], JsonValue.Create("live"));
+        }
         var changes = copy.Documents.Where(d => d.Draft != originals[d.Path]).ToArray();
         foreach (var change in changes)
             if (!change.IsSyntaxValid || documents.Get(change.Path).IsReadOnly)
