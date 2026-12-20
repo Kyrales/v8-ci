@@ -299,10 +299,8 @@ impl ReportPublisher for AllurePublisher {
 impl AllurePublisher {
     fn contains_session_data(&self, text: &str) -> bool {
         if self.auth.as_ref().is_some_and(|auth| {
-            [&auth.username, &auth.password].into_iter().any(|value| {
-                let secret = value.expose_secret();
-                !secret.is_empty() && (text.contains(secret) || text.contains(&urlencoding(secret)))
-            })
+            let secret = auth.password.expose_secret();
+            !secret.is_empty() && (text.contains(secret) || text.contains(&urlencoding(secret)))
         }) {
             return true;
         }
