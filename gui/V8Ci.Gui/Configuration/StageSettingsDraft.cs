@@ -323,8 +323,8 @@ internal sealed class StageSettingsDraft
 
     internal void Bind(StageField field, string? name)
     {
-        if (name is null && IsAllureCredential(field))
-            throw new InvalidOperationException("Для учётных данных Allure выберите переменную окружения.");
+        if (name is null && field.Input == StageInput.Secret && IsAllureCredential(field))
+            throw new InvalidOperationException("Для пароля Allure выберите переменную окружения.");
         if (name is not null && !EnvDocument.ValidName(name)) throw new ArgumentException("Некорректное имя переменной.");
         if (name is not null && field.Input is not (StageInput.Secret or StageInput.TokenName) && IsPrivate(name))
             throw new InvalidOperationException("Секретную переменную нельзя выбрать для открытого поля.");
@@ -338,8 +338,10 @@ internal sealed class StageSettingsDraft
     private void ValidateAllureCredentials()
     {
         foreach (var field in Fields.Where(IsAllureCredential))
-            if (field.Variable is null || string.IsNullOrWhiteSpace(Value(field)))
-                throw new InvalidOperationException($"Заполните поле «{field.Label}» и выберите переменную окружения.");
+            if (field.Input == StageInput.Secret && field.Variable is null || string.IsNullOrWhiteSpace(Value(field)))
+                throw new InvalidOperationException(field.Input == StageInput.Secret
+                    ? $"Заполните поле «{field.Label}» и выберите переменную окружения."
+                    : $"Заполните поле «{field.Label}».");
     }
 
     internal Task<(bool Success, string Message)> CheckAllureAsync(string executable, CancellationToken ct)
@@ -358,7 +360,7 @@ internal sealed class StageSettingsDraft
         if (IsAllure && AllureAuthEnabled) ValidateAllureCredentials();
         var variables = new Dictionary<string, string>(pending, StringComparer.OrdinalIgnoreCase);
         var hasCredentialDraft = Fields.Where(IsAllureCredential).Any(field =>
-            field.Variable is { } name && (variables.ContainsKey(name) || field.Changed && !field.IsSuggested));
+            field.Changed && !field.IsSuggested || field.Variable is { } name && variables.ContainsKey(name));
         var keepAllureIncomplete = false;
         if (newAllureSettings)
         {

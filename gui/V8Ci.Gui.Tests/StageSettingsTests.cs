@@ -403,7 +403,6 @@ public sealed class StageSettingsTests : IDisposable
         Assert.Equal("ALLURE_USERNAME", Field("username").Variable);
         Assert.Equal("ALLURE_PASSWORD", Field("password").Variable);
         Assert.Throws<InvalidOperationException>(() => settings.Bind(Field("password"), null));
-        Assert.Throws<InvalidOperationException>(() => settings.Bind(Field("username"), null));
         Assert.Equal("ALLURE_PASSWORD", Field("password").Variable);
         Field("enabled").Text = "true";
         Assert.Throws<InvalidOperationException>(settings.Save);
@@ -473,8 +472,10 @@ public sealed class StageSettingsTests : IDisposable
         Assert.Equal("secret-canary", settings.Value(Field("password")));
     }
 
-    [Fact]
-    public async Task AllureProbeUsesUncommittedDraftAndClearsDisabledCredentials()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AllureProbeUsesUncommittedDraftAndClearsDisabledCredentials(bool literalLogin)
     {
         var documents = await Load();
         File.WriteAllText(Path.Combine(root, ".env"), "EXISTING=ok\n");
@@ -483,7 +484,13 @@ public sealed class StageSettingsTests : IDisposable
         StageField Field(string key) => draft.Fields.Single(f => f.Key.EndsWith("." + key));
         draft.EditVariable(Field("service_url"), "http://localhost:5050/new");
         Field("enabled").Text = "true";
-        draft.EditVariable(Field("username"), "unsaved-admin");
+        if (literalLogin)
+        {
+            draft.EditVariable(Field("username"), "unsaved-admin");
+            draft.Bind(Field("username"), null);
+            Assert.Equal("unsaved-admin", Field("username").Text);
+        }
+        else draft.EditVariable(Field("username"), "unsaved-admin");
         draft.EditVariable(Field("password"), "unsaved-password");
         var executable = Path.Combine(AppContext.BaseDirectory, "TestProcess", "V8Ci.Gui.TestProcess.exe");
         var result = await draft.CheckAllureAsync(executable, CancellationToken.None);
@@ -496,6 +503,15 @@ public sealed class StageSettingsTests : IDisposable
         Assert.Equal("Allure without credentials", result.Message);
         Assert.False(documents.IsDirty);
         Assert.Null(environment.ReadValue("ALLURE_PASSWORD"));
+        Field("enabled").Text = "true";
+        draft.Save();
+        Assert.Contains(literalLogin ? "unsaved-admin" : "${ALLURE_USERNAME}", documents.Get("v8ci.yaml").Draft);
+        Assert.DoesNotContain("unsaved-password", documents.Get("v8ci.yaml").Draft);
+        var reopened = new StageSettingsDraft(documents, environment, "report.publish");
+        var login = reopened.Fields.Single(f => f.Key.EndsWith(".username"));
+        Assert.Equal(literalLogin ? null : "ALLURE_USERNAME", login.Variable);
+        Assert.Equal("unsaved-admin", reopened.Value(login));
+        Assert.True((await reopened.CheckAllureAsync(executable, CancellationToken.None)).Success);
     }
 
     [Fact]

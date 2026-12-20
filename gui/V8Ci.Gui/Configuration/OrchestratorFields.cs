@@ -92,7 +92,7 @@ internal static class OrchestratorFields
         Texts("report.publish.allure.", "Интеграции", "service_url", "project_id"); Locks("report.publish.allure.locks", "Интеграции");
         Add("report.publish.allure.auth", "Object", "Интеграции", "object");
         Add("report.publish.allure.auth.enabled", "Boolean", "Интеграции", "boolean");
-        Add("report.publish.allure.auth.username", "Text", "Интеграции", "env-reference");
+        Add("report.publish.allure.auth.username", "Text", "Интеграции", "string");
         Add("report.publish.allure.auth.password", "Text", "Интеграции", "env-reference");
         Add("sonar", "Object", "Интеграции", "object");
         Add("sonar.properties_file", "Path", "Интеграции", "path");

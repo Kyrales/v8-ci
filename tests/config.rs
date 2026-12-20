@@ -93,6 +93,11 @@ fn allure_auth_only_resolves_enabled_references_and_redacts_values() {
             resolve(auth).expect("no auth reads");
         }
         assert_eq!(env.reads(), before);
+        let literal = resolve("auth: {enabled: true, username: admin, password: '${CUSTOM}'}")
+            .expect("literal Allure username");
+        let auth = literal.allure.unwrap().auth.unwrap();
+        assert_eq!(auth.username.expose_secret(), "admin");
+        assert_eq!(auth.password.expose_secret(), "private-value");
         let on = "auth: {enabled: true, username: '${LOGIN}', password: '${CUSTOM}'}";
         let resolved = resolve(on).expect("valid auth");
         assert_eq!(resolved.redactions.redact("private-value"), "[REDACTED]");
@@ -114,7 +119,9 @@ fn allure_auth_only_resolves_enabled_references_and_redacts_values() {
         for auth in [
             "auth: {enabled: true}",
             "auth: {enabled: false, password: literal}",
-            "auth: {enabled: true, username: admin, password: '${CUSTOM}'}",
+            "auth: {enabled: true, username: admin, password: literal}",
+            "auth: {enabled: true, username: ' ', password: '${CUSTOM}'}",
+            "auth: {enabled: true, username: '${DENIED}', password: '${CUSTOM}'}",
             "auth: {enabled: true, username: '${LOGIN}', password: '${EMPTY}'}",
             "auth: {enabled: true, username: '${LOGIN}', password: '${DENIED}'}",
         ] {

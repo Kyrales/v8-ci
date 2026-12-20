@@ -665,11 +665,7 @@ pub struct RawAllureConfig {
 #[serde(deny_unknown_fields)]
 pub struct RawAllureAuth {
     pub enabled: bool,
-    #[serde(
-        default,
-        deserialize_with = "allure_reference",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     #[serde(
         default,
@@ -684,7 +680,7 @@ fn allure_reference<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D
     let value = String::deserialize(d)?;
     if !matches!(super::SecretRef::from_interpolation(&value), Some(Ok(_))) {
         return Err(serde::de::Error::custom(
-            "Allure credentials require an environment reference",
+            "Allure password requires an environment reference",
         ));
     }
     Ok(Some(value))
