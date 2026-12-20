@@ -261,7 +261,7 @@ internal sealed partial class StageSettingsWindow : Window
             var wide = field.Input is StageInput.Text or StageInput.File or StageInput.Modes or StageInput.Secret
                 or StageInput.Variable or StageInput.VariableFile or StageInput.TokenName or StageInput.Milliseconds ||
                 field.Key == "tests.va.fail_fast" || settings.IsAllure;
-            if (field.Key is "report.publish.allure.service_url" or "report.publish.allure.request_timeout")
+            if (field.Key == "report.publish.allure.request_timeout")
                 wide = false;
             if (wide) column = 0;
             if (column == 0) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });

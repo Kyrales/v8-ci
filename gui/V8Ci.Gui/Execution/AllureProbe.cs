@@ -9,9 +9,12 @@ internal static class AllureProbe
     internal static async Task<(bool Success, string Message)> CheckAsync(ProjectIdentity project,
         string executable, string serviceUrl, string? username, string? password, CancellationToken ct)
     {
+        var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (Environment.GetEnvironmentVariable("SystemRoot") is { } systemRoot)
+            environment["SystemRoot"] = systemRoot;
         var snapshot = new OperationSnapshot(Guid.NewGuid(), project, OperationKind.Plan,
             Path.GetFullPath(executable, project.RepositoryPath), ["allure-check"], project.RepositoryPath,
-            new Dictionary<string, string>(), [], new[] { username, password }.OfType<string>().ToArray());
+            environment, [], new[] { username, password }.OfType<string>().ToArray());
         var invocation = await new CliClient().StartAsync(snapshot, ct).ConfigureAwait(false);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
