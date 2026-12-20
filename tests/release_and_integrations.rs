@@ -2030,7 +2030,7 @@ fn protected_allure_server(
             } else if line.contains("/generate-report?") {
                 (
                     "",
-                    r#"{"data":{"report_url":"https://reports.invalid/report"}}"#,
+                    r#"{"data":{"report_url":"https://reports.invalid/tester"}}"#,
                 )
             } else if line.contains("/emailable-report/") {
                 ("Content-Type: text/html\r\n", "<html>ok</html>")
