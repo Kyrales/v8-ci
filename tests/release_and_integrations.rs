@@ -2097,7 +2097,7 @@ async fn allure_auth_does_not_publish_login_material_in_report_url() {
         ("200 OK", vec![]),
         (
             "200 OK",
-            br#"{"data":{"report_url":"https://reports.invalid/private-cookie"}}"#.to_vec(),
+            br#"{"data":{"report_url":"https://reports.invalid/do-not-print"}}"#.to_vec(),
         ),
     ]);
     let work = tempdir().unwrap();
@@ -2126,7 +2126,7 @@ async fn allure_auth_does_not_publish_login_material_in_report_url() {
             Instant::now() + Duration::from_secs(5),
         )
         .await;
-    assert!(!format!("{publication:?}").contains("private-cookie"));
+    assert!(!format!("{publication:?}").contains("do-not-print"));
 }
 
 #[tokio::test]
@@ -2167,7 +2167,7 @@ async fn allure_auth_covers_every_publication_request_and_never_reuses_login() {
                 ..
             }
         ));
-        assert!(!format!("{publication:?}").contains("private-cookie"));
+        assert!(!format!("{publication:?}").contains("do-not-print"));
     }
     server.join().unwrap();
     for requests in trace.lock().unwrap().chunks(7) {
