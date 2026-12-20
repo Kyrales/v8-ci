@@ -104,7 +104,7 @@ internal sealed partial class StageSettingsWindow
                         menu.IsOpen = false;
                     });
                 }
-                if (!nameOnly && field.Variable is not null)
+                if (!nameOnly && field.Variable is not null && !StageSettingsDraft.IsAllureCredential(field))
                 {
                     var unlink = new MenuItem { Header = "Отвязать переменную" };
                     unlink.Click += (_, _) => Select(null);

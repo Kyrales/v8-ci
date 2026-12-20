@@ -323,6 +323,8 @@ internal sealed class StageSettingsDraft
 
     internal void Bind(StageField field, string? name)
     {
+        if (name is null && IsAllureCredential(field))
+            throw new InvalidOperationException("Для учётных данных Allure выберите переменную окружения.");
         if (name is not null && !EnvDocument.ValidName(name)) throw new ArgumentException("Некорректное имя переменной.");
         if (name is not null && field.Input is not (StageInput.Secret or StageInput.TokenName) && IsPrivate(name))
             throw new InvalidOperationException("Секретную переменную нельзя выбрать для открытого поля.");

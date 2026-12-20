@@ -402,6 +402,9 @@ public sealed class StageSettingsTests : IDisposable
         settings.EditVariable(Field("service_url"), "http://localhost:5050/");
         Assert.Equal("ALLURE_USERNAME", Field("username").Variable);
         Assert.Equal("ALLURE_PASSWORD", Field("password").Variable);
+        Assert.Throws<InvalidOperationException>(() => settings.Bind(Field("password"), null));
+        Assert.Throws<InvalidOperationException>(() => settings.Bind(Field("username"), null));
+        Assert.Equal("ALLURE_PASSWORD", Field("password").Variable);
         Field("enabled").Text = "true";
         Assert.Throws<InvalidOperationException>(settings.Save);
         settings.Bind(Field("password"), "CUSTOM_ACCESS");
