@@ -677,7 +677,9 @@ pub struct RawAllureAuth {
 
 // Reject literals before a disabled or unused integration reaches a CI snapshot.
 fn allure_reference<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    let value = String::deserialize(d)?;
+    let Some(value) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
     if !matches!(super::SecretRef::from_interpolation(&value), Some(Ok(_))) {
         return Err(serde::de::Error::custom(
             "Allure password requires an environment reference",

@@ -114,9 +114,13 @@ impl BranchSource {
 }
 
 fn ci_basic_auth(remote: &str) -> Option<String> {
-    let remote = Url::parse(remote).ok()?;
     let raw = std::env::var("CI_REPOSITORY_URL").ok()?;
-    let supplied = Url::parse(&raw).ok()?;
+    ci_basic_auth_for(remote, &raw)
+}
+
+fn ci_basic_auth_for(remote: &str, repository_url: &str) -> Option<String> {
+    let remote = Url::parse(remote).ok()?;
+    let supplied = Url::parse(repository_url).ok()?;
     if remote.scheme() != "https"
         || supplied.origin() != remote.origin()
         || supplied.path() != remote.path()
@@ -130,7 +134,7 @@ fn ci_basic_auth(remote: &str) -> Option<String> {
     if token.is_empty()
         || !token
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
         return None;
     }
@@ -288,6 +292,31 @@ fn valid_origin_component(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gitlab_job_token_supports_legacy_and_jwt_formats() {
+        let remote = "https://git.example/team/project.git";
+        for token in ["legacy_token-123", "header.payload.signature"] {
+            let repository_url =
+                format!("https://gitlab-ci-token:{token}@git.example/team/project.git");
+            let expected = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                format!("gitlab-ci-token:{token}"),
+            );
+            assert_eq!(
+                super::ci_basic_auth_for(remote, &repository_url),
+                Some(format!("Authorization: Basic {expected}")),
+            );
+            assert!(
+                super::ci_basic_auth_for("https://git.example/team/other.git", &repository_url)
+                    .is_none()
+            );
+            assert!(
+                super::ci_basic_auth_for("https://other.example/team/project.git", &repository_url)
+                    .is_none()
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

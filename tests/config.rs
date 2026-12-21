@@ -88,6 +88,7 @@ fn allure_auth_only_resolves_enabled_references_and_redacts_values() {
         for auth in [
             "",
             "auth: {enabled: false}",
+            "auth: {enabled: false, password: null}",
             "auth: {enabled: false, username: '${ABSENT}', password: '${MISSING}'}",
         ] {
             resolve(auth).expect("no auth reads");
@@ -118,6 +119,7 @@ fn allure_auth_only_resolves_enabled_references_and_redacts_values() {
         }
         for auth in [
             "auth: {enabled: true}",
+            "auth: {enabled: true, username: admin, password: null}",
             "auth: {enabled: false, password: literal}",
             "auth: {enabled: true, username: admin, password: literal}",
             "auth: {enabled: true, username: ' ', password: '${CUSTOM}'}",
