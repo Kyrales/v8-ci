@@ -5,6 +5,23 @@ using System.IO;
 
 Console.OutputEncoding = new UTF8Encoding(false);
 Console.InputEncoding = new UTF8Encoding(false);
+if (args.SequenceEqual(new[] { "allure-check" }))
+{
+    using var input = JsonDocument.Parse(await Console.In.ReadToEndAsync());
+    var config = input.RootElement;
+    if (config.GetProperty("service_url").GetString() != "http://localhost:5050/new") return 2;
+    var username = config.GetProperty("username").GetString();
+    var password = config.GetProperty("password").GetString();
+    if (username is null && password is null)
+    {
+        Console.WriteLine("Allure without credentials");
+        return 0;
+    }
+    if (username != "unsaved-admin" || password != "unsaved-password" ||
+        Environment.GetEnvironmentVariable("ALLURE_PASSWORD") is not null) return 2;
+    Console.WriteLine("Allure with credentials " + password);
+    return 0;
+}
 if (args.Length == 2 && args[0] == "--binary-image-producer")
 {
     var data = Enumerable.Range(0, 65536).Select(i => (byte)i).ToArray();

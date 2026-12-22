@@ -231,6 +231,7 @@ impl CiContext {
                 &format!("{:x}", Sha256::digest(name.as_bytes()))[..12]
             )
         } else {
+            slug.truncate(128);
             slug
         }
     }

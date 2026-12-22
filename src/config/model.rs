@@ -12,6 +12,10 @@ use url::Url;
 pub trait EnvSource: Send + Sync {
     fn get(&self, name: &str) -> Result<Option<String>, EnvError>;
     fn clone_box(&self) -> Box<dyn EnvSource>;
+    #[doc(hidden)]
+    fn allure_branch_context(&self) -> Option<(String, Option<String>)> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -650,9 +654,38 @@ pub struct RawAllureConfig {
     pub project_id: String,
     pub request_timeout: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<RawAllureAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locks: Option<RawLockConfig>,
     #[serde(default)]
     pub publish_mode: PublishMode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawAllureAuth {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "allure_reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub password: Option<String>,
+}
+
+// Reject literals before a disabled or unused integration reaches a CI snapshot.
+fn allure_reference<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let Some(value) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    if !matches!(super::SecretRef::from_interpolation(&value), Some(Ok(_))) {
+        return Err(serde::de::Error::custom(
+            "Allure password requires an environment reference",
+        ));
+    }
+    Ok(Some(value))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1571,11 +1604,19 @@ pub struct ExecSpec {
 
 #[derive(Clone, Debug)]
 pub struct AllureConfig {
+    pub auth: Option<AllureAuth>,
+    pub branch_context: Option<(String, Option<String>)>,
     pub service_url: Url,
     pub project_id: String,
     pub request_timeout: Duration,
     pub locks: LockConfig,
     pub publish_mode: PublishMode,
+}
+
+#[derive(Clone, Debug)]
+pub struct AllureAuth {
+    pub username: SecretString,
+    pub password: SecretString,
 }
 
 #[derive(Clone, Debug)]

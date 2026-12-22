@@ -1369,6 +1369,8 @@ fn plan_uses_configured_report_publication_mode() {
         built_in(StepKind::ReportPublish),
     ]);
     config.allure = Some(AllureConfig {
+        auth: None,
+        branch_context: None,
         service_url: url::Url::parse("https://allure.example/api/").expect("Allure URL"),
         project_id: "example-project".to_owned(),
         request_timeout: Duration::from_secs(30),

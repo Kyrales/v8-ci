@@ -128,6 +128,7 @@ public static class FieldValidation
                     "exec" => value.ValueKind == JsonValueKind.Object,
                     "step" => value.ValueKind == JsonValueKind.Object || value.ValueKind == JsonValueKind.String && PipelineEditor.BuiltInSteps.Contains(value.GetString()!),
                     "step-name" => value.ValueKind == JsonValueKind.String && PipelineEditor.Kinds.Contains(value.GetString()!),
+                    "env-reference" => value.ValueKind == JsonValueKind.String && ProjectFieldBinding.Reference(value.GetString()) is not null,
                     _ => value.ValueKind == JsonValueKind.String };
                 if (!valid) errors.Add(new(file, path, "некорректное значение."));
                 if (field.SecretReference && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } secret &&
@@ -252,6 +253,11 @@ public static class FieldValidation
         At("pipelines.*.*", "step");
         At("report.publish.allure", "service_url", "project_id", "request_timeout");
         At("report.publish.allure.locks", "root");
+        At("report.publish.allure.auth", "enabled");
+        foreach (var (path, value) in Find(root, ["report", "publish", "allure", "auth"], 0, ""))
+            if (value.ValueKind == JsonValueKind.Object && value.TryGetProperty("enabled", out var enabled) &&
+                enabled.ValueKind == JsonValueKind.True)
+                Require(value, path, "username", "password");
         foreach (var provider in new[] { "gitflic", "gitlab" })
             At("release.publish." + provider, "api_url", "project", "token", "connect_timeout", "request_timeout");
         At("notify.send.telegram", "api_url", "chat_id", "token", "request_timeout");

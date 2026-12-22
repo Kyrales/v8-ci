@@ -195,7 +195,14 @@ internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile prof
                 }
             }
             if (fallbackAllureProjectId is not null && usedNames.Contains("ALLURE_PROJECT_ID"))
+            {
                 referenced["ALLURE_PROJECT_ID"] = fallbackAllureProjectId;
+                if (git.Branch is { } branch && await CaptureAllureOriginAsync(local, ct) is { } origin)
+                {
+                    referenced["V8CI_ALLURE_AUTO_BRANCH"] = branch;
+                    referenced["V8CI_ALLURE_GIT_ORIGIN"] = origin;
+                }
+            }
             RewritePaths(runnerConfig,local,Path.GetDirectoryName(runnerPath)!,root+"/workspace");
             if(profile.DockerConfigPath is {} dockerConfig)referenced["DOCKER_CONFIG"]=ServerSsh.ValidateAbsolutePath(dockerConfig);
             var allowedEnv = usedNames

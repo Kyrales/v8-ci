@@ -331,6 +331,8 @@ public partial class DirectRunsView : UserControl
         var expectedHash = stageIds is not null ? catalogInputs?.ConfigurationHash : null;
         if (PartialRunEnabled && (stageIds is not { Count: > 0 } || expectedHash is null)) return;
         var catalogSelection = stageSelection;
+        var stageKinds = stageIds is null ? null : catalogSelection?.Catalog.Stages
+            .Where(stage => stageIds.Contains(stage.Id)).Select(stage => stage.Kind ?? stage.Id).Distinct().ToArray();
         var version=++generation;
         working=true; UpdateButtons();
         UpdateLaunchProgress(new("Подготовка SSH-запуска…",0,0),TimeSpan.Zero);
@@ -346,7 +348,7 @@ public partial class DirectRunsView : UserControl
         try
         {
             var inherited=InheritedEnvironment();
-            var values=await environment.CreateSnapshotAsync(inherited, stageIds, includeAllureProjectIdFallback: false);
+            var values=await environment.CreateSnapshotAsync(inherited, stageKinds, includeAllureProjectIdFallback: false);
             if(!Current(connected,project,version) || project.IsDirty || project.HasUnresolvedWrites) return;
             secrets=SensitiveValuesCollector.Collect(project,environment,values);
             if (stageIds is not null && !ReferenceEquals(catalogSelection, stageSelection))

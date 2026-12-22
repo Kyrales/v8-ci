@@ -48,6 +48,7 @@ internal sealed partial class StageSettingsWindow
             }
             UpdateSuggestion();
             UpdateMigration();
+            InvalidateAllureProbe();
         }
 
         void UpdateSuggestion() => suggested.Visibility = settings.ShowsSuggestedValue(field)
@@ -98,11 +99,12 @@ internal sealed partial class StageSettingsWindow
                     Attempt(() =>
                     {
                         settings.Bind(field, name);
+                        InvalidateAllureProbe();
                         foreach (var refresh in refreshBindings) refresh();
                         menu.IsOpen = false;
                     });
                 }
-                if (!nameOnly && field.Variable is not null)
+                if (!nameOnly && field.Variable is not null && !(secret && StageSettingsDraft.IsAllureCredential(field)))
                 {
                     var unlink = new MenuItem { Header = "Отвязать переменную" };
                     unlink.Click += (_, _) => Select(null);

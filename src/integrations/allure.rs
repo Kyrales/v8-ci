@@ -2,12 +2,17 @@ use super::{
     BoundedHttpClient, EmailableReport, EmailableUnavailableReason, IntegrationError,
     PublicationEvidence, ReportPublication, ReportPublisher, ReportRequest, reject_reparse_chain,
 };
-use crate::config::{LockMode, PublishMode};
+mod auth;
+mod cleanup;
+pub(crate) mod git;
+pub(crate) mod provenance;
+use crate::config::{AllureAuth, LockMode, PublishMode};
 use crate::infobase::lock::{
     DatabaseLockKey, LockAccessMode, LockOwner, acquire_with_mode, inspect_shared_lock_dir,
     inspect_shared_protocol_files, verify_exclusive_semantics_with_mode,
 };
 use async_trait::async_trait;
+pub(crate) use auth::check_connection;
 use reqwest::Method;
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
@@ -21,12 +26,17 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[derive(Clone)]
 pub struct AllurePublisher {
+    auth: Option<AllureAuth>,
     client: BoundedHttpClient,
     project_id: String,
     lock_root: PathBuf,
     lock_timeout: Duration,
     lock_mode: LockMode,
+    provenance: Option<(git::BranchSource, Option<String>)>,
+    cleanup_enabled: bool,
+    cleanup_log: Option<crate::stage_log::StageLogHandle>,
 }
 
 impl AllurePublisher {
@@ -38,16 +48,40 @@ impl AllurePublisher {
         lock_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
         Ok(Self {
+            auth: None,
             client: BoundedHttpClient::new(allure_api_base(endpoint), connect_timeout)?,
             project_id,
             lock_root,
             lock_timeout,
             lock_mode: LockMode::Shared,
+            provenance: None,
+            cleanup_enabled: false,
+            cleanup_log: None,
         })
+    }
+
+    pub fn with_auth(mut self, auth: Option<AllureAuth>) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub fn with_lock_mode(mut self, mode: LockMode) -> Self {
         self.lock_mode = mode;
+        self
+    }
+
+    pub(crate) fn with_cleanup(mut self, log: Option<crate::stage_log::StageLogHandle>) -> Self {
+        self.cleanup_enabled = true;
+        self.cleanup_log = log;
+        self
+    }
+
+    pub(crate) fn with_provenance(
+        mut self,
+        source: git::BranchSource,
+        branch: Option<String>,
+    ) -> Self {
+        self.provenance = Some((source, branch));
         self
     }
 
@@ -60,11 +94,15 @@ impl AllurePublisher {
         lock_timeout: Duration,
     ) -> Result<Self, IntegrationError> {
         Ok(Self {
+            auth: None,
             client: BoundedHttpClient::for_local_test(allure_api_base(endpoint), connect_timeout)?,
             project_id,
             lock_root,
             lock_timeout,
             lock_mode: LockMode::Local,
+            provenance: None,
+            cleanup_enabled: false,
+            cleanup_log: None,
         })
     }
 }
@@ -133,19 +171,62 @@ impl ReportPublisher for AllurePublisher {
             }
             result = &mut acquisition => result.map_err(|_| IntegrationError::LockWorker)??,
         };
-        self.ensure_project(&cancellation, deadline).await?;
+        let mut session = self.clone();
+        if let Some(auth) = &self.auth {
+            auth::login(&mut session.client, auth, &cancellation, deadline).await?;
+        }
+        let created = session.ensure_project(&cancellation, deadline).await?;
         let project = urlencoding(&self.project_id);
-        self.expect_success(
-            Method::GET,
-            &format!("allure-docker-service/clean-results?project_id={project}"),
-            None,
-            &cancellation,
-            deadline,
-        )
-        .await?;
-        for batch in files.chunks(100) {
+        let properties = if let Some((source, branch)) = &self.provenance {
+            let metadata_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+            let mut evidence = None;
+            if let Some(branch) = branch.as_ref().filter(|branch| git::valid_branch(branch))
+                && let Some(repository) = source.resolve(&cancellation, metadata_deadline).await
+            {
+                let expected = provenance::Provenance {
+                    repository: repository.identity,
+                    branch: branch.clone(),
+                };
+                if created
+                    || session
+                        .project_provenance(&self.project_id, &cancellation, metadata_deadline)
+                        .await
+                        .as_ref()
+                        == Some(&expected)
+                {
+                    evidence = Some(expected);
+                }
+            }
+            let path = files.iter().find(|path| provenance::is_properties(path));
+            provenance::attach(path.map(PathBuf::as_path), evidence.as_ref()).await
+        } else {
+            None
+        };
+        session
+            .expect_success(
+                Method::GET,
+                &format!("allure-docker-service/clean-results?project_id={project}"),
+                None,
+                &cancellation,
+                deadline,
+            )
+            .await?;
+        let mut properties = properties;
+        let existing_properties = files.iter().any(|path| provenance::is_properties(path));
+        let append_properties = properties.is_some() && !existing_properties;
+        let batch_count = (files.len() + usize::from(append_properties)).div_ceil(100);
+        for batch_index in 0..batch_count {
             let mut form = Form::new();
-            for path in batch {
+            for path in files.iter().skip(batch_index * 100).take(100) {
+                if provenance::is_properties(path)
+                    && let Some(bytes) = properties.take()
+                {
+                    form = form.part(
+                        "files[]",
+                        Part::bytes(bytes).file_name(provenance::properties_name()),
+                    );
+                    continue;
+                }
                 let name = result_file_name(path);
                 let length = fs::metadata(path)?.len();
                 let file = tokio::fs::File::open(path).await?;
@@ -153,7 +234,16 @@ impl ReportPublisher for AllurePublisher {
                 let part = Part::stream_with_length(body, length).file_name(name);
                 form = form.part("files[]", part);
             }
-            self.expect_multipart_success(
+            if append_properties
+                && batch_index + 1 == batch_count
+                && let Some(bytes) = properties.take()
+            {
+                form = form.part(
+                    "files[]",
+                    Part::bytes(bytes).file_name(provenance::properties_name()),
+                );
+            }
+            session.expect_multipart_success(
                 &format!(
                     "allure-docker-service/send-results?project_id={project}&force_project_creation=true"
                 ),
@@ -163,7 +253,7 @@ impl ReportPublisher for AllurePublisher {
             )
             .await?;
         }
-        let body = self
+        let body = session
             .expect_success(
                 Method::GET,
                 &format!("allure-docker-service/generate-report?project_id={project}"),
@@ -178,14 +268,25 @@ impl ReportPublisher for AllurePublisher {
                 value
                     .pointer("/data/report_url")
                     .and_then(|value| value.as_str())
-                    .filter(|value| !value.trim().is_empty())
+                    .filter(|value| {
+                        Url::parse(value).is_ok_and(|url| {
+                            matches!(url.scheme(), "http" | "https")
+                                && url.username().is_empty()
+                                && url.password().is_none()
+                                && url.query().is_none()
+                                && url.fragment().is_none()
+                        }) && !session.contains_session_data(value)
+                    })
                     .map(str::to_owned)
             })
             .ok_or(IntegrationError::InvalidResponse("missing data.report_url"))?;
-        let emailable = self
+        let emailable = session
             .fetch_emailable(&project, &cancellation, deadline)
             .await;
         drop(lease);
+        if self.cleanup_enabled {
+            session.cleanup(&cancellation).await;
+        }
         Ok(ReportPublication::Published {
             project_id: self.project_id.clone(),
             report_url,
@@ -196,6 +297,26 @@ impl ReportPublisher for AllurePublisher {
 }
 
 impl AllurePublisher {
+    fn contains_session_data(&self, text: &str) -> bool {
+        if self.auth.as_ref().is_some_and(|auth| {
+            let secret = auth.password.expose_secret();
+            !secret.is_empty() && (text.contains(secret) || text.contains(&urlencoding(secret)))
+        }) {
+            return true;
+        }
+        self.client.headers.iter().any(|(name, value)| {
+            let Ok(value) = value.to_str() else {
+                return true;
+            };
+            let secret = if name == reqwest::header::COOKIE {
+                value.strip_prefix("access_token_cookie=").unwrap_or(value)
+            } else {
+                value
+            };
+            !secret.is_empty() && text.contains(secret)
+        })
+    }
+
     async fn fetch_emailable(
         &self,
         project: &str,
@@ -236,7 +357,7 @@ impl AllurePublisher {
                 };
             }
         };
-        if !status.is_success() {
+        if !status.is_success() || self.contains_session_data(&String::from_utf8_lossy(&bytes)) {
             return EmailableReport::Unavailable {
                 reason: EmailableUnavailableReason::HttpStatus,
             };
@@ -264,7 +385,7 @@ impl AllurePublisher {
         &self,
         cancellation: &CancellationToken,
         deadline: Instant,
-    ) -> Result<(), IntegrationError> {
+    ) -> Result<bool, IntegrationError> {
         let body = self
             .expect_success(
                 Method::GET,
@@ -274,13 +395,15 @@ impl AllurePublisher {
                 deadline,
             )
             .await?;
-        let exists = serde_json::from_slice::<serde_json::Value>(&body)
+        let projects = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|value| value.pointer("/data/projects").cloned())
-            .and_then(|projects| projects.as_object().cloned())
-            .is_some_and(|projects| projects.contains_key(&self.project_id));
-        if exists {
-            return Ok(());
+            .and_then(|projects| projects.as_object().cloned());
+        if projects
+            .as_ref()
+            .is_some_and(|projects| projects.contains_key(&self.project_id))
+        {
+            return Ok(false);
         }
         let payload = serde_json::to_vec(&serde_json::json!({ "id": self.project_id }))?;
         let (status, _) = self
@@ -294,9 +417,9 @@ impl AllurePublisher {
             )
             .await?;
         if !status.is_success() {
-            return Err(IntegrationError::Remote(status));
+            return Err(auth::status_error(status, self.auth.is_some()));
         }
-        Ok(())
+        Ok(projects.is_some() && status == reqwest::StatusCode::CREATED)
     }
 
     async fn expect_multipart_success(
@@ -311,7 +434,7 @@ impl AllurePublisher {
             .request_multipart(Method::POST, path, form, cancellation.clone(), deadline)
             .await?;
         if !status.is_success() {
-            return Err(IntegrationError::Remote(status));
+            return Err(auth::status_error(status, self.auth.is_some()));
         }
         Ok(body)
     }
@@ -329,7 +452,7 @@ impl AllurePublisher {
             .request(method, path, body, None, cancellation.clone(), deadline)
             .await?;
         if !status.is_success() {
-            return Err(IntegrationError::Remote(status));
+            return Err(auth::status_error(status, self.auth.is_some()));
         }
         Ok(body)
     }

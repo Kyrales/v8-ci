@@ -299,6 +299,7 @@ pub(crate) struct BoundedHttpClient {
     pub(crate) origin: Url,
     client: reqwest::Client,
     max_body: usize,
+    headers: reqwest::header::HeaderMap,
 }
 
 impl BoundedHttpClient {
@@ -359,6 +360,7 @@ impl BoundedHttpClient {
             origin,
             client,
             max_body: 8 * 1024 * 1024,
+            headers: Default::default(),
         })
     }
 
@@ -591,9 +593,58 @@ impl BoundedHttpClient {
             return Err(IntegrationError::Deadline);
         }
         let builder = self.request_builder(method, path)?;
-        let mut response = await_http(builder.send(), &cancellation, deadline)
+        let (status, headers, body) = self
+            .send_bounded(builder, max_body, &cancellation, deadline)
+            .await?;
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        Ok((status, content_type, body))
+    }
+
+    pub(crate) async fn head(
+        &self,
+        path: &str,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<reqwest::header::HeaderMap, IntegrationError> {
+        if cancellation.is_cancelled() {
+            return Err(IntegrationError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(IntegrationError::Deadline);
+        }
+        let builder = self.request_builder(Method::HEAD, path)?
+            .header(reqwest::header::CACHE_CONTROL, "no-cache");
+        let response = await_http(builder.send(), cancellation, deadline)
             .await?
-            .map_err(|_| IntegrationError::Http)?;
+            .map_err(http_error)?;
+        if response.status().is_redirection() {
+            return Err(IntegrationError::OriginDrift);
+        }
+        if response.status() != StatusCode::OK {
+            return Err(IntegrationError::Remote(response.status()));
+        }
+        Ok(response.headers().clone())
+    }
+
+    async fn send_bounded(
+        &self,
+        builder: reqwest::RequestBuilder,
+        max_body: usize,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<(StatusCode, reqwest::header::HeaderMap, Vec<u8>), IntegrationError> {
+        if cancellation.is_cancelled() {
+            return Err(IntegrationError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(IntegrationError::Deadline);
+        }
+        let mut response = await_http(builder.send(), cancellation, deadline)
+            .await?
+            .map_err(http_error)?;
         if response.status().is_redirection() {
             return Err(IntegrationError::OriginDrift);
         }
@@ -604,14 +655,10 @@ impl BoundedHttpClient {
             return Err(IntegrationError::BodyTooLarge);
         }
         let status = response.status();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let headers = response.headers().clone();
         let mut body = Vec::new();
         loop {
-            let chunk = await_http(response.chunk(), &cancellation, deadline)
+            let chunk = await_http(response.chunk(), cancellation, deadline)
                 .await?
                 .map_err(|_| IntegrationError::Http)?;
             let Some(chunk) = chunk else {
@@ -622,7 +669,7 @@ impl BoundedHttpClient {
             }
             body.extend_from_slice(&chunk);
         }
-        Ok((status, content_type, body))
+        Ok((status, headers, body))
     }
 
     fn request_builder(
@@ -631,7 +678,10 @@ impl BoundedHttpClient {
         path: &str,
     ) -> Result<reqwest::RequestBuilder, IntegrationError> {
         let url = self.public_url(path)?;
-        Ok(self.client.request(method, url))
+        Ok(self
+            .client
+            .request(method, url)
+            .headers(self.headers.clone()))
     }
 
     async fn send(
@@ -648,7 +698,7 @@ impl BoundedHttpClient {
         }
         let response = await_http(builder.send(), &cancellation, deadline)
             .await?
-            .map_err(|_| IntegrationError::Http)?;
+            .map_err(http_error)?;
         if response.status().is_redirection() {
             return Err(IntegrationError::OriginDrift);
         }
@@ -667,6 +717,26 @@ impl BoundedHttpClient {
         }
         Ok((status, bytes.to_vec()))
     }
+}
+
+fn http_error(error: reqwest::Error) -> IntegrationError {
+    use std::error::Error;
+    if error.is_timeout() {
+        return IntegrationError::Deadline;
+    }
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if err.is::<rustls::Error>()
+            || err
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+                .is_some_and(|inner| inner.is::<rustls::Error>())
+        {
+            return IntegrationError::Tls;
+        }
+        cause = err.source();
+    }
+    IntegrationError::Http
 }
 
 async fn await_http<F, T>(
@@ -754,6 +824,8 @@ pub enum IntegrationError {
     DuplicateResult(String),
     #[error("invalid release artifact: {0}")]
     InvalidArtifact(PathBuf),
+    #[error("{0}")]
+    Allure(&'static str),
     #[error("remote service returned {0}")]
     Remote(StatusCode),
     #[error("remote service returned an invalid response: {0}")]
@@ -764,6 +836,8 @@ pub enum IntegrationError {
     Io(#[from] std::io::Error),
     #[error("HTTP request failed (details redacted)")]
     Http,
+    #[error("Ошибка TLS. Проверьте сертификат сервера и цепочку доверия.")]
+    Tls,
     #[error("Failed to load system CA certificates for GitLab publication")]
     GitLabSystemCa,
     #[error("publication serialization failed: {0}")]

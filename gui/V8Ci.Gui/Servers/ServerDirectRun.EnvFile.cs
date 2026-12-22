@@ -311,7 +311,16 @@ def build_worker_environment(base_env, request, root=None):
         IReadOnlyList<string>? onlyStages)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
-        CollectNodeReferences(effective, names);
+        var selectedSteps = SelectedPipelineSteps.Read(effective["pipelines"]?[pipeline], onlyStages).ToArray();
+        var referenceSource = effective;
+        if (V8Ci.Gui.Security.EnvironmentWorkspace.AllureSettings(effective)?["auth"] is JsonObject auth &&
+            (auth["enabled"] is not JsonValue enabled || !enabled.TryGetValue<bool>(out var value) || !value ||
+             !selectedSteps.Any(step => step.Kind == "report.publish")))
+        {
+            referenceSource = (JsonObject)effective.DeepClone();
+            V8Ci.Gui.Security.EnvironmentWorkspace.AllureSettings(referenceSource)!.Remove("auth");
+        }
+        CollectNodeReferences(referenceSource, names);
         CollectNodeReferences(runnerConfig, names);
         if (effective["sonar"] is JsonObject sonar)
         {
@@ -324,7 +333,6 @@ def build_worker_environment(base_env, request, root=None):
             ? effective["profiles"]?[profileName]?["executor"]?["env"] as JsonArray
             : effective["executor"]?["env"] as JsonArray;
         AddEnvArray(executorEnv, names);
-        var selectedSteps = SelectedPipelineSteps.Read(effective["pipelines"]?[pipeline], onlyStages).ToArray();
         if ((onlyStages is null || selectedSteps.Any(step => step.Kind == "v8.prepare")) &&
             effective["prepare"]?["after"] is JsonArray prepareAfter)
         {

@@ -1867,10 +1867,11 @@ dependencies = [
 
 [[package]]
 name = "v8-ci"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "assert_cmd",
  "async-trait",
+ "base64",
  "camino",
  "cap-fs-ext",
  "cap-std",
