@@ -4433,6 +4433,8 @@ enum CleanupIntent {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    final_segment_without_export: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     handoff_manifests: BTreeMap<u64, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

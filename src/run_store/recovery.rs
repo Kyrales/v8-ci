@@ -58,6 +58,32 @@ impl RunRecord {
 }
 
 impl RunStore {
+    pub(crate) fn mark_final_segment_without_export(
+        &mut self,
+        generation: u64,
+    ) -> Result<(), RunStoreError> {
+        self.record.final_segment_without_export = Some(generation);
+        self.persist()
+    }
+
+    pub(crate) fn reopen_failed_final_segment(
+        &mut self,
+        generations: &crate::continuation::GenerationStore,
+    ) -> Result<(), RunStoreError> {
+        if let Some(generation) = self.record.final_segment_without_export
+            && matches!(self.record.lifecycle, RunLifecycle::CleanupPending)
+            && self.record.graph_recovery.is_some()
+        {
+            generations
+                .reopen_failed_final_segment(generation)
+                .map_err(|_| RunStoreError::InvalidGeneration)?;
+            self.record.handoff_targets.remove(&generation);
+            self.record.final_segment_without_export = None;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn handoff_target(&self, generation: u64) -> Option<&StepId> {
         self.record.handoff_targets.get(&generation)
     }
@@ -400,6 +426,19 @@ impl RunStore {
             .as_mut()
             .ok_or(RunStoreError::GraphRecoveryRequired)?
             .report = Some(report);
+        self.persist()
+    }
+
+    pub(crate) fn clear_rejected_recovery_publication(&mut self) -> Result<(), RunStoreError> {
+        let recovery = self
+            .record
+            .graph_recovery
+            .as_mut()
+            .ok_or(RunStoreError::GraphRecoveryRequired)?;
+        if !matches!(recovery.report, Some(RecoveryPublication::Sending { .. })) {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        recovery.report = None;
         self.persist()
     }
 

@@ -41,6 +41,7 @@ pub struct AllurePublisher {
 
 pub(crate) enum ReportProgress<'a> {
     Sending(&'a str),
+    RejectedWithoutMutation,
     Generated(&'a ReportPublication),
 }
 
@@ -196,7 +197,7 @@ impl AllurePublisher {
         if let Some(auth) = &self.auth {
             auth::login(&mut session.client, auth, &cancellation, deadline).await?;
         }
-        let created = session
+        let (created, project_mutated) = session
             .ensure_project(&cancellation, deadline, &mut observer)
             .await?;
         let project = urlencoding(&self.project_id);
@@ -242,15 +243,23 @@ impl AllurePublisher {
         if let Some(observer) = observer.as_mut() {
             observer(ReportProgress::Sending("clean-results"))?;
         }
-        session
-            .expect_success(
+        let (status, _) = session
+            .client
+            .request(
                 Method::GET,
                 &format!("allure-docker-service/clean-results?project_id={project}"),
                 None,
-                &cancellation,
+                None,
+                cancellation.clone(),
                 deadline,
             )
             .await?;
+        if !status.is_success() {
+            if !project_mutated {
+                note_denied_mutation(status, &mut observer)?;
+            }
+            return Err(auth::status_error(status, self.auth.is_some()));
+        }
         let mut properties = properties;
         let existing_properties = files.iter().any(|path| provenance::is_properties(path));
         let append_properties = properties.is_some() && !existing_properties;
@@ -445,7 +454,7 @@ impl AllurePublisher {
         cancellation: &CancellationToken,
         deadline: Instant,
         observer: &mut Option<&mut ReportObserver<'_>>,
-    ) -> Result<bool, IntegrationError> {
+    ) -> Result<(bool, bool), IntegrationError> {
         let body = self
             .expect_success(
                 Method::GET,
@@ -463,7 +472,7 @@ impl AllurePublisher {
             .as_ref()
             .is_some_and(|projects| projects.contains_key(&self.project_id))
         {
-            return Ok(false);
+            return Ok((false, false));
         }
         let payload = serde_json::to_vec(&serde_json::json!({ "id": self.project_id }))?;
         if let Some(observer) = observer.as_mut() {
@@ -480,9 +489,13 @@ impl AllurePublisher {
             )
             .await?;
         if !status.is_success() {
+            note_denied_mutation(status, observer)?;
             return Err(auth::status_error(status, self.auth.is_some()));
         }
-        Ok(projects.is_some() && status == reqwest::StatusCode::CREATED)
+        Ok((
+            projects.is_some() && status == reqwest::StatusCode::CREATED,
+            true,
+        ))
     }
 
     async fn expect_multipart_success(
@@ -519,6 +532,20 @@ impl AllurePublisher {
         }
         Ok(body)
     }
+}
+
+fn note_denied_mutation(
+    status: reqwest::StatusCode,
+    observer: &mut Option<&mut ReportObserver<'_>>,
+) -> Result<(), IntegrationError> {
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) && let Some(observer) = observer.as_mut()
+    {
+        observer(ReportProgress::RejectedWithoutMutation)?;
+    }
+    Ok(())
 }
 
 pub fn collect_result_files(

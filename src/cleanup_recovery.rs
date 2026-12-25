@@ -247,25 +247,28 @@ pub(crate) async fn report(
                 );
                 let operation = Uuid::new_v4();
                 let mut observer = |progress: ReportProgress<'_>| {
-                    let state = match progress {
-                        ReportProgress::Sending(phase) => RecoveryPublication::Sending {
-                            operation,
-                            project: allure.project_id.clone(),
-                            phase: String::from(phase),
-                            unix_ms: SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis()
-                                .try_into()
-                                .unwrap_or(u64::MAX),
-                        },
+                    let result = match progress {
+                        ReportProgress::Sending(phase) => {
+                            store.recovery_report(RecoveryPublication::Sending {
+                                operation,
+                                project: allure.project_id.clone(),
+                                phase: String::from(phase),
+                                unix_ms: SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis()
+                                    .try_into()
+                                    .unwrap_or(u64::MAX),
+                            })
+                        }
                         ReportProgress::Generated(result) => {
-                            RecoveryPublication::Generated(result.clone())
+                            store.recovery_report(RecoveryPublication::Generated(result.clone()))
+                        }
+                        ReportProgress::RejectedWithoutMutation => {
+                            store.clear_rejected_recovery_publication()
                         }
                     };
-                    store
-                        .recovery_report(state)
-                        .map_err(|error| IntegrationError::Io(std::io::Error::other(error)))
+                    result.map_err(|error| IntegrationError::Io(std::io::Error::other(error)))
                 };
                 let mut publication = publisher
                     .publish_report(

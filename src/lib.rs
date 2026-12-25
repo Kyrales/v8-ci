@@ -1433,6 +1433,9 @@ async fn continue_pipeline(
             ));
         }
         if store.graph_recovery().is_some() {
+            let generations = continuation::GenerationStore::open(store.root())
+                .map_err(cleanup_recovery::unavailable)?;
+            store.reopen_failed_final_segment(&generations).map_err(cleanup_recovery::unavailable)?;
             cleanup_recovery::check_indexed_cleanup(&store)?;
             let exit = Box::pin(cleanup_recovery::finish(
                 &mut store,
@@ -1549,6 +1552,7 @@ async fn continue_pipeline(
     store
         .verify_handoff(imported.manifest())
         .map_err(cleanup_recovery::unavailable)?;
+    store.reopen_failed_final_segment(&generations).map_err(cleanup_recovery::unavailable)?;
     let prefix = plan
         .prefix_through(&domain::StepId::new(through))
         .map_err(|error| AppError::Config(error.to_string()))?;
@@ -1591,6 +1595,10 @@ async fn continue_pipeline(
     } else {
         steps::sonar::validate_continuation_checkout(&prefix, &store.state_snapshot())
             .map_err(|error| AppError::Config(error.to_string()))?;
+        plan.validate_continuation_delta(
+            &prefix,
+            &continuation_completions(&plan, &store.state_snapshot()),
+        ).map_err(|error| AppError::Config(error.to_string()))?;
     }
     // Reject a conflicting immutable image expectation before claiming the
     // generation, including export-only recovery. A rejected request must not
@@ -1753,11 +1761,6 @@ async fn continue_pipeline(
                 .recover_interrupted_steps()
                 .map_err(cleanup_recovery::unavailable)?;
         }
-        plan.validate_continuation_delta(
-            &prefix,
-            &continuation_completions(&plan, &store.state_snapshot()),
-        )
-        .map_err(|error| AppError::Config(error.to_string()))?;
     }
     let states = store.state_snapshot();
     if matches!(
@@ -1831,6 +1834,9 @@ async fn continue_pipeline(
             policy.continuation().process_lease / 3,
             std::time::Duration::from_secs(1),
         );
+        if terminal_frontier && handoff_out.is_none() {
+            store.mark_final_segment_without_export(lease.generation).map_err(cleanup_recovery::unavailable)?;
+        }
         let summary = {
             let execution_cancellation = cancellation.child_token();
             let mut execution = Box::pin(execute_managed_prefix(
@@ -1872,6 +1878,7 @@ async fn continue_pipeline(
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
 
         if terminal_frontier && handoff_out.is_none() {
+            store.reopen_failed_final_segment(&generations).map_err(cleanup_recovery::unavailable)?;
             let exit = store
                 .finish_with_retention(cumulative, !config.cleanup.enabled)
                 .map_err(|error| AppError::Unavailable(error.to_string()))?;

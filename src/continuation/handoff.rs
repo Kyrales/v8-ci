@@ -195,6 +195,7 @@ fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
         "container_observations",
         "handoff_manifests",
         "handoff_targets",
+        "final_segment_without_export",
     ] {
         object.remove(private);
     }

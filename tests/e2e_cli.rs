@@ -191,10 +191,16 @@ fn cli_partial_report_does_not_retry_an_ambiguous_allure_mutation() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-ambiguous");
 }
 
+#[test]
+fn cli_partial_report_can_retry_after_allure_denies_the_first_mutation() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-denied");
+}
+
 fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str) {
     let recover = scenario.starts_with("cleanup-pending");
     let ambiguous = scenario == "cleanup-pending-ambiguous";
-    let live = scenario == "cleanup-pending-live" || ambiguous;
+    let denied = scenario == "cleanup-pending-denied";
+    let live = scenario == "cleanup-pending-live" || ambiguous || denied;
     let temp = tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     for directory in ["workspace", "state", "exports", "locks", "tools"] {
@@ -306,6 +312,17 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         first_state["graph_recovery"] =
             serde_json::json!({"exit": "infra", "report": null, "cleanup": null});
         first_state["cumulative_exit"] = "infra".into();
+        if !live {
+            let path = find_file_option(first_run.parent().unwrap(), "generation.json").unwrap();
+            let mut generation: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let number = generation["generation"].as_u64().unwrap();
+            first_state["handoff_targets"] = serde_json::json!({number.to_string(): "v8.cleanup"});
+            first_state["final_segment_without_export"] = number.into();
+            generation["state"] = "executing".into();
+            generation["attempt_id"] = uuid::Uuid::new_v4().to_string().into();
+            generation["lease_deadline_unix_ms"] = u64::MAX.into();
+            fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
+        }
         fs::write(&first_run, serde_json::to_vec_pretty(&first_state).unwrap()).unwrap();
         let cleanup = Command::new(&binary)
             .args([
@@ -342,7 +359,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     fs::write(workspace.join("exceptions.txt"), "modified-known-message\n").unwrap();
     fs::remove_file(workspace.join("v8project.yaml")).unwrap();
     let second = temp.path().join("exports/second");
-    let mut allure = live.then(|| fake_allure_server_with_marker(true, ambiguous));
+    let mut allure = live.then(|| fake_allure_server_with_marker(true, ambiguous, denied));
     let report_attempt = Command::new(&binary)
         .env("V8_CI_RUNNER", &runner)
         .env(
@@ -374,6 +391,27 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         });
     if let Some((_, server)) = allure.take() {
         server.join().unwrap();
+    }
+    if denied {
+        let run = first_run.parent().unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(&first_run).unwrap()).unwrap();
+        assert!(state["graph_recovery"]["report"].is_null());
+        let path = find_file_option(run, "generation.json").unwrap();
+        let mut generation: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        generation["lease_deadline_unix_ms"] = 0.into();
+        fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
+        let (url, server) = fake_allure_server_with_marker(true, false, false);
+        Command::new(&binary).env("LATER_REPORT_URL", url)
+            .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
+                "--context", context.to_str().unwrap(), "--through", "report.publish",
+                "--handoff-out", second.to_str().unwrap()])
+            .assert().code(3);
+        server.join().unwrap();
+        let result: serde_json::Value = serde_json::from_slice(
+            &fs::read(second.join("results/publications/report.publish/result.json")).unwrap()
+        ).unwrap();
+        assert_eq!(result["publication"]["outcome"], "published");
+        return;
     }
     if ambiguous {
         let run = first_run.parent().unwrap();
@@ -1690,10 +1728,10 @@ fn windows_ci_runtime_does_not_resolve_or_send_telegram() {
 }
 
 fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
-    fake_allure_server_with_marker(false, false)
+    fake_allure_server_with_marker(false, false, false)
 }
 
-fn fake_allure_server_with_marker(partial: bool, disconnect: bool) -> (String, std::thread::JoinHandle<()>) {
+fn fake_allure_server_with_marker(partial: bool, disconnect: bool, deny_creation: bool) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Allure listener");
     let service_url = format!(
         "http://{}/",
@@ -1704,6 +1742,10 @@ fn fake_allure_server_with_marker(partial: bool, disconnect: bool) -> (String, s
             let (mut stream, _) = listener.accept().expect("Allure request");
             let request = read_e2e_http_request(&mut stream);
             let line = String::from_utf8_lossy(&request);
+            if deny_creation && line.starts_with("POST /allure-docker-service/projects") {
+                stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                return;
+            }
             if disconnect && line.starts_with("GET /allure-docker-service/clean-results") {
                 return;
             }
