@@ -48,6 +48,9 @@ const CONFIG_SNAPSHOT_FILE: &str = "config.snapshot.json";
 const EXECUTABLE_PLAN_FILE: &str = "executable-plan.json";
 const INVOCATION_INDEX_DIR: &str = ".index";
 
+mod recovery;
+pub(crate) use recovery::{ContainerObservation, GraphRecovery, RecoveryPublication};
+
 pub(crate) struct ManagedInspection {
     pub root: PathBuf,
     pub plan: Plan,
@@ -511,6 +514,9 @@ impl RunStore {
     }
 
     pub fn release_reservation(&mut self) -> Result<(), RunStoreError> {
+        if self.record.blocks_graph_cleanup() {
+            return Err(RunStoreError::GraphRecoveryRequired);
+        }
         self.release_server_resources()?;
         let (Some(managed), Some(reservation)) =
             (self.managed.as_ref(), self.record.reservation.as_mut())
@@ -524,12 +530,15 @@ impl RunStore {
             .identity
             .clone()
             .ok_or_else(|| invalid_managed_identity("managed run identity is not bound"))?;
+        let recovering = self.record.graph_recovery.is_some();
         ReservationStore::open(&managed.durable_lock_root)
             .and_then(|store| {
-                store.release(
-                    &reservation.resource,
-                    &ReservationIdentity::Managed { run: identity },
-                )
+                let identity = ReservationIdentity::Managed { run: identity };
+                if recovering {
+                    store.finish_release(&reservation.resource, &identity)
+                } else {
+                    store.release(&reservation.resource, &identity)
+                }
             })
             .map_err(|_| RunStoreError::InvalidReservation)?;
         reservation.released = true;
@@ -886,7 +895,10 @@ impl RunStore {
                 if !matches!(
                     record.lifecycle,
                     RunLifecycle::Running | RunLifecycle::CleanupPending
-                ) {
+                ) && !record.graph_recovery.as_ref().is_some_and(|recovery| {
+                    recovery.cleanup.is_some()
+                        && matches!(candidate, CleanupCandidate::Bound { .. })
+                }) {
                     continue;
                 }
                 if matches!(candidate, CleanupCandidate::Bound { .. }) {
@@ -899,6 +911,7 @@ impl RunStore {
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(true);
                     if !enabled
+                        && record.graph_recovery.is_none()
                         && !record
                             .prepare_workspace
                             .as_ref()
@@ -2698,6 +2711,14 @@ impl RunStore {
         destination: &ArtifactDestination,
     ) -> Result<ArtifactMetadata, RunStoreError> {
         self.ensure_running("publish artifact")?;
+        self.publish_artifact_unchecked(staged, destination)
+    }
+
+    fn publish_artifact_unchecked(
+        &mut self,
+        staged: &Path,
+        destination: &ArtifactDestination,
+    ) -> Result<ArtifactMetadata, RunStoreError> {
         let staged_relative =
             staged
                 .strip_prefix(&self.root)
@@ -2913,18 +2934,23 @@ impl RunStore {
     pub fn consumer_resources_quiescent(&self) -> bool {
         self.record.server_barrier.is_none()
             && self.record.server_group_barriers.is_empty()
-            && self.record.va_unsafe_groups.is_empty()
-            && !self.record.attempt_history.iter().any(|(id, attempts)| {
-                valid_consumer_stage(id)
-                    && attempts.iter().any(|attempt| {
-                        attempt.reason.as_ref().is_some_and(|reason| {
-                            matches!(
-                                reason.code.as_str(),
-                                "test.cleanup-uncertain" | "runner.cleanup-uncertain"
-                            )
-                        })
-                    })
-            })
+            && (self
+                .record
+                .graph_recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.cleanup.is_some())
+                || (self.record.va_unsafe_groups.is_empty()
+                    && !self.record.attempt_history.iter().any(|(id, attempts)| {
+                        valid_consumer_stage(id)
+                            && attempts.iter().any(|attempt| {
+                                attempt.reason.as_ref().is_some_and(|reason| {
+                                    matches!(
+                                        reason.code.as_str(),
+                                        "test.cleanup-uncertain" | "runner.cleanup-uncertain"
+                                    )
+                                })
+                            })
+                    })))
     }
 
     pub fn consumer_stage_resources_quiescent(&self, stage: &str) -> bool {
@@ -3009,6 +3035,9 @@ impl RunStore {
     }
 
     fn cleanup_infobases_unchecked(&mut self) -> Result<CleanupOutcome, RunStoreError> {
+        if self.record.blocks_graph_cleanup() {
+            return Err(RunStoreError::GraphRecoveryRequired);
+        }
         if self.workspace_pending() {
             return Err(RunStoreError::PendingPrepareWorkspace);
         }
@@ -3163,6 +3192,12 @@ impl RunStore {
         requested: AppExitCode,
         retain: bool,
     ) -> Result<AppExitCode, RunStoreError> {
+        if let Some(recovery) = &self.record.graph_recovery {
+            return Ok(recovery.exit);
+        }
+        if self.record.blocks_graph_cleanup() {
+            return Err(RunStoreError::GraphRecoveryRequired);
+        }
         if !matches!(
             self.record.lifecycle,
             RunLifecycle::Running | RunLifecycle::CleanupPending
@@ -3244,6 +3279,9 @@ impl RunStore {
     /// Finalizes a run left in-progress after its owner released the run lease,
     /// then removes only its registered transient payloads.
     pub fn cleanup_abandoned_run(&mut self) -> Result<AppExitCode, RunStoreError> {
+        if self.record.blocks_graph_cleanup() || self.record.graph_recovery.is_some() {
+            return Err(RunStoreError::GraphRecoveryRequired);
+        }
         if self.preserve_pending_workspace()? {
             return Ok(AppExitCode::Infra);
         }
@@ -3262,6 +3300,32 @@ impl RunStore {
         self.record.errors.push(self.issue(None, code, message));
         self.record.lifecycle = RunLifecycle::CleanupPending;
         self.persist()
+    }
+
+    pub(crate) fn defer_graph_cleanup(&mut self, exit: AppExitCode) -> Result<(), RunStoreError> {
+        self.ensure_running("defer graph cleanup")?;
+        let exit = merge_exit(
+            self.cumulative_outcome(),
+            merge_exit(exit, AppExitCode::Infra),
+        );
+        self.record.graph_recovery = Some(Box::new(GraphRecovery {
+            exit,
+            report: None,
+            cleanup: None,
+        }));
+        self.record.cumulative_exit = Some(exit);
+        self.mark_cleanup_pending(
+            "graph.cleanup-uncertain",
+            "worker resources require reconciliation",
+        )
+    }
+
+    pub(crate) fn graph_recovery(&self) -> Option<&GraphRecovery> {
+        self.record.graph_recovery.as_deref()
+    }
+
+    pub(crate) fn graph_cleanup_was_interrupted(&self) -> bool {
+        self.record.graph_recovery.is_none() && self.record.blocks_graph_cleanup()
     }
 
     pub fn lifecycle_name(&self) -> &'static str {
@@ -3661,6 +3725,12 @@ impl RunStore {
             };
             if store.recover_publication().is_err() {
                 report.failed += 1;
+                continue;
+            }
+            if (store.record.blocks_graph_cleanup() || store.record.graph_recovery.is_some())
+                && !matches!(store.record.lifecycle, RunLifecycle::Terminal { .. })
+            {
+                report.active += 1;
                 continue;
             }
             if store.preserve_pending_workspace()? {
@@ -4363,6 +4433,16 @@ enum CleanupIntent {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunRecord {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    handoff_manifests: BTreeMap<u64, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    handoff_targets: BTreeMap<u64, StepId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    graph_recovery: Option<Box<GraphRecovery>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cleanup_blockers: Vec<recovery::CleanupBlocker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    container_observations: Vec<ContainerObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release_extensions: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4582,7 +4662,11 @@ impl PersistedModernRunner {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunStoreError {
-    #[error("v8-runner changed since the run was saved; select the original Linux image or runner binary")]
+    #[error("use managed continuation to recover this graph before deleting its resources")]
+    GraphRecoveryRequired,
+    #[error(
+        "v8-runner changed since the run was saved; select the original Linux image or runner binary"
+    )]
     RunnerChanged,
     #[error("frozen syntax input is too large or its SHA-256 does not match")]
     InvalidSyntaxInput,
@@ -5346,6 +5430,9 @@ fn managed_clean_record_is_eligible(
         record.lifecycle,
         RunLifecycle::Running | RunLifecycle::CleanupPending
     ) {
+        if record.blocks_graph_cleanup() || record.graph_recovery.is_some() {
+            return Ok(false);
+        }
         return Ok(record.started_unix_ms > 0
             && record.started_unix_ms < completed_before_unix_ms
             && record.server_barrier.is_none()

@@ -106,7 +106,7 @@ impl Scheduler<'_> {
                 .node(&id)
                 .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
             let kind = node.payload().built_in_kind();
-            if unsafe_resources && !matches!(kind, Some(crate::config::StepKind::NotifySend | crate::config::StepKind::Cleanup)) {
+            if unsafe_resources && kind != Some(crate::config::StepKind::NotifySend) {
                 ready.pop_first();
                 self.terminalize_without_execution(
                     &id,
@@ -168,14 +168,12 @@ impl Scheduler<'_> {
         }
         let states = outcomes.values().map(outcome_state).collect::<Vec<_>>();
         // Drain workers and persist their terminal states before closing the running lifecycle.
+        let exit_code = aggregate_exit(self.cancellation.is_cancelled(), &states);
         if unsafe_resources {
-            self.store.mark_cleanup_pending(
-                "graph.cleanup-uncertain",
-                "worker resources require reconciliation",
-            )?;
+            self.store.defer_graph_cleanup(exit_code)?;
         }
         Ok(RunSummary {
-            exit_code: aggregate_exit(self.cancellation.is_cancelled(), &states),
+            exit_code,
             outcomes,
             start_order,
         })
@@ -456,15 +454,35 @@ async fn run_epoch(
             {
                 error = Some(failure.into());
             }
-            if let Err(failure) =
-                store.with(|store| {
-                    if matches!(plan.node(&finished.id).map(PlanNode::payload), Some(StepPayload::BuiltIn { kind, .. }) if kind.is_test()) {
-                        store.mark_consumer_unsafe(finished.id.as_str())
-                    } else {
-                        store.record_error(Some(finished.id.as_str()), "graph.cleanup-uncertain", "worker resources require reconciliation")
-                    }
-                })
-                && error.is_none()
+            if let Err(failure) = store.with(|store| {
+                let node = plan.node(&finished.id);
+                let consumer = node.and_then(|node| {
+                    let kind = node
+                        .payload()
+                        .built_in_kind()
+                        .filter(|kind| kind.is_test())?;
+                    Some(match node.va_group() {
+                        Some(group) => format!("v8.test.va.{}", group.index + 1),
+                        None => kind.identity().to_owned(),
+                    })
+                });
+                store.record_cleanup_blocker(
+                    &finished.id,
+                    finished.attempt,
+                    consumer.as_deref(),
+                    matches!(&result.outcome, StepExecutionOutcome::InfraFailedWithReason { reason }
+                            if reason.code == "test.cleanup-uncertain"),
+                )?;
+                if let Some(consumer) = consumer {
+                    store.mark_consumer_unsafe(&consumer)
+                } else {
+                    store.record_error(
+                        Some(finished.id.as_str()),
+                        "graph.cleanup-uncertain",
+                        "worker resources require reconciliation",
+                    )
+                }
+            }) && error.is_none()
             {
                 error = Some(failure.into());
             }

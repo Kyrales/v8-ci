@@ -1,0 +1,402 @@
+use crate::ci_context::CiContext;
+use crate::config::{CanonicalConfigSnapshot, HostPolicy, PublishMode, Selection, StepKind};
+use crate::continuation::{GenerationLease, GenerationState, GenerationStore, HandoffManifestV1};
+use crate::domain::{AppExitCode, Plan, PlanPrefix, StepId, StepPayload, StepState};
+use crate::executor::{DockerExecutionOptions, DockerExecutor, ExecutorLayout};
+use crate::integrations::allure::{AllurePublisher, ReportProgress, git::BranchSource};
+use crate::integrations::{IntegrationError, ReportPublication, ReportRequest};
+use crate::run_store::{RecoveryPublication, RunStore};
+use crate::{AppError, ManagedCiEnv, SystemProcessPort};
+use std::future::Future;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub(crate) fn unavailable(error: impl std::fmt::Display) -> AppError {
+    AppError::Unavailable(error.to_string())
+}
+
+pub(crate) fn validate_target(
+    store: &RunStore,
+    plan: &Plan,
+    prefix: &PlanPrefix<'_>,
+    manifest: &HandoffManifestV1,
+    output: Option<&Path>,
+) -> Result<(), AppError> {
+    let node = plan
+        .node(prefix.target)
+        .ok_or_else(|| unavailable("missing recovery target"))?;
+    let states = store.state_snapshot();
+    let same_execution = store.handoff_target(manifest.generation) == Some(prefix.target);
+    match node.payload().built_in_kind() {
+        Some(StepKind::Cleanup) if output.is_none() => ensure_report_resolved(store, plan),
+        Some(StepKind::ReportPublish) if output.is_some() => {
+            if prefix.nodes.iter().any(|entry| {
+                entry.id() != prefix.target
+                    && !matches!(entry.payload(), StepPayload::VaBarrier)
+                    && !states.get(entry.id()).is_some_and(StepState::is_terminal)
+            }) {
+                return Err(unavailable(
+                    "partial report requires a closed test frontier",
+                ));
+            }
+            if matches!(
+                states.get(prefix.target),
+                Some(StepState::Running | StepState::Succeeded | StepState::InfraFailed)
+            ) {
+                return Err(unavailable(
+                    "existing publication must be reconciled before producing a partial report",
+                ));
+            }
+            Ok(())
+        }
+        _ if same_execution
+            && output.is_some()
+            && prefix
+                .nodes
+                .iter()
+                .all(|node| states.get(node.id()).is_some_and(StepState::is_terminal)) =>
+        {
+            Ok(())
+        }
+        _ => Err(unavailable(
+            "cleanup-pending accepts only a partial report, cleanup, or export of the interrupted segment",
+        )),
+    }
+}
+
+pub(crate) fn check_indexed_cleanup(store: &RunStore) -> Result<(), AppError> {
+    if store
+        .graph_recovery()
+        .is_some_and(|recovery| recovery.cleanup.is_some())
+    {
+        return Ok(());
+    }
+    let generation = GenerationStore::open(store.root())
+        .and_then(|store| store.record())
+        .map_err(unavailable)?;
+    if generation.state != GenerationState::Ready {
+        return Err(unavailable(
+            "finish the active handoff before indexed cleanup",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_report_resolved(store: &RunStore, plan: &Plan) -> Result<(), AppError> {
+    let has_report = plan
+        .nodes()
+        .iter()
+        .any(|node| node.payload().built_in_kind() == Some(StepKind::ReportPublish));
+    if has_report
+        && !store
+            .graph_recovery()
+            .is_some_and(|recovery| matches!(recovery.report, Some(RecoveryPublication::Complete)))
+    {
+        return Err(uncertain_publication(store)
+            .unwrap_or_else(|| unavailable("publish the partial report before cleanup")));
+    }
+    Ok(())
+}
+
+fn uncertain_publication(store: &RunStore) -> Option<AppError> {
+    let RecoveryPublication::Sending {
+        operation,
+        project,
+        phase,
+        unix_ms,
+    } = store.graph_recovery()?.report.as_ref()?
+    else {
+        return None;
+    };
+    let run = store
+        .identity()
+        .map_or("unknown", |identity| &identity.run_id);
+    Some(unavailable(format!(
+        "partial Allure publication requires reconciliation: run={run}, project={project}, operation={operation}, phase={phase}, unix_ms_utc={unix_ms}"
+    )))
+}
+
+pub(crate) async fn report(
+    store: &mut RunStore,
+    plan: &Plan,
+    snapshot: &CanonicalConfigSnapshot,
+    policy: &HostPolicy,
+    context: &CiContext,
+    cancellation: CancellationToken,
+) -> Result<AppExitCode, AppError> {
+    let recovery = store
+        .graph_recovery()
+        .ok_or_else(|| unavailable("missing graph recovery record"))?;
+    let exit = recovery.exit;
+    match &recovery.report {
+        Some(RecoveryPublication::Complete) => return Ok(exit),
+        Some(RecoveryPublication::Generated(publication)) => {
+            let mut publication = publication.clone();
+            if let ReportPublication::Published { emailable, .. } = &mut publication {
+                let path = "results/publications/report.publish/report.html";
+                if store
+                    .registered_artifact_path(path)
+                    .map_err(unavailable)?
+                    .is_some()
+                {
+                    *emailable = crate::integrations::EmailableReport::Available {
+                        bytes: Vec::new(),
+                        artifact: Some(path.to_owned()),
+                    };
+                }
+            }
+            let result = serde_json::json!({"partial": true, "publication": publication});
+            store
+                .publish_recovery_result(&result)
+                .map_err(unavailable)?;
+            return Ok(exit);
+        }
+        Some(RecoveryPublication::Sending { .. }) => {
+            return Err(uncertain_publication(store).expect("pending publication"));
+        }
+        None => {}
+    }
+    let raw = snapshot
+        .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    let config = crate::config::resolve_config_for_segment(
+        raw,
+        Selection {
+            profile: snapshot.selected_profile.clone(),
+            pipeline: Some(snapshot.selected_pipeline.clone()),
+        },
+        &[StepKind::ReportPublish],
+        policy,
+    )
+    .map_err(crate::config_error)?;
+    store.set_redactions(config.redactions.clone());
+    let result = match config.allure {
+        None => serde_json::json!({"partial": true, "publication": ReportPublication::Disabled}),
+        Some(allure) if allure.publish_mode == PublishMode::Disabled => {
+            serde_json::json!({"partial": true, "publication": ReportPublication::Disabled})
+        }
+        Some(allure) => {
+            let artifact_limit = policy.continuation().max_handoff_file_bytes;
+            let total_limit = policy.continuation().max_handoff_bytes;
+            let staging = tempfile::tempdir().map_err(unavailable)?;
+            #[cfg(windows)]
+            crate::runner::effective::secure_windows_acl(staging.path()).map_err(unavailable)?;
+            let mut files = Vec::new();
+            let mut size = 0u64;
+            for artifact in store.artifact_metadata_with_prefix("results/tests/") {
+                let Some((step, attempt)) = crate::composition::test_artifact_attempt(&artifact)
+                else {
+                    continue;
+                };
+                let mut matched = plan.nodes().iter().filter(|node| {
+                    if let Some(group) = node.va_group() {
+                        return step == format!("v8.test.va.{}", group.index + 1);
+                    }
+                    node.payload()
+                        .built_in_kind()
+                        .is_some_and(|kind| kind.identity() == step)
+                });
+                let Some(node) = matched.next() else { continue };
+                if matched.next().is_some()
+                    || !store.recovery_attempt_is_usable(node.id().as_str(), attempt)
+                {
+                    continue;
+                }
+                size = size.saturating_add(artifact.size);
+                if artifact.size > artifact_limit || size > total_limit {
+                    return Err(unavailable("partial report exceeds the handoff size limit"));
+                }
+                let bytes = store
+                    .recovery_artifact_bytes(&artifact)
+                    .map_err(unavailable)?;
+                let target = staging.path().join(&artifact.relative_path);
+                let parent = target
+                    .parent()
+                    .ok_or_else(|| unavailable("invalid recovery artifact path"))?;
+                std::fs::create_dir_all(parent).map_err(unavailable)?;
+                std::fs::write(&target, bytes).map_err(unavailable)?;
+                files.push(target);
+            }
+            if files.is_empty() {
+                serde_json::json!({"partial": true, "status": "no-results"})
+            } else {
+                let publisher = AllurePublisher::new(
+                    allure.service_url,
+                    allure.project_id.clone(),
+                    allure.locks.root,
+                    allure.request_timeout,
+                    allure.locks.timeout,
+                )
+                .map_err(unavailable)?
+                .with_lock_mode(allure.locks.mode)
+                .with_auth(allure.auth)
+                .with_provenance(
+                    BranchSource::new(
+                        &snapshot.project_root,
+                        allure
+                            .branch_context
+                            .as_ref()
+                            .and_then(|(_, remote)| remote.clone()),
+                    ),
+                    allure
+                        .branch_context
+                        .as_ref()
+                        .map(|(branch, _)| branch.clone()),
+                );
+                let operation = Uuid::new_v4();
+                let mut observer = |progress: ReportProgress<'_>| {
+                    let state = match progress {
+                        ReportProgress::Sending(phase) => RecoveryPublication::Sending {
+                            operation,
+                            project: allure.project_id.clone(),
+                            phase: String::from(phase),
+                            unix_ms: SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis()
+                                .try_into()
+                                .unwrap_or(u64::MAX),
+                        },
+                        ReportProgress::Generated(result) => {
+                            RecoveryPublication::Generated(result.clone())
+                        }
+                    };
+                    store
+                        .recovery_report(state)
+                        .map_err(|error| IntegrationError::Io(std::io::Error::other(error)))
+                };
+                let mut publication = publisher
+                    .publish_report(
+                        ReportRequest {
+                            results_root: staging.path().to_path_buf(),
+                            results: files,
+                        },
+                        allure.publish_mode,
+                        cancellation,
+                        tokio::time::Instant::now() + allure.request_timeout,
+                        Some(&mut observer),
+                    )
+                    .await
+                    .map_err(|error| {
+                        uncertain_publication(store).unwrap_or_else(|| unavailable(error))
+                    })?;
+                if let ReportPublication::Published {
+                    emailable: crate::integrations::EmailableReport::Available { bytes, artifact },
+                    ..
+                } = &mut publication
+                {
+                    *artifact = Some(store.publish_recovery_html(bytes).map_err(unavailable)?);
+                }
+                serde_json::json!({"partial": true, "publication": publication})
+            }
+        }
+    };
+    store
+        .publish_recovery_result(&result)
+        .map_err(unavailable)?;
+    Ok(exit)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finish(
+    store: &mut RunStore,
+    plan: &Plan,
+    snapshot: &CanonicalConfigSnapshot,
+    policy: &HostPolicy,
+    context: &CiContext,
+    options: &DockerExecutionOptions,
+    cleanup: &StepId,
+    cancellation: CancellationToken,
+) -> Result<AppExitCode, AppError> {
+    ensure_report_resolved(store, plan)?;
+    if store
+        .graph_recovery()
+        .is_some_and(|recovery| recovery.cleanup.is_some())
+    {
+        return store.finish_recovery_cleanup(cleanup).map_err(unavailable);
+    }
+    let observations = store.recovery_containers().map_err(unavailable)?;
+    store.verify_reservation().map_err(unavailable)?;
+    let identity = store
+        .identity()
+        .ok_or_else(|| unavailable("missing managed run identity"))?;
+    let docker = store
+        .docker_identity()
+        .cloned()
+        .ok_or_else(|| unavailable("missing Docker identity"))?;
+    let pinned = options
+        .pin_cleanup(Some(&docker))
+        .map_err(crate::executor_bootstrap_error)?;
+    let port = SystemProcessPort::new();
+    let executor = DockerExecutor::prepare_workspace_cleanup(
+        docker,
+        policy.clone(),
+        ExecutorLayout {
+            project_root: store.root().to_path_buf(),
+            run_root: store.root().to_path_buf(),
+            docker_executable: crate::executable_from_env("V8_CI_DOCKER", "docker"),
+            runner_executable: crate::executable_from_env("V8_CI_RUNNER", "v8-runner"),
+            run_id: identity.run_id.clone(),
+        },
+        &port,
+        cancellation.clone(),
+        pinned,
+    )
+    .await
+    .map_err(crate::executor_bootstrap_error)?;
+    executor
+        .reconcile_test_containers(&observations, cancellation.clone())
+        .await
+        .map_err(unavailable)?;
+    crate::reconcile_cleanup_external_state(
+        store,
+        plan,
+        snapshot,
+        policy,
+        context,
+        options,
+        cancellation.clone(),
+    )
+    .await?;
+    if cancellation.is_cancelled() {
+        return Err(AppError::Cancelled("cleanup cancellation requested".into()));
+    }
+    let enabled = snapshot
+        .canonical
+        .get("cleanup")
+        .and_then(|value| value.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    store
+        .begin_recovery_cleanup(cleanup, enabled)
+        .map_err(unavailable)?;
+    store.finish_recovery_cleanup(cleanup).map_err(unavailable)
+}
+
+pub(crate) async fn with_heartbeat<T, F: Future<Output = Result<T, AppError>>>(
+    generations: &GenerationStore,
+    lease: &GenerationLease,
+    policy: &HostPolicy,
+    cancellation: &CancellationToken,
+    action: impl FnOnce(CancellationToken) -> F,
+) -> Result<T, AppError> {
+    let token = cancellation.child_token();
+    let operation = action(token.clone());
+    tokio::pin!(operation);
+    let period = (policy.continuation().process_lease / 3).max(Duration::from_secs(1));
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    loop {
+        tokio::select! {
+            result = &mut operation => return result,
+            _ = heartbeat.tick() => {
+                if let Err(error) = generations.renew(lease, policy.continuation().process_lease) {
+                    token.cancel();
+                    let _ = operation.await;
+                    return Err(unavailable(error));
+                }
+            }
+        }
+    }
+}

@@ -13,7 +13,7 @@ use uuid::Uuid;
 const MANIFEST_FILE: &str = "handoff.json";
 const FIXED_FILES: [&str; 3] = ["run.json", "plan.json", "ci-context.json"];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffManifestV1 {
     pub version: u8,
@@ -39,6 +39,37 @@ pub struct HandoffArtifact {
 pub struct HandoffExporter;
 
 impl HandoffExporter {
+    pub(crate) fn source_artifacts(
+        policy: &ContinuationPolicy,
+        source_root: &Path,
+        transferable: &[PathBuf],
+    ) -> Result<Vec<HandoffArtifact>, HandoffError> {
+        let paths = FIXED_FILES
+            .into_iter()
+            .map(PathBuf::from)
+            .chain(transferable.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>();
+        reject_reparse_chain(source_root)?;
+        let root = source_root.canonicalize()?;
+        paths
+            .into_iter()
+            .map(|path| {
+                validate_whitelisted_path(&path)?;
+                let bytes = read_source_file(&root, &path, policy.max_handoff_file_bytes)?;
+                let bytes = if path == Path::new("run.json") {
+                    sanitized_run_diagnostic(bytes)?
+                } else {
+                    bytes
+                };
+                Ok(HandoffArtifact {
+                    path,
+                    size: bytes.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(&bytes)),
+                })
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn export(
         policy: &ContinuationPolicy,
@@ -148,12 +179,22 @@ impl HandoffExporter {
 fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
     let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
     let object = value.as_object_mut().ok_or(HandoffError::InvalidManifest)?;
+    if object.contains_key("graph_recovery") {
+        // The export receipt itself advances the private RunStore revision.
+        // It must not change previously exported bytes during ExportOnly.
+        object.remove("version");
+    }
     for private in [
         "database_payloads",
         "publication",
         "publication_failure",
         "prepared_release_project",
         "runner_identity",
+        "graph_recovery",
+        "cleanup_blockers",
+        "container_observations",
+        "handoff_manifests",
+        "handoff_targets",
     ] {
         object.remove(private);
     }
@@ -164,6 +205,18 @@ fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
         artifacts.retain(|path, _| validate_whitelisted_path(Path::new(path)).is_ok());
     }
     Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_export_receipt_does_not_change_diagnostic_bytes() {
+    let before = br#"{"version":13,"graph_recovery":{"exit":"infra"},"states":{}}"#;
+    let after = br#"{"version":14,"graph_recovery":{"exit":"infra"},"states":{},"handoff_manifests":{"1":"receipt"}}"#;
+    let initial = sanitized_run_diagnostic(before.to_vec()).unwrap();
+    assert_eq!(initial, sanitized_run_diagnostic(after.to_vec()).unwrap());
+    assert_ne!(initial, sanitized_run_diagnostic(
+        br#"{"version":15,"graph_recovery":{"exit":"infra"},"states":{"test":{"state":"cancelled"}}}"#.to_vec()
+    ).unwrap());
 }
 
 pub struct HandoffImporter;

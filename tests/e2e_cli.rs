@@ -176,7 +176,25 @@ fn cli_before_report_preserves_test_failure_and_still_publishes() {
     graph_segment_then_report("--before", "report.publish", "partial");
 }
 
+#[test]
+fn cli_cleanup_pending_publishes_partial_report_and_blocks_unverified_cleanup() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending");
+}
+
+#[test]
+fn cli_partial_report_uploads_the_incomplete_marker_to_allure() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-live");
+}
+
+#[test]
+fn cli_partial_report_does_not_retry_an_ambiguous_allure_mutation() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-ambiguous");
+}
+
 fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str) {
+    let recover = scenario.starts_with("cleanup-pending");
+    let ambiguous = scenario == "cleanup-pending-ambiguous";
+    let live = scenario == "cleanup-pending-live" || ambiguous;
     let temp = tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     for directory in ["workspace", "state", "exports", "locks", "tools"] {
@@ -188,7 +206,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         .join("tools")
         .join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
     fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
-    let runner = fake_runner(&temp, scenario);
+    let runner = fake_runner(&temp, if recover { "success" } else { scenario });
     fs::write(workspace.join("seed.1CD"), b"seed").unwrap();
     fs::write(workspace.join("exceptions.txt"), "original-known-message\n").unwrap();
     fs::write(workspace.join("VAParams.json"), "{}").unwrap();
@@ -197,13 +215,16 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     let config = workspace.join("v8ci.yaml");
     fs::write(&config, format!("version: 2\ndefault_pipeline: ci\nsyntax:\n  exception_file: exceptions.txt\ninfobase: {{ type: file, seed: seed.1CD }}\nreport:\n  publish:\n    allure:\n      service_url: https://reports.example.org\n      project_id: syntax-tests\n      request_timeout: 5s\n      locks: {{ mode: local, root: '{}' }}\n      publish_mode: dry-run\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - step: v8.test.yaxunit\n      needs: [v8.prepare]\n    - step: v8.test.va\n      needs: [v8.test.yaxunit]\n    - report.publish\n    - v8.cleanup\n", slash(&temp.path().join("locks/report")))).unwrap();
     if boundary_option == "--before" {
-        let yaml = fs::read_to_string(&config)
+        let mut yaml = fs::read_to_string(&config)
             .unwrap()
             .replace("https://reports.example.org", "${LATER_REPORT_URL}")
             .replace(
                 "    - report.publish",
                 "    - step: v8.test.va\n      needs: [v8.test.yaxunit]\n    - report.publish",
             );
+        if live {
+            yaml = yaml.replace("publish_mode: dry-run", "publish_mode: live");
+        }
         fs::write(&config, yaml).unwrap();
     }
     let policy = temp.path().join("policy.yaml");
@@ -269,8 +290,8 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         "syntax must follow the selected boundary: {calls}"
     );
     let first_run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
-    let first_state: serde_json::Value =
-        serde_json::from_slice(&fs::read(first_run).unwrap()).unwrap();
+    let mut first_state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&first_run).unwrap()).unwrap();
     assert_eq!(first_state["states"]["report.publish"]["state"], "pending");
     if boundary_option == "--before" {
         assert_eq!(
@@ -278,12 +299,58 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             "succeeded"
         );
     }
+    if recover {
+        // Simulate reopening the graph after a crash. Keep the real test frontier
+        // and handoff from the previous process, including registered artifacts.
+        first_state["lifecycle"] = serde_json::json!({"phase": "cleanup-pending"});
+        first_state["graph_recovery"] =
+            serde_json::json!({"exit": "infra", "report": null, "cleanup": null});
+        first_state["cumulative_exit"] = "infra".into();
+        fs::write(&first_run, serde_json::to_vec_pretty(&first_state).unwrap()).unwrap();
+        let cleanup = Command::new(&binary)
+            .args([
+                "--policy",
+                policy.to_str().unwrap(),
+                "continue",
+                "--context",
+                context.to_str().unwrap(),
+                "--through",
+                "v8.cleanup",
+            ])
+            .assert()
+            .code(3);
+        assert!(
+            String::from_utf8_lossy(&cleanup.get_output().stderr)
+                .contains("publish the partial report before cleanup")
+        );
+        if !live {
+            let manifest = first.join("handoff.json");
+            let original = fs::read(&manifest).unwrap();
+            let mut shortened: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            assert!(shortened["outcomes"].as_object_mut().unwrap().remove("v8.prepare").is_some());
+            fs::write(&manifest, serde_json::to_vec_pretty(&shortened).unwrap()).unwrap();
+            let attempt = Command::new(&binary)
+                .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
+                    "--context", context.to_str().unwrap(), "--through", "report.publish", "--handoff-out",
+                    temp.path().join("exports/shortened").to_str().unwrap()])
+                .assert().code(3);
+            assert!(String::from_utf8_lossy(&attempt.get_output().stderr)
+                .contains("durable continuation generation is stale, active or ambiguous"));
+            fs::write(manifest, original).unwrap();
+        }
+    }
     fs::write(workspace.join("exceptions.txt"), "modified-known-message\n").unwrap();
     fs::remove_file(workspace.join("v8project.yaml")).unwrap();
     let second = temp.path().join("exports/second");
-    Command::new(&binary)
+    let mut allure = live.then(|| fake_allure_server_with_marker(true, ambiguous));
+    let report_attempt = Command::new(&binary)
         .env("V8_CI_RUNNER", &runner)
-        .env("LATER_REPORT_URL", "https://reports.example.org")
+        .env(
+            "LATER_REPORT_URL",
+            allure
+                .as_ref()
+                .map_or("https://reports.example.org", |(url, _)| url.as_str()),
+        )
         .args([
             "--policy",
             policy.to_str().unwrap(),
@@ -298,7 +365,38 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             second.to_str().unwrap(),
         ])
         .assert()
-        .code(if scenario == "partial" { 1 } else { 0 });
+        .code(if recover {
+            3
+        } else if scenario == "partial" {
+            1
+        } else {
+            0
+        });
+    if let Some((_, server)) = allure.take() {
+        server.join().unwrap();
+    }
+    if ambiguous {
+        let run = first_run.parent().unwrap();
+        let message = String::from_utf8_lossy(&report_attempt.get_output().stderr);
+        assert!(message.contains("requires reconciliation") && message.contains("phase=clean-results"), "{message}");
+        let path = find_file_option(run, "generation.json").unwrap();
+        let mut generation: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        generation["lease_deadline_unix_ms"] = 0.into();
+        fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
+        let retry = Command::new(&binary)
+            .env_remove("LATER_REPORT_URL")
+            .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
+                "--context", context.to_str().unwrap(), "--through", "report.publish",
+                "--handoff-out", second.to_str().unwrap()])
+            .assert().code(3);
+        let stderr = String::from_utf8_lossy(&retry.get_output().stderr);
+        assert!(stderr.contains("requires reconciliation") && stderr.contains("phase=clean-results"), "{stderr}");
+        assert!(!second.exists());
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(first_run).unwrap()).unwrap();
+        assert_eq!(state["lifecycle"]["phase"], "cleanup-pending");
+        assert_eq!(state["database_payloads"], first_state["database_payloads"]);
+        return;
+    }
     let calls = fs::read_to_string(temp.path().join("runner-calls.log")).unwrap();
     for command in ["push", "syntax", "yaxunit", "va"] {
         assert_eq!(
@@ -320,6 +418,117 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         fs::read_to_string(root.join("inputs/syntax-exceptions.txt")).unwrap(),
         "original-known-message\n"
     );
+    if recover {
+        let report: serde_json::Value = serde_json::from_slice(
+            &fs::read(second.join("results/publications/report.publish/result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["partial"], true);
+        assert_eq!(
+            report["publication"]["outcome"],
+            if live { "published" } else { "dry-run" }
+        );
+        if live {
+            let artifact = report["publication"]["emailable"]["artifact"].as_str().unwrap();
+            assert_eq!(fs::read(second.join(artifact)).unwrap(), b"<html>exact e2e report</html>");
+        }
+        let diagnostic: serde_json::Value =
+            serde_json::from_slice(&fs::read(second.join("run.json")).unwrap()).unwrap();
+        assert_eq!(diagnostic["lifecycle"]["phase"], "cleanup-pending");
+        assert!(diagnostic.get("graph_recovery").is_none());
+        assert_eq!(diagnostic["states"]["report.publish"]["state"], "pending");
+        if !live {
+            use sha2::{Digest, Sha256};
+            #[derive(serde::Serialize)]
+            struct RecoveryCheckpoint<'a> {
+                exit: &'a serde_json::Value,
+                report: &'a serde_json::Value,
+                cleanup: &'a serde_json::Value,
+            }
+            let manifest = |folder: &std::path::Path| -> v8_ci::continuation::HandoffManifestV1 {
+                serde_json::from_slice(&fs::read(folder.join("handoff.json")).unwrap()).unwrap()
+            };
+            let incoming = manifest(&first);
+            let outgoing = manifest(&second);
+            let state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+            let checkpoint = &state["graph_recovery"];
+            let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&(
+                &outgoing.frontier,
+                RecoveryCheckpoint { exit: &checkpoint["exit"], report: &checkpoint["report"], cleanup: &checkpoint["cleanup"] },
+                &outgoing.artifacts,
+            )).unwrap()));
+            let path = find_file_option(root, "generation.json").unwrap();
+            fs::write(&path, serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1, "generation": incoming.generation, "nonce": incoming.nonce,
+                "state": "handoff-pending", "attempt_id": uuid::Uuid::new_v4(),
+                "lease_deadline_unix_ms": 0, "journal_cursor": 0,
+                "pending_export_sha256": digest, "pending_next_nonce": outgoing.nonce,
+            })).unwrap()).unwrap();
+            let replay = Command::new(&binary)
+                .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
+                    "--context", context.to_str().unwrap(), "--through", "report.publish",
+                    "--handoff-out", second.to_str().unwrap()])
+                .assert().code(3);
+            assert!(!String::from_utf8_lossy(&replay.get_output().stderr).contains("pending handoff export differs"));
+            let generation: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(generation["generation"], outgoing.generation);
+            assert_eq!(generation["state"], "ready");
+            assert_eq!(manifest(&second), outgoing);
+        }
+        let cleanup = Command::new(&binary)
+            .args([
+                "--policy",
+                policy.to_str().unwrap(),
+                "continue",
+                "--handoff",
+                second.to_str().unwrap(),
+                "--context",
+                context.to_str().unwrap(),
+                "--through",
+                "v8.cleanup",
+            ])
+            .assert()
+            .code(3);
+        assert!(
+            String::from_utf8_lossy(&cleanup.get_output().stderr)
+                .contains("recover this graph before deleting")
+        );
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+        assert_eq!(state["lifecycle"]["phase"], "cleanup-pending");
+        assert_eq!(state["database_payloads"], first_state["database_payloads"]);
+        if !live {
+            let mut state = state;
+            let docker = serde_json::json!({
+                "context": "fake-context", "endpoint": "tcp://unsupported:2375", "image_id": "sha256:fake"
+            });
+            state["docker_identity"] = docker.clone();
+            state["cleanup_blockers"] = serde_json::json!([{
+                "step": "v8.test.va.2", "attempt": 1, "consumer": "v8.test.va.2", "docker_test": true
+            }]);
+            state["container_observations"] = serde_json::json!([{
+                "stage": "v8.test.va.2", "attempt": 1, "operation": uuid::Uuid::new_v4(),
+                "id": "a".repeat(64), "name": "owned-test-container", "docker": docker,
+            }]);
+            fs::write(&run, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+            let docker = fake_docker(&temp);
+            for _ in 0..2 {
+                Command::new(&binary)
+                    .env("V8_CI_DOCKER", &docker)
+                    .args(["--policy", policy.to_str().unwrap(), "continue", "--context",
+                        context.to_str().unwrap(), "--through", "v8.cleanup"])
+                    .assert().code(3);
+                let state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+                assert_eq!(state["lifecycle"]["phase"], "terminal");
+                assert_eq!(state["terminal_exit"], "infra");
+                assert_eq!(state["database_payloads"], serde_json::json!([]));
+            }
+            let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
+            assert_eq!(trace.lines().filter(|line| line.contains("ps --all")).count(), 2);
+            assert!(!trace.contains("rm --force"));
+            assert!(root.join("results/publications/report.publish/result.json").is_file());
+        }
+        return;
+    }
     let evidence: serde_json::Value = serde_json::from_slice(
         &fs::read(root.join("results/evidence/allure-dry-run.json")).unwrap(),
     )
@@ -631,6 +840,7 @@ fn main() {{
         return;
     }}
     if args.starts_with(&["image".into(), "inspect".into()]) {{ println!("sha256:fake"); return; }}
+    if args.starts_with(&["ps".into(), "--all".into()]) {{ return; }}
     let volumes = args.windows(2).filter(|pair| pair[0] == "--volume").map(|pair| pair[1].clone()).collect::<Vec<_>>();
     let map = |value: &str| -> std::path::PathBuf {{
         let normalized = value.replace('\\', "/");
@@ -1480,6 +1690,10 @@ fn windows_ci_runtime_does_not_resolve_or_send_telegram() {
 }
 
 fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
+    fake_allure_server_with_marker(false, false)
+}
+
+fn fake_allure_server_with_marker(partial: bool, disconnect: bool) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Allure listener");
     let service_url = format!(
         "http://{}/",
@@ -1490,6 +1704,16 @@ fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
             let (mut stream, _) = listener.accept().expect("Allure request");
             let request = read_e2e_http_request(&mut stream);
             let line = String::from_utf8_lossy(&request);
+            if disconnect && line.starts_with("GET /allure-docker-service/clean-results") {
+                return;
+            }
+            if partial && line.starts_with("POST /allure-docker-service/send-results") {
+                assert!(line.contains("v8ci.run.partial=true"), "{line}");
+                assert_eq!(
+                    line.matches("filename=\"environment.properties\"").count(),
+                    1
+                );
+            }
             let (content_type, body): (&str, &[u8]) =
                 if line.starts_with("GET /allure-docker-service/projects") {
                     ("application/json", b"{\"data\":{\"projects\":{}}}")

@@ -8,6 +8,7 @@ const ENDPOINT_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 const RUNNER_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_BUDGET: Duration = Duration::from_secs(60);
+type ObserveCleanup<'a> = dyn FnMut(&str, &str) -> Result<(), ExecutorError> + Send + 'a;
 
 #[cfg(test)]
 mod connection_tests {
@@ -893,6 +894,69 @@ impl<'a> DockerExecutor<'a> {
         code: Option<crate::config::SecretString>,
         cancellation: CancellationToken,
     ) -> Result<ProcessOutput, ExecutorError> {
+        self.run_inner(command, code, None, cancellation).await
+    }
+
+    pub(crate) async fn run_test(
+        &self,
+        command: ExecutorCommand,
+        stage: &crate::domain::StepId,
+        attempt: u32,
+        store: &mut crate::run_store::RunStoreAccess<'_>,
+        cancellation: CancellationToken,
+    ) -> Result<ProcessOutput, ExecutorError> {
+        let observation = command
+            .id
+            .container_nonce
+            .zip(self.docker_identity.as_ref());
+        if let Some((operation, docker)) = observation
+            && store.with(|run| run.identity().is_some() && run.docker_identity() == Some(docker))
+        {
+            let name = self
+                .recorded_container_name(&command.id)
+                .expect("recorded operation");
+            store
+                .with(|run| {
+                    run.observe_test_container(crate::run_store::ContainerObservation {
+                        stage: stage.clone(),
+                        attempt,
+                        operation,
+                        id: String::new(),
+                        name: name.clone(),
+                        docker: docker.clone(),
+                        confirmed: false,
+                    })
+                })
+                .map_err(|error| ExecutorError::CleanupObservation(error.to_string()))?;
+            let mut observe = |name: &str, id: &str| {
+                store
+                    .with(|run| run.record_observed_container_id(operation, name, id))
+                    .map_err(|error| ExecutorError::CleanupObservation(error.to_string()))
+            };
+            let result = self
+                .run_inner(command, None, Some(&mut observe), cancellation)
+                .await;
+            if !matches!(result, Err(ExecutorError::CleanupAfterFailure { .. })) {
+                store
+                    .with(|run| run.confirm_test_container(operation))
+                    .map_err(|error| ExecutorError::CleanupAfterFailure {
+                        primary: Box::new(ExecutorError::CleanupObservation(error.to_string())),
+                        cleanup: Box::new(ExecutorError::CleanupUncertain { name }),
+                    })?;
+            }
+            result
+        } else {
+            self.run(command, cancellation).await
+        }
+    }
+
+    async fn run_inner(
+        &self,
+        command: ExecutorCommand,
+        code: Option<crate::config::SecretString>,
+        observe: Option<&mut ObserveCleanup<'_>>,
+        cancellation: CancellationToken,
+    ) -> Result<ProcessOutput, ExecutorError> {
         if let Some(identity) = &self.docker_identity {
             check_docker_endpoint(
                 identity,
@@ -972,9 +1036,21 @@ impl<'a> DockerExecutor<'a> {
         }
         let result = match self.port.run(request, cancellation).await {
             Ok(output) => Ok(output),
-            Err(error) if process_may_have_started(&error) => Err(self
-                .cleanup_failure(&name, command.id.step(), log, ExecutorError::Process(error))
-                .await),
+            Err(error) if process_may_have_started(&error) => {
+                let primary = ExecutorError::Process(error);
+                Err(
+                    match self
+                        .cleanup_observing(&name, command.id.step(), log, observe)
+                        .await
+                    {
+                        Ok(()) => primary,
+                        Err(cleanup) => ExecutorError::CleanupAfterFailure {
+                            primary: Box::new(primary),
+                            cleanup: Box::new(cleanup),
+                        },
+                    },
+                )
+            }
             Err(error) => Err(ExecutorError::Process(error)),
         };
         if let Some(workspace) = &self.prepare_workspace {
@@ -1040,6 +1116,16 @@ impl<'a> DockerExecutor<'a> {
         step: &str,
         log: Option<crate::process::ProcessLogContext>,
     ) -> Result<(), ExecutorError> {
+        self.cleanup_observing(name, step, log, None).await
+    }
+
+    async fn cleanup_observing(
+        &self,
+        name: &str,
+        step: &str,
+        log: Option<crate::process::ProcessLogContext>,
+        mut observe: Option<&mut ObserveCleanup<'_>>,
+    ) -> Result<(), ExecutorError> {
         // Killing the CLI does not cancel daemon-side create. Until a container is
         // discovered, an empty successful list cannot prove creation has finished.
         let deadline = tokio::time::Instant::now() + CLEANUP_BUDGET;
@@ -1080,30 +1166,106 @@ impl<'a> DockerExecutor<'a> {
                 if inspected.stdout.text.trim() != expected {
                     return Err(ExecutorError::ContainerOwnershipMismatch { name: name.to_owned() });
                 }
+                if let Some(observe) = observe.as_mut() {
+                    observe(name, id)?;
+                }
                 if let Some(workspace) = &self.prepare_workspace {
                     workspace.acknowledge_process()?;
                 }
                 let removed = self.docker_control(
                     &["rm", "--force", "--volumes", id], log.clone(),
                 ).await?;
-                if removed.status != ProcessStatus::Exited(0) {
+                let removal_in_progress = removed.status == ProcessStatus::Exited(1)
+                    && !removed.stderr.truncated
+                    && removed.stderr.text.strip_suffix("\r\n")
+                        .or_else(|| removed.stderr.text.strip_suffix('\n'))
+                        .unwrap_or(&removed.stderr.text)
+                        == format!("Error response from daemon: removal of container {id} is already in progress");
+                if removed.status != ProcessStatus::Exited(0) && !removal_in_progress {
                     return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
                 }
-                for check_filter in [format!("id={id}"), filter.clone()] {
-                    let checked = self.docker_control(
-                        &["ps", "--all", "--no-trunc", "--filter", &check_filter, "--format", "{{.ID}}"],
-                        log.clone(),
-                    ).await?;
-                    if checked.status != ProcessStatus::Exited(0) || checked.stdout.truncated {
-                        return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
-                    }
-                    if !checked.stdout.text.trim().is_empty() {
-                        return Err(ExecutorError::ContainerStillPresent { name: name.to_owned() });
-                    }
-                }
-                return Ok(());
+                return self.confirm_container_absent(name, id, removal_in_progress, log).await;
             }
         }).await.unwrap_or_else(|_| Err(ExecutorError::CleanupUncertain { name: name.to_owned() }))
+    }
+
+    pub(crate) async fn reconcile_test_containers(
+        &self,
+        observations: &[crate::run_store::ContainerObservation],
+        cancellation: CancellationToken,
+    ) -> Result<(), ExecutorError> {
+        let reconcile = async {
+            self.verify_endpoint(cancellation.clone()).await?;
+            for entry in observations {
+                if self.docker_identity.as_ref() != Some(&entry.docker)
+                    || entry.id.len() != 64
+                    || !entry.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    || entry.name.is_empty()
+                    || !entry
+                        .name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                {
+                    return Err(ExecutorError::ContainerOwnershipMismatch {
+                        name: entry.name.clone(),
+                    });
+                }
+                self.confirm_container_absent(&entry.name, &entry.id, true, None)
+                    .await?;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(ExecutorError::Process(ProcessError::Cancelled)),
+            result = tokio::time::timeout(CLEANUP_BUDGET, reconcile) => result.unwrap_or_else(|_| {
+                Err(ExecutorError::CleanupUncertain { name: "test containers".into() })
+            }),
+        }
+    }
+
+    async fn confirm_container_absent(
+        &self,
+        name: &str,
+        id: &str,
+        wait: bool,
+        log: Option<crate::process::ProcessLogContext>,
+    ) -> Result<(), ExecutorError> {
+        let id_filter = format!("id={id}");
+        let name_filter = format!("name=^/{name}$");
+        loop {
+            let mut present = false;
+            for filter in [&id_filter, &name_filter] {
+                let checked = self
+                    .docker_control(
+                        &[
+                            "ps",
+                            "--all",
+                            "--no-trunc",
+                            "--filter",
+                            filter,
+                            "--format",
+                            "{{.ID}}",
+                        ],
+                        log.clone(),
+                    )
+                    .await?;
+                if checked.status != ProcessStatus::Exited(0) || checked.stdout.truncated {
+                    return Err(ExecutorError::CleanupUncertain { name: name.into() });
+                }
+                let observed = checked.stdout.text.trim();
+                if !observed.is_empty() {
+                    if !wait || observed != id {
+                        return Err(ExecutorError::ContainerStillPresent { name: name.into() });
+                    }
+                    present = true;
+                }
+            }
+            if !present {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
     pub(super) async fn docker_control(
         &self,
