@@ -1046,6 +1046,52 @@ struct DryRunEvidence<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_retains_last_checkpoint_on_denied_or_interrupted_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let key = DatabaseLockKey::new("allure", "ci-test").unwrap();
+        let lease = crate::infobase::lock::acquire(
+            root.path(),
+            &key,
+            &LockOwner {
+                run_id: "test".into(),
+                host: "test".into(),
+            },
+            Duration::from_secs(1),
+        ).unwrap();
+        let owner = Uuid::new_v4();
+        let mut saved_pending = None;
+        let mut observer = |event: ReportProgress<'_>| match event {
+            ReportProgress::Sending(operation, _) => {
+                saved_pending = Some(operation);
+                Ok(())
+            }
+            ReportProgress::Confirmed(_, _) => {
+                Err(IntegrationError::Io(std::io::Error::other("write failed")))
+            }
+            ReportProgress::RejectedWithoutMutation(_, _) => {
+                saved_pending = None;
+                Ok(())
+            }
+            _ => panic!("unexpected report event"),
+        };
+        let mut log = MutationLog {
+            owner,
+            journal: Some(ProjectJournal::open(&lease, "scope".into()).unwrap()),
+            observer: Some(&mut observer),
+        };
+        let phase = batch_phase(0);
+        let denied = log.begin(phase).unwrap();
+        assert!(log.check_status(denied, phase, reqwest::StatusCode::FORBIDDEN, true).is_err());
+        assert!(log.journal.as_ref().unwrap().revision().is_none());
+        let accepted = log.begin(phase).unwrap();
+        assert_ne!(denied, accepted);
+        assert!(log.finish(accepted, ReportProgress::Confirmed(accepted, phase)).is_err());
+        assert_eq!(log.journal.as_ref().unwrap().revision().unwrap().operation, accepted);
+        drop(log);
+        assert_eq!(saved_pending, Some(accepted));
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};

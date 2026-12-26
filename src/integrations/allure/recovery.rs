@@ -623,5 +623,9 @@ mod tests {
                 .reconcile(own, operation, false, owned_revision)
                 .is_err()
         );
+        lease.clear_dirty().unwrap();
+        assert!(ProjectJournal::open(&lease, "scope".into()).unwrap().revision().is_none());
+        lease.mark_dirty("invalid journal").unwrap();
+        assert!(ProjectJournal::open(&lease, "scope".into()).is_err());
     }
 }
