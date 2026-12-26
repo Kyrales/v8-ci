@@ -3312,6 +3312,7 @@ impl RunStore {
             exit,
             report: None,
             cleanup: None,
+            result_sha256: None,
         }));
         self.record.cumulative_exit = Some(exit);
         self.mark_cleanup_pending(

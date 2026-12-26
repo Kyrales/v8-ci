@@ -7,6 +7,8 @@ pub(crate) struct GraphRecovery {
     pub(crate) exit: AppExitCode,
     pub(crate) report: Option<RecoveryPublication>,
     pub(crate) cleanup: Option<StepId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) result_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +40,8 @@ pub(crate) struct ContainerObservation {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) docker: DockerIdentity,
+    #[serde(default)]
+    pub(crate) step_label: String,
     #[serde(default)]
     pub(crate) confirmed: bool,
 }
@@ -218,6 +222,17 @@ impl RunStore {
             return Err(RunStoreError::GraphRecoveryRequired);
         }
         self.recover_publication()?;
+        let destination_path = "results/publications/report.publish/result.json";
+        if let Some(expected) = &self.record.graph_recovery.as_ref().unwrap().result_sha256
+            && self
+                .record
+                .artifacts
+                .get(destination_path)
+                .is_some_and(|entry| &entry.sha256 == expected)
+            && self.registered_artifact_path(destination_path)?.is_some()
+        {
+            return self.recovery_report(RecoveryPublication::Complete);
+        }
         let safe_result: serde_json::Value =
             serde_json::from_str(&self.redactions.redact(&serde_json::to_string(value)?))?;
         let relative = Path::new("staging")
@@ -225,8 +240,10 @@ impl RunStore {
             .join("report.json");
         ensure_parent_dirs(&self.dir, &self.root, &relative)?;
         atomic_json(&self.dir, &self.root, &relative, &safe_result)?;
-        let destination =
-            ArtifactDestination::new(Path::new("results/publications/report.publish/result.json"))?;
+        let digest = hash_file(&self.dir, &relative)?;
+        self.record.graph_recovery.as_mut().unwrap().result_sha256 = Some(digest);
+        self.persist()?;
+        let destination = ArtifactDestination::new(Path::new(destination_path))?;
         self.publish_artifact_unchecked(&self.root.join(relative), &destination)?;
         self.recovery_report(RecoveryPublication::Complete)
     }
@@ -466,6 +483,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_keeps_exact_result_after_interrupt_before_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        store.defer_graph_cleanup(AppExitCode::Infra).unwrap();
+        let result = serde_json::json!({"partial": true, "emailable": "oversized"});
+        store.publish_recovery_result(&result).unwrap();
+        let path = store
+            .root()
+            .join("results/publications/report.publish/result.json");
+        let expected = std::fs::read(&path).unwrap();
+        store.record.graph_recovery.as_mut().unwrap().report = None;
+        store.persist().unwrap();
+        store
+            .publish_recovery_result(
+                &serde_json::json!({"partial": true, "emailable": "cancelled"}),
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert!(matches!(
+            store.graph_recovery().unwrap().report,
+            Some(RecoveryPublication::Complete)
+        ));
+
+        store.record.graph_recovery.as_mut().unwrap().report = None;
+        std::fs::write(&path, b"tampered").unwrap();
+        assert!(store.publish_recovery_result(&result).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"tampered");
+    }
+
+    #[test]
     fn pending_remote_publication_survives_reopen() {
         let value = RecoveryPublication::Sending {
             operation: Uuid::new_v4(),
@@ -515,6 +562,7 @@ mod tests {
             id: "a".repeat(64),
             name: format!("container-{}", stage.as_str().replace('.', "-")),
             docker: docker.clone(),
+            step_label: String::new(),
             confirmed: false,
         };
         store.observe_test_container(observer(&first, 2)).unwrap();
@@ -591,6 +639,7 @@ mod tests {
                 id: String::new(),
                 name: "test-container".into(),
                 docker,
+                step_label: String::new(),
                 confirmed: false,
             })
             .unwrap();

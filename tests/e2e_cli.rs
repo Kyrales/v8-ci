@@ -482,6 +482,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 exit: &'a serde_json::Value,
                 report: &'a serde_json::Value,
                 cleanup: &'a serde_json::Value,
+                result_sha256: &'a serde_json::Value,
             }
             let manifest = |folder: &std::path::Path| -> v8_ci::continuation::HandoffManifestV1 {
                 serde_json::from_slice(&fs::read(folder.join("handoff.json")).unwrap()).unwrap()
@@ -492,7 +493,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             let checkpoint = &state["graph_recovery"];
             let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&(
                 &outgoing.frontier,
-                RecoveryCheckpoint { exit: &checkpoint["exit"], report: &checkpoint["report"], cleanup: &checkpoint["cleanup"] },
+                RecoveryCheckpoint { exit: &checkpoint["exit"], report: &checkpoint["report"], cleanup: &checkpoint["cleanup"], result_sha256: &checkpoint["result_sha256"] },
                 &outgoing.artifacts,
             )).unwrap()));
             let path = find_file_option(root, "generation.json").unwrap();
@@ -546,9 +547,22 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             state["container_observations"] = serde_json::json!([{
                 "stage": "v8.test.va.2", "attempt": 1, "operation": uuid::Uuid::new_v4(),
                 "id": "a".repeat(64), "name": "owned-test-container", "docker": docker,
+                "step_label": "v8-test-va-2-attempt-1",
             }]);
             fs::write(&run, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
             let docker = fake_docker(&temp);
+            let marker = temp.path().join("recoverable-container");
+            let id = "a".repeat(64);
+            let owner = format!("{id}|/owned-test-container|{}|v8-test-va-2-attempt-1", root.file_name().unwrap().to_string_lossy());
+            fs::write(&marker, format!("{id}|/owned-test-container|foreign-run|v8-test-va-2-attempt-1")).unwrap();
+            let foreign = Command::new(&binary)
+                .env("V8_CI_DOCKER", &docker)
+                .args(["--policy", policy.to_str().unwrap(), "continue", "--context",
+                    context.to_str().unwrap(), "--through", "v8.cleanup"])
+                .assert().code(3);
+            assert!(String::from_utf8_lossy(&foreign.get_output().stderr).contains("ownership could not be verified"));
+            assert!(marker.exists());
+            fs::write(&marker, owner).unwrap();
             for _ in 0..2 {
                 Command::new(&binary)
                     .env("V8_CI_DOCKER", &docker)
@@ -561,8 +575,9 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 assert_eq!(state["database_payloads"], serde_json::json!([]));
             }
             let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
-            assert_eq!(trace.lines().filter(|line| line.contains("ps --all")).count(), 2);
-            assert!(!trace.contains("rm --force"));
+            assert_eq!(trace.lines().filter(|line| line.contains("ps --all")).count(), 6);
+            assert_eq!(trace.lines().filter(|line| line.contains(&format!("rm --force --volumes {id}"))).count(), 1);
+            assert!(!marker.exists());
             assert!(root.join("results/publications/report.publish/result.json").is_file());
         }
         return;
@@ -878,7 +893,20 @@ fn main() {{
         return;
     }}
     if args.starts_with(&["image".into(), "inspect".into()]) {{ println!("sha256:fake"); return; }}
-    if args.starts_with(&["ps".into(), "--all".into()]) {{ return; }}
+    let recoverable = std::path::Path::new({trace:?}).with_file_name("recoverable-container");
+    if args.starts_with(&["ps".into(), "--all".into()]) {{
+        if recoverable.exists() {{ println!("{{}}", "a".repeat(64)); }}
+        return;
+    }}
+    if args.first().is_some_and(|arg| arg == "inspect") && recoverable.exists() {{
+        println!("{{}}", std::fs::read_to_string(&recoverable).unwrap());
+        return;
+    }}
+    if args.starts_with(&["rm".into(), "--force".into(), "--volumes".into()]) && recoverable.exists() {{
+        assert_eq!(args[3], "a".repeat(64));
+        std::fs::remove_file(&recoverable).unwrap();
+        return;
+    }}
     let volumes = args.windows(2).filter(|pair| pair[0] == "--volume").map(|pair| pair[1].clone()).collect::<Vec<_>>();
     let map = |value: &str| -> std::path::PathBuf {{
         let normalized = value.replace('\\', "/");
