@@ -366,6 +366,7 @@ pub(crate) async fn report(
                         uncertain_publication(store).unwrap_or_else(|| unavailable(error))
                     })?;
                 attach_recovery_html(store, policy.continuation(), target, &mut publication)?;
+                store.redact_recovery_publication(&mut publication);
                 serde_json::json!({"partial": true, "publication": publication})
             }
         }
@@ -393,7 +394,9 @@ fn attach_recovery_html(
         bytes: Vec::new(),
         artifact: Some(RECOVERY_HTML_PATH.to_owned()),
     };
-    let result = serde_json::json!({"partial": true, "publication": publication});
+    let mut redacted = publication.clone();
+    store.redact_recovery_publication(&mut redacted);
+    let result = serde_json::json!({"partial": true, "publication": redacted});
     let reason = if store.redactions().contains_secret_bytes(&bytes) {
         EmailableUnavailableReason::SensitiveContent
     } else if emailable_fits_handoff(store, policy, frontier, bytes.len() as u64, &result)? {

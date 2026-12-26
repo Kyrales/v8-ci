@@ -311,11 +311,10 @@ impl RunStore {
             return Ok(());
         }
         let destination = ArtifactDestination::new(Path::new(RECOVERY_RESULT_PATH))?;
-        let safe_result = self.redacted_recovery_result(value)?;
         let staging = Uuid::new_v4();
         let relative = recovery_result_staging_path(staging);
         ensure_parent_dirs(&self.dir, &self.root, &relative)?;
-        atomic_json(&self.dir, &self.root, &relative, &safe_result)?;
+        atomic_json(&self.dir, &self.root, &relative, value)?;
         let digest = hash_file(&self.dir, &relative)?;
         let recovery = self.record.graph_recovery.as_mut().unwrap();
         recovery.result_sha256 = Some(digest.clone());
@@ -325,8 +324,20 @@ impl RunStore {
         self.recovery_report(RecoveryPublication::Complete)
     }
 
-    fn redacted_recovery_result(&self, value: &serde_json::Value) -> Result<serde_json::Value, RunStoreError> {
-        Ok(serde_json::from_str(&self.redactions.redact(&serde_json::to_string(value)?))?)
+    pub(crate) fn redact_recovery_publication(&self, publication: &mut ReportPublication) {
+        if let ReportPublication::Published {
+            project_id,
+            report_url,
+            files,
+            ..
+        } = publication
+        {
+            *project_id = self.redactions.redact(project_id);
+            *report_url = self.redactions.redact(report_url);
+            for file in files {
+                *file = self.redactions.redact(file);
+            }
+        }
     }
 
     pub(crate) fn projected_recovery_export(
@@ -334,7 +345,7 @@ impl RunStore {
         html_size: u64,
         result: &serde_json::Value,
     ) -> Result<([ArtifactMetadata; 2], Vec<u8>), RunStoreError> {
-        let result_size = serde_json::to_vec_pretty(&self.redacted_recovery_result(result)?)?.len() as u64;
+        let result_size = serde_json::to_vec_pretty(result)?.len() as u64;
         let metadata = |relative_path: &str, size| ArtifactMetadata {
             relative_path: relative_path.to_owned(),
             size,
@@ -594,18 +605,8 @@ impl RunStore {
         if let RecoveryPublication::Sending { project, .. } = &mut report {
             *project = self.redactions.redact(project);
         }
-        if let RecoveryPublication::Generated(ReportPublication::Published {
-            project_id,
-            report_url,
-            files,
-            ..
-        }) = &mut report
-        {
-            *project_id = self.redactions.redact(project_id);
-            *report_url = self.redactions.redact(report_url);
-            for file in files {
-                *file = self.redactions.redact(file);
-            }
+        if let RecoveryPublication::Generated(publication) = &mut report {
+            self.redact_recovery_publication(publication);
         }
         self.record
             .graph_recovery
@@ -726,6 +727,43 @@ mod tests {
         let saved = std::fs::read_to_string(store.root().join(RUN_FILE)).unwrap();
         assert!(!saved.contains("hidden-value"));
         assert!(saved.contains("https://reports.invalid/[REDACTED]/report"));
+    }
+
+    #[test]
+    fn recovery_result_masks_external_values_and_preserves_wire_schema() {
+        let temp = tempfile::tempdir().unwrap();
+        let redactions = RedactionSet::from_secrets(
+            ["publication", "published", "cancelled", "secret\"value"]
+                .map(crate::config::SecretString::new),
+        );
+        let mut store = RunStore::create(temp.path(), redactions).unwrap();
+        store.defer_graph_cleanup(AppExitCode::Infra).unwrap();
+        let mut publication = ReportPublication::Published {
+            project_id: "publication".into(),
+            report_url: "https://reports.invalid/published".into(),
+            files: vec!["secret\"value.json".into()],
+            emailable: crate::integrations::EmailableReport::Unavailable {
+                reason: crate::integrations::EmailableUnavailableReason::Cancelled,
+            },
+        };
+        store.redact_recovery_publication(&mut publication);
+        store
+            .publish_recovery_result(&serde_json::json!({"partial": true, "publication": publication}))
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(store.root().join(RECOVERY_RESULT_PATH)).unwrap(),
+        ).unwrap();
+        assert_eq!(result, serde_json::json!({
+            "partial": true,
+            "publication": {
+                "outcome": "published",
+                "project_id": "[REDACTED]",
+                "report_url": "https://reports.invalid/[REDACTED]",
+                "files": ["[REDACTED].json"],
+                "emailable": {"state": "unavailable", "reason": "cancelled"}
+            }
+        }));
+        store.verify_completed_recovery_result().unwrap();
     }
 
     #[test]
