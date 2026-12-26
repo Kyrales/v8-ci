@@ -148,7 +148,7 @@ impl HandoffExporter {
                 } else {
                     read_source_file(&source_root, &relative, policy.max_handoff_file_bytes)?
                 };
-                if redactions.contains_secret_bytes(&bytes) {
+                if handoff_contains_secret(&relative, &bytes, redactions)? {
                     return Err(HandoffError::SecretDetected);
                 }
                 total = total
@@ -213,6 +213,97 @@ impl HandoffExporter {
         }
         result
     }
+}
+
+fn handoff_contains_secret(
+    relative: &Path,
+    bytes: &[u8],
+    redactions: &RedactionSet,
+) -> Result<bool, HandoffError> {
+    use crate::integrations::{EmailableReport, ReportPublication};
+    use crate::run_store::{RECOVERY_HTML_PATH, RECOVERY_RESULT_PATH};
+    use serde_json::{Value, json};
+
+    if relative == Path::new(RECOVERY_RESULT_PATH)
+        && let Ok(result) = serde_json::from_slice::<Value>(bytes)
+        // Accept structural exceptions only for the canonical bytes written by RunStore.
+        && serde_json::to_vec_pretty(&result)? == bytes
+    {
+        if result == json!({"partial": true, "status": "no-results"}) {
+            return Ok(false);
+        }
+        if let Some(fields) = result.get("publication")
+            && let Ok(publication) = serde_json::from_value::<ReportPublication>(fields.clone())
+            && result == json!({"partial": true, "publication": &publication})
+        {
+            let contains = |value: &str| redactions.contains_secret_bytes(value.as_bytes());
+            return Ok(match publication {
+                ReportPublication::Published { project_id, report_url, files, emailable } => {
+                    contains(&project_id)
+                        || contains(&report_url)
+                        || files.iter().any(|file| contains(file))
+                        || matches!(emailable, EmailableReport::Available { artifact: Some(path), .. }
+                            if path != RECOVERY_HTML_PATH && contains(&path))
+                }
+                ReportPublication::DryRun { evidence } => {
+                    evidence.file_name != "allure-dry-run.json" && contains(&evidence.file_name)
+                }
+                ReportPublication::Disabled => false,
+            });
+        }
+    }
+
+    if relative == Path::new("run.json") && redactions.contains_secret_bytes(bytes) {
+        let mut diagnostic: Value = serde_json::from_slice(bytes)?;
+        if let Some(artifacts) = diagnostic.get_mut("artifacts").and_then(Value::as_object_mut) {
+            for path in [RECOVERY_RESULT_PATH, RECOVERY_HTML_PATH] {
+                if let Some(mut artifact) = artifacts.remove(path) {
+                    if artifact.get("relative_path").and_then(Value::as_str) == Some(path) {
+                        artifact.as_object_mut().expect("artifact metadata").remove("relative_path");
+                        if redactions.contains_secret_bytes(&serde_json::to_vec(&artifact)?) {
+                            return Ok(true);
+                        }
+                    } else {
+                        artifacts.insert(path.into(), artifact);
+                    }
+                }
+            }
+        }
+        return Ok(redactions.contains_secret_bytes(&serde_json::to_vec(&diagnostic)?));
+    }
+    Ok(redactions.contains_secret_bytes(bytes))
+}
+
+#[cfg(test)]
+#[test]
+fn handoff_secret_check_distinguishes_report_structure_from_external_values() {
+    use crate::config::SecretString;
+    use crate::run_store::{RECOVERY_HTML_PATH, RECOVERY_RESULT_PATH};
+    use serde_json::json;
+
+    let redactions = RedactionSet::from_secrets(["publication", "published"].map(SecretString::new));
+    let mut result = json!({"partial": true, "publication": {
+        "outcome": "published", "project_id": "ci", "report_url": "https://reports.invalid/42",
+        "files": ["test.json"], "emailable": {"state": "available", "artifact": RECOVERY_HTML_PATH}
+    }});
+    let path = Path::new(RECOVERY_RESULT_PATH);
+    let clean = serde_json::to_vec_pretty(&result).unwrap();
+    assert!(!handoff_contains_secret(path, &clean, &redactions).unwrap());
+    assert!(handoff_contains_secret(Path::new("plan.json"), &clean, &redactions).unwrap());
+    result["publication"]["files"][0] = json!("published.json");
+    assert!(handoff_contains_secret(path, &serde_json::to_vec_pretty(&result).unwrap(), &redactions).unwrap());
+    let diagnostic = json!({"artifacts": {(RECOVERY_RESULT_PATH): {
+        "relative_path": RECOVERY_RESULT_PATH, "size": 20, "sha256": "abc"
+    }}});
+    let diagnostic_path = Path::new("run.json");
+    assert!(!handoff_contains_secret(
+        diagnostic_path, &serde_json::to_vec_pretty(&diagnostic).unwrap(), &redactions
+    ).unwrap());
+    let mut diagnostic = diagnostic;
+    diagnostic["other"] = json!("publication");
+    assert!(handoff_contains_secret(
+        diagnostic_path, &serde_json::to_vec_pretty(&diagnostic).unwrap(), &redactions
+    ).unwrap());
 }
 
 pub(crate) fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {

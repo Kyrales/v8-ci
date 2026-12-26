@@ -207,6 +207,11 @@ fn cli_partial_report_uploads_the_incomplete_marker_to_allure() {
 }
 
 #[test]
+fn cli_partial_report_checks_handoff_file_count_before_contacting_allure() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-report-budget");
+}
+
+#[test]
 fn cli_partial_report_keeps_the_link_when_html_exceeds_total_handoff_budget() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-oversized-html");
 }
@@ -244,7 +249,9 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         _ => None,
     };
     let oversized_html = scenario == "cleanup-pending-oversized-html";
-    let live = scenario == "cleanup-pending-live" || ambiguous || denied.is_some() || oversized_html;
+    let report_budget = scenario == "cleanup-pending-report-budget";
+    let live = scenario == "cleanup-pending-live" || ambiguous || denied.is_some()
+        || oversized_html || report_budget;
     let temp = tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     for directory in ["workspace", "state", "exports", "locks", "tools"] {
@@ -586,10 +593,23 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     fs::write(workspace.join("exceptions.txt"), "modified-known-message\n").unwrap();
     fs::remove_file(workspace.join("v8project.yaml")).unwrap();
     let second = temp.path().join("exports/second");
-    let mut allure = live.then(|| fake_allure_server_with_marker(true, ambiguous, denied, false, oversized_html));
+    let no_requests = report_budget.then(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    if report_budget {
+        let manifest: v8_ci::continuation::HandoffManifestV1 =
+            serde_json::from_slice(&fs::read(first.join("handoff.json")).unwrap()).unwrap();
+        let policy_yaml = fs::read_to_string(&policy).unwrap().replace(
+            "max_handoff_files: 64",
+            &format!("max_handoff_files: {}", manifest.artifacts.len() + 1),
+        );
+        fs::write(&policy, policy_yaml).unwrap();
+    }
+    let mut allure = (live && !report_budget)
+        .then(|| fake_allure_server_with_marker(true, ambiguous, denied, false, oversized_html));
     let mut report_command = Command::new(&binary);
     report_command.env("V8_CI_RUNNER", &runner);
-    if staged_result.is_some() {
+    if let Some(listener) = &no_requests {
+        report_command.env("LATER_REPORT_URL", format!("http://{}/", listener.local_addr().unwrap()));
+    } else if staged_result.is_some() {
         report_command.env_remove("LATER_REPORT_URL");
     } else {
         report_command.env(
@@ -621,6 +641,16 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         } else {
             0
         });
+    if let Some(listener) = no_requests {
+        let stderr = String::from_utf8_lossy(&report_attempt.get_output().stderr);
+        assert!(stderr.contains("partial report result exceeds the handoff budget"), "{stderr}");
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(first_run).unwrap()).unwrap();
+        assert!(saved["graph_recovery"]["report"].is_null());
+        assert!(!second.exists());
+        return;
+    }
     if let Some((_, server)) = allure.take() {
         server.join().unwrap();
     }

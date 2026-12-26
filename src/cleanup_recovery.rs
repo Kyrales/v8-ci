@@ -230,9 +230,7 @@ pub(crate) async fn report(
             }
         }
         let result = serde_json::json!({"partial": true, "publication": publication});
-        store
-            .publish_recovery_result(&result)
-            .map_err(unavailable)?;
+        complete_recovery_report(store, policy.continuation(), target, &result)?;
         return Ok(exit);
     }
     let raw = snapshot
@@ -299,6 +297,22 @@ pub(crate) async fn report(
             if files.is_empty() {
                 serde_json::json!({"partial": true, "status": "no-results"})
             } else {
+                if allure.publish_mode == PublishMode::Live {
+                    let mut minimum = ReportPublication::Published {
+                        project_id: allure.project_id.clone(),
+                        report_url: String::new(),
+                        files: crate::integrations::allure::file_names(&files),
+                        emailable: EmailableReport::Unavailable {
+                            reason: EmailableUnavailableReason::Empty,
+                        },
+                    };
+                    store.redact_recovery_publication(&mut minimum);
+                    let minimum = serde_json::json!({
+                        "partial": true,
+                        "publication": minimum,
+                    });
+                    ensure_recovery_report_fits(store, policy.continuation(), target, &minimum)?;
+                }
                 let publisher = AllurePublisher::new(
                     allure.service_url,
                     allure.project_id.clone(),
@@ -366,15 +380,41 @@ pub(crate) async fn report(
                         uncertain_publication(store).unwrap_or_else(|| unavailable(error))
                     })?;
                 attach_recovery_html(store, policy.continuation(), target, &mut publication)?;
+                if matches!(publication, ReportPublication::Published { .. }) {
+                    // Keep the actual remote result if the handoff budget check rejects it.
+                    store
+                        .recovery_report(RecoveryPublication::Generated(publication.clone()))
+                        .map_err(unavailable)?;
+                }
                 store.redact_recovery_publication(&mut publication);
                 serde_json::json!({"partial": true, "publication": publication})
             }
         }
     };
-    store
-        .publish_recovery_result(&result)
-        .map_err(unavailable)?;
+    complete_recovery_report(store, policy.continuation(), target, &result)?;
     Ok(exit)
+}
+
+fn complete_recovery_report(
+    store: &mut RunStore,
+    policy: &ContinuationPolicy,
+    frontier: &StepId,
+    result: &serde_json::Value,
+) -> Result<(), AppError> {
+    ensure_recovery_report_fits(store, policy, frontier, result)?;
+    store.publish_recovery_result(result).map_err(unavailable)
+}
+
+fn ensure_recovery_report_fits(
+    store: &RunStore,
+    policy: &ContinuationPolicy,
+    frontier: &StepId,
+    result: &serde_json::Value,
+) -> Result<(), AppError> {
+    if report_fits_handoff(store, policy, frontier, None, result)? {
+        return Ok(());
+    }
+    Err(unavailable("partial report result exceeds the handoff budget"))
 }
 
 fn attach_recovery_html(
@@ -399,7 +439,7 @@ fn attach_recovery_html(
     let result = serde_json::json!({"partial": true, "publication": redacted});
     let reason = if store.redactions().contains_secret_bytes(&bytes) {
         EmailableUnavailableReason::SensitiveContent
-    } else if emailable_fits_handoff(store, policy, frontier, bytes.len() as u64, &result)? {
+    } else if report_fits_handoff(store, policy, frontier, Some(bytes.len() as u64), &result)? {
         store.publish_recovery_html(&bytes).map_err(unavailable)?;
         return Ok(());
     } else {
@@ -408,19 +448,17 @@ fn attach_recovery_html(
     if let ReportPublication::Published { emailable, .. } = publication {
         *emailable = EmailableReport::Unavailable { reason };
     }
-    store
-        .recovery_report(RecoveryPublication::Generated(publication.clone()))
-        .map_err(unavailable)
+    Ok(())
 }
 
-fn emailable_fits_handoff(
+fn report_fits_handoff(
     store: &RunStore,
     policy: &ContinuationPolicy,
     frontier: &StepId,
-    html_size: u64,
+    html_size: Option<u64>,
     result: &serde_json::Value,
 ) -> Result<bool, AppError> {
-    if html_size > policy.max_handoff_file_bytes {
+    if html_size.is_some_and(|size| size > policy.max_handoff_file_bytes) {
         return Ok(false);
     }
     let mut artifacts = match HandoffExporter::source_artifacts(

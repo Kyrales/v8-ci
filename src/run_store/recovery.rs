@@ -2,7 +2,7 @@ use super::*;
 use crate::executor::DockerIdentity;
 use crate::integrations::ReportPublication;
 
-const RECOVERY_RESULT_PATH: &str = "results/publications/report.publish/result.json";
+pub(crate) const RECOVERY_RESULT_PATH: &str = "results/publications/report.publish/result.json";
 pub(crate) const RECOVERY_HTML_PATH: &str = "results/publications/report.publish/report.html";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -342,16 +342,19 @@ impl RunStore {
 
     pub(crate) fn projected_recovery_export(
         &self,
-        html_size: u64,
+        html_size: Option<u64>,
         result: &serde_json::Value,
-    ) -> Result<([ArtifactMetadata; 2], Vec<u8>), RunStoreError> {
+    ) -> Result<(Vec<ArtifactMetadata>, Vec<u8>), RunStoreError> {
         let result_size = serde_json::to_vec_pretty(result)?.len() as u64;
         let metadata = |relative_path: &str, size| ArtifactMetadata {
             relative_path: relative_path.to_owned(),
             size,
             sha256: "0".repeat(64),
         };
-        let artifacts = [metadata(RECOVERY_HTML_PATH, html_size), metadata(RECOVERY_RESULT_PATH, result_size)];
+        let mut artifacts = vec![metadata(RECOVERY_RESULT_PATH, result_size)];
+        if let Some(size) = html_size {
+            artifacts.push(metadata(RECOVERY_HTML_PATH, size));
+        }
         let mut record = self.record.clone();
         let recovery = record.graph_recovery.as_mut().ok_or(RunStoreError::GraphRecoveryRequired)?;
         recovery.report = Some(RecoveryPublication::Complete);

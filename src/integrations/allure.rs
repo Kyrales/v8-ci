@@ -576,7 +576,7 @@ pub fn collect_result_files(
     Ok(result)
 }
 
-fn file_names(files: &[PathBuf]) -> Vec<String> {
+pub(crate) fn file_names(files: &[PathBuf]) -> Vec<String> {
     files.iter().map(|path| result_file_name(path)).collect()
 }
 
