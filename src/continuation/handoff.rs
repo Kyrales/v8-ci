@@ -94,6 +94,7 @@ impl HandoffExporter {
             outcomes,
             transferable,
             redactions,
+            None,
             |_| Ok(()),
         )
     }
@@ -110,6 +111,7 @@ impl HandoffExporter {
         outcomes: BTreeMap<StepId, StepState>,
         transferable: &[PathBuf],
         redactions: &RedactionSet,
+        recorded_artifacts: Option<&[HandoffArtifact]>,
         before_publish: impl FnOnce(&HandoffManifestV1) -> Result<(), HandoffError>,
     ) -> Result<HandoffManifestV1, HandoffError> {
         policy.validate().map_err(|_| HandoffError::InvalidPolicy)?;
@@ -132,7 +134,7 @@ impl HandoffExporter {
             }
             let mut artifacts = Vec::with_capacity(paths.len());
             let mut total = 0_u64;
-            for relative in paths {
+            for (index, relative) in paths.into_iter().enumerate() {
                 validate_whitelisted_path(&relative)?;
                 let bytes = if relative == Path::new("run.json") {
                     sanitized_run_diagnostic(read_source_file(
@@ -152,16 +154,20 @@ impl HandoffExporter {
                 if total > policy.max_handoff_bytes {
                     return Err(HandoffError::LimitExceeded);
                 }
+                let artifact = HandoffArtifact {
+                    path: relative.clone(),
+                    size: bytes.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(&bytes)),
+                };
+                if recorded_artifacts.is_some_and(|expected| expected.get(index) != Some(&artifact)) {
+                    return Err(HandoffError::IntegrityMismatch);
+                }
                 let destination = temporary.join(&relative);
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 write_new_file(&destination, &bytes)?;
-                artifacts.push(HandoffArtifact {
-                    path: relative,
-                    size: bytes.len() as u64,
-                    sha256: format!("{:x}", Sha256::digest(&bytes)),
-                });
+                artifacts.push(artifact);
             }
             if Uuid::parse_str(&nonce).is_err() {
                 return Err(HandoffError::InvalidManifest);
@@ -286,6 +292,7 @@ fn rejected_receipt_does_not_publish_handoff() {
         BTreeMap::new(),
         &[],
         &RedactionSet::default(),
+        None,
         |manifest| {
             assert!(!output.exists());
             assert_eq!(manifest.artifacts.len(), FIXED_FILES.len());

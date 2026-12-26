@@ -432,6 +432,16 @@ v8-ci continue --handoff /srv/gitflic-runner/exports/v8-ci/412-report --context 
 не должны зависеть от этапов за ней. `--through` по-прежнему выбирает указанный
 этап и его зависимости; `--before` и `--through` взаимоисключаются.
 
+Если запуск сохранил `cleanup-pending` и квитанцию первого handoff, но
+выходной каталог не появился, повторите экспорт с тем же бинарником и
+CI-контекстом. Укажите исходную границу в `--through` и свободный путь
+в `--handoff-out`. Команда сверяет пакет с квитанцией и сохраняет исходный
+код завершения запуска. Затем передайте пакет обычному заданию публикации.
+
+```text
+v8-ci continue --context context.json --through report.publish --handoff-out /srv/gitflic-runner/exports/v8-ci/412-v8-ci
+```
+
 Нормализованный `context.json` содержит `provider`, стабильный `project`, `pipeline_id`,
 `commit_sha`, `ref_name`, `ref_kind` (`branch`/`tag`) и опциональные actor/source/URL. Эти поля
 передаются явно; provider не читает `.git` и CI-specific environment.

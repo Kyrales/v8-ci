@@ -1145,9 +1145,10 @@ async fn run_initial_segment_from_cli(
         outcomes,
         &transferable,
         &config.redactions,
+        None,
         |manifest| {
             store
-                .remember_handoff(manifest)
+                .remember_initial_handoff(manifest, boundary.target())
                 .map_err(|error| std::io::Error::other(error).into())
         },
     )
@@ -1361,19 +1362,24 @@ async fn continue_pipeline(
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     let progress = ProgressReporter::stderr(config::RedactionSet::default());
-    if handoff.is_none() && through != config::StepKind::Cleanup.identity() {
+    if handoff.is_none() && handoff_out.is_none() && through != config::StepKind::Cleanup.identity() {
         return Err(AppError::Config(
-            "--handoff may be omitted only for v8.cleanup".to_owned(),
+            "without --handoff, specify --handoff-out to re-export the first handoff or use v8.cleanup".to_owned(),
         ));
     }
     if handoff.is_none() {
         progress.emit(
             ProgressLevel::Info,
-            "Cleanup continuation started: locating managed run",
+            "Continuation started: locating managed run",
         );
         let candidate = RunStore::locate_cleanup_candidate(policy.continuation(), &context)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         if let run_store::CleanupCandidate::Provisional { locator, identity } = candidate {
+            if handoff_out.is_some() {
+                return Err(cleanup_recovery::unavailable(
+                    "a provisional run has no first handoff to re-export",
+                ));
+            }
             progress.emit(ProgressLevel::Info, "Cleanup: provisional run located");
             verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
             let mut store = RunStore::open_provisional(
@@ -1408,7 +1414,7 @@ async fn continue_pipeline(
         let run_store::CleanupCandidate::Bound { locator, identity } = candidate else {
             unreachable!("provisional candidate returned above")
         };
-        progress.emit(ProgressLevel::Info, "Cleanup: managed run located");
+        progress.emit(ProgressLevel::Info, "Continuation: managed run located");
         verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
         let (mut store, plan, snapshot) = RunStore::open_managed(
             policy.continuation(),
@@ -1418,13 +1424,6 @@ async fn continue_pipeline(
             config::RedactionSet::default(),
         )
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        let cleanup = plan
-            .nodes()
-            .iter()
-            .find(|node| node.payload().built_in_kind() == Some(config::StepKind::Cleanup))
-            .ok_or_else(|| AppError::Config("В сохранённом плане отсутствует этап очистки".into()))?
-            .id()
-            .clone();
         emit_selection_banner(
             snapshot.selected_profile.as_deref(),
             Some(&snapshot.selected_pipeline),
@@ -1433,9 +1432,31 @@ async fn continue_pipeline(
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         if store.graph_cleanup_was_interrupted() {
             return Err(cleanup_recovery::unavailable(
-                run_store::RunStoreError::GraphRecoveryRequired,
+                run_store::RunStoreError::GraphCleanupInterrupted,
             ));
         }
+        if let Some(output) = handoff_out {
+            if cancellation.is_cancelled() {
+                return Err(AppError::Cancelled(
+                    "invocation cancellation requested".into(),
+                ));
+            }
+            let exit = cleanup_recovery::reexport_initial_handoff(
+                &store,
+                policy.continuation(),
+                &identity,
+                through,
+                output,
+            )?;
+            return Ok(adapt_segment_exit(context_source, through, exit));
+        }
+        let cleanup = plan
+            .nodes()
+            .iter()
+            .find(|node| node.payload().built_in_kind() == Some(config::StepKind::Cleanup))
+            .ok_or_else(|| AppError::Config("В сохранённом плане отсутствует этап очистки".into()))?
+            .id()
+            .clone();
         if store.graph_recovery().is_some() {
             let generations = continuation::GenerationStore::open(store.root())
                 .map_err(cleanup_recovery::unavailable)?;
@@ -1544,15 +1565,15 @@ async fn continue_pipeline(
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let generations = continuation::GenerationStore::open(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    if store.graph_cleanup_was_interrupted() {
+        return Err(cleanup_recovery::unavailable(
+            run_store::RunStoreError::GraphCleanupInterrupted,
+        ));
+    }
     let imported =
         continuation::HandoffImporter::import(policy.continuation(), handoff, &identity, &plan)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
     validate_imported_handoff(&store, &imported, &snapshot)?;
-    if store.graph_cleanup_was_interrupted() {
-        return Err(cleanup_recovery::unavailable(
-            run_store::RunStoreError::GraphRecoveryRequired,
-        ));
-    }
     store
         .verify_handoff(imported.manifest())
         .map_err(cleanup_recovery::unavailable)?;
@@ -2300,7 +2321,12 @@ async fn cleanup_managed_run(
         config::RedactionSet::default(),
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    if store.graph_recovery().is_some() || store.graph_cleanup_was_interrupted() {
+    if store.graph_cleanup_was_interrupted() {
+        return Err(cleanup_recovery::unavailable(
+            run_store::RunStoreError::GraphCleanupInterrupted,
+        ));
+    }
+    if store.graph_recovery().is_some() {
         return Err(cleanup_recovery::unavailable(
             run_store::RunStoreError::GraphRecoveryRequired,
         ));

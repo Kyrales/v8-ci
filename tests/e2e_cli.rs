@@ -182,6 +182,11 @@ fn cli_cleanup_pending_publishes_partial_report_and_blocks_unverified_cleanup() 
 }
 
 #[test]
+fn cli_reexports_first_handoff_after_cleanup_pending() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-first-export");
+}
+
+#[test]
 fn cli_partial_report_allows_tests_outside_the_completed_segment() {
     graph_segment_then_report("--through", "v8.test.yaxunit", "cleanup-pending-unstarted");
 }
@@ -213,6 +218,7 @@ fn cli_partial_report_can_retry_after_allure_denies_cleanup_of_new_project() {
 
 fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str) {
     let recover = scenario.starts_with("cleanup-pending");
+    let first_export = scenario == "cleanup-pending-first-export";
     let unstarted = scenario == "cleanup-pending-unstarted";
     let staged_result = (scenario == "cleanup-pending-staged")
         .then_some(br#"{"partial":true,"publication":{"outcome":"dry-run"}}"#);
@@ -330,6 +336,22 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     if recover {
         // Simulate reopening the graph after a crash. Keep the real test frontier
         // and handoff from the previous process, including registered artifacts.
+        if first_export {
+            let mut interrupted = first_state.clone();
+            interrupted["cleanup_blockers"] = serde_json::json!([{
+                "step": "v8.test.yaxunit", "attempt": 1, "consumer": null, "docker_test": true,
+            }]);
+            fs::write(&first_run, serde_json::to_vec_pretty(&interrupted).unwrap()).unwrap();
+            let rejected = Command::new(&binary)
+                .args([
+                    "--policy", policy.to_str().unwrap(), "continue",
+                    "--context", context.to_str().unwrap(), "--through", "v8.cleanup",
+                ])
+                .assert()
+                .code(3);
+            let stderr = String::from_utf8_lossy(&rejected.get_output().stderr);
+            assert!(stderr.contains("interrupted before cleanup-pending was saved"), "{stderr}");
+        }
         first_state["lifecycle"] = serde_json::json!({"phase": "cleanup-pending"});
         first_state["graph_recovery"] =
             serde_json::json!({"exit": "infra", "report": null, "cleanup": null});
@@ -343,7 +365,68 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 serde_json::json!(format!("{:x}", Sha256::digest(result)));
         }
         first_state["cumulative_exit"] = "infra".into();
-        if !live && !unstarted {
+        if first_export {
+            let run_path = first.join("run.json");
+            let mut diagnostic: serde_json::Value =
+                serde_json::from_slice(&fs::read(&run_path).unwrap()).unwrap();
+            diagnostic["lifecycle"] = first_state["lifecycle"].clone();
+            diagnostic["cumulative_exit"] = first_state["cumulative_exit"].clone();
+            let diagnostic = serde_json::to_vec_pretty(&diagnostic).unwrap();
+            fs::write(run_path, &diagnostic).unwrap();
+            let manifest_path = first.join("handoff.json");
+            let mut manifest: v8_ci::continuation::HandoffManifestV1 =
+                serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+            let artifact = manifest
+                .artifacts
+                .iter_mut()
+                .find(|artifact| artifact.path == std::path::Path::new("run.json"))
+                .unwrap();
+            artifact.size = diagnostic.len() as u64;
+            artifact.sha256 = format!("{:x}", Sha256::digest(&diagnostic));
+            first_state["graph_recovery"]["initial_handoff"] = serde_json::json!({
+                "target": target, "manifest": manifest,
+            });
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+            fs::write(manifest_path, &manifest_bytes).unwrap();
+            first_state["handoff_manifests"]["1"] =
+                format!("{:x}", Sha256::digest(serde_json::to_vec(&manifest).unwrap())).into();
+            fs::write(&first_run, serde_json::to_vec_pretty(&first_state).unwrap()).unwrap();
+            fs::rename(&first, temp.path().join("unpublished-first")).unwrap();
+            let retry = |target: &str| {
+                let mut command = Command::new(&binary);
+                command.env_remove("LATER_REPORT_URL").args([
+                    "--policy", policy.to_str().unwrap(), "continue",
+                    "--context", context.to_str().unwrap(), "--through", target,
+                    "--handoff-out", first.to_str().unwrap(),
+                ]);
+                command
+            };
+            retry("v8.test.yaxunit").assert().code(3);
+            assert!(!first.exists());
+            let artifact = manifest
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.path.starts_with("results/tests"))
+                .unwrap();
+            let artifact_path = first_run.parent().unwrap().join(&artifact.path);
+            let original_artifact = fs::read(&artifact_path).unwrap();
+            fs::write(&artifact_path, b"tampered").unwrap();
+            let rejected = retry(target).assert().code(3);
+            let stderr = String::from_utf8_lossy(&rejected.get_output().stderr);
+            assert!(stderr.contains("handoff file integrity mismatch"), "{stderr}");
+            assert!(!first.exists());
+            fs::write(artifact_path, original_artifact).unwrap();
+            let replay = retry(target).assert().code(3);
+            let stderr = String::from_utf8_lossy(&replay.get_output().stderr);
+            assert!(first.exists(), "{stderr}");
+            assert_eq!(fs::read(first.join("handoff.json")).unwrap(), manifest_bytes);
+            assert_eq!(fs::read_to_string(temp.path().join("runner-calls.log")).unwrap(), calls);
+            let generation = GenerationStore::open(first_run.parent().unwrap())
+                .unwrap().record().unwrap();
+            assert_eq!(generation.generation, 1);
+            assert_eq!(generation.state, v8_ci::continuation::GenerationState::Ready);
+        }
+        if !live && !unstarted && !first_export {
             let path = find_file_option(first_run.parent().unwrap(), "generation.json").unwrap();
             let mut generation: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             let number = generation["generation"].as_u64().unwrap();
@@ -541,6 +624,9 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             assert_eq!(diagnostic["states"]["v8.test.va"]["state"], "pending");
             return;
         }
+        if first_export {
+            return;
+        }
         if !live {
             use sha2::{Digest, Sha256};
             #[derive(serde::Serialize)]
@@ -550,6 +636,8 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 cleanup: &'a serde_json::Value,
                 result_sha256: &'a serde_json::Value,
                 result_staging: &'a serde_json::Value,
+                #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+                initial_handoff: &'a serde_json::Value,
             }
             let manifest = |folder: &std::path::Path| -> v8_ci::continuation::HandoffManifestV1 {
                 serde_json::from_slice(&fs::read(folder.join("handoff.json")).unwrap()).unwrap()
@@ -566,6 +654,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                     cleanup: &checkpoint["cleanup"],
                     result_sha256: &checkpoint["result_sha256"],
                     result_staging: &checkpoint["result_staging"],
+                    initial_handoff: &checkpoint["initial_handoff"],
                 },
                 &outgoing.artifacts,
             )).unwrap()));

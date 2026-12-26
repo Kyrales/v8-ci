@@ -1,6 +1,12 @@
 use crate::ci_context::CiContext;
-use crate::config::{CanonicalConfigSnapshot, HostPolicy, PublishMode, Selection, StepKind};
-use crate::continuation::{GenerationLease, GenerationState, GenerationStore, HandoffManifestV1};
+use crate::config::{
+    CanonicalConfigSnapshot, ContinuationPolicy, HostPolicy, PublishMode, RedactionSet, Selection,
+    StepKind,
+};
+use crate::continuation::{
+    GenerationLease, GenerationState, GenerationStore, HandoffExporter, HandoffManifestV1,
+    RunIdentity,
+};
 use crate::domain::{AppExitCode, Plan, PlanPrefix, StepId, StepPayload, StepState};
 use crate::executor::{DockerExecutionOptions, DockerExecutor, ExecutorLayout};
 use crate::integrations::allure::{AllurePublisher, ReportProgress, git::BranchSource};
@@ -15,6 +21,60 @@ use uuid::Uuid;
 
 pub(crate) fn unavailable(error: impl std::fmt::Display) -> AppError {
     AppError::Unavailable(error.to_string())
+}
+
+pub(crate) fn reexport_initial_handoff(
+    store: &RunStore,
+    policy: &ContinuationPolicy,
+    identity: &RunIdentity,
+    through: &str,
+    output: &Path,
+) -> Result<AppExitCode, AppError> {
+    let recovery = store
+        .graph_recovery()
+        .filter(|_| store.lifecycle_name() == "cleanup-pending")
+        .ok_or_else(|| unavailable("first handoff re-export requires a saved cleanup-pending run"))?;
+    let generation = GenerationStore::open(store.root())
+        .and_then(|store| store.record())
+        .map_err(unavailable)?;
+    let initial = recovery
+        .initial_handoff
+        .as_ref()
+        .filter(|initial| initial.target == through)
+        .ok_or_else(|| unavailable("no first handoff was recorded for the requested boundary"))?;
+    if generation.generation != 1
+        || generation.state != GenerationState::Ready
+        || store.handoff_target(generation.generation).is_some()
+        || !store.has_handoff_manifest(generation.generation)
+    {
+        return Err(unavailable("no recorded first handoff is available to re-export"));
+    }
+    store.verify_handoff(&initial.manifest).map_err(unavailable)?;
+    let outcomes = store
+        .state_snapshot()
+        .into_iter()
+        .filter(|(_, state)| state.is_terminal())
+        .collect();
+    HandoffExporter::export_before_publish(
+        policy,
+        store.root(),
+        output,
+        identity,
+        generation.generation,
+        generation.nonce,
+        initial.manifest.frontier.clone(),
+        outcomes,
+        &store.portable_artifact_paths(),
+        &RedactionSet::default(),
+        Some(&initial.manifest.artifacts),
+        |manifest| {
+            store
+                .verify_handoff(manifest)
+                .map_err(|error| std::io::Error::other(error).into())
+        },
+    )
+    .map_err(unavailable)?;
+    Ok(recovery.exit)
 }
 
 pub(crate) fn validate_target(

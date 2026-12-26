@@ -13,6 +13,14 @@ pub(crate) struct GraphRecovery {
     pub(crate) result_staging: Option<Uuid>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) reconciled_containers: BTreeSet<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) initial_handoff: Option<InitialHandoff>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct InitialHandoff {
+    pub(crate) target: String,
+    pub(crate) manifest: crate::continuation::HandoffManifestV1,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,6 +144,20 @@ impl RunStore {
             .handoff_manifests
             .insert(manifest.generation, digest);
         self.persist()
+    }
+
+    pub(crate) fn remember_initial_handoff(
+        &mut self,
+        manifest: &crate::continuation::HandoffManifestV1,
+        target: &str,
+    ) -> Result<(), RunStoreError> {
+        if let Some(recovery) = self.record.graph_recovery.as_mut() {
+            recovery.initial_handoff = Some(InitialHandoff {
+                target: target.to_owned(),
+                manifest: manifest.clone(),
+            });
+        }
+        self.remember_handoff(manifest)
     }
 
     pub(crate) fn verify_handoff(

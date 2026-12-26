@@ -3316,6 +3316,7 @@ impl RunStore {
             result_sha256: None,
             result_staging: None,
             reconciled_containers: BTreeSet::new(),
+            initial_handoff: None,
         }));
         self.record.cumulative_exit = Some(exit);
         self.mark_cleanup_pending(
@@ -4668,6 +4669,8 @@ impl PersistedModernRunner {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunStoreError {
+    #[error("the graph was interrupted before cleanup-pending was saved; automatic recovery is unavailable and resources were retained")]
+    GraphCleanupInterrupted,
     #[error("use managed continuation to recover this graph before deleting its resources")]
     GraphRecoveryRequired,
     #[error(
