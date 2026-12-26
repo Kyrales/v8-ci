@@ -248,6 +248,46 @@ async fn run_cli_inner(
             },
         );
     }
+    if let Command::ReconcileAllure {
+        run_id,
+        operation,
+        phase,
+        outcome,
+        report_url,
+        context,
+        ci_context,
+    } = &cli.command
+    {
+        let (context, _) = resolve_ci_context(context.as_deref(), *ci_context)?;
+        let candidate =
+            RunStore::locate_indexed_candidate(policy.continuation(), &context, Some(run_id))
+                .map_err(cleanup_recovery::unavailable)?;
+        let run_store::CleanupCandidate::Bound { locator, identity } = candidate else {
+            return Err(cleanup_recovery::unavailable(
+                "Allure reconciliation requires a bound CI run",
+            ));
+        };
+        verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
+        let (mut store, _, snapshot) = RunStore::open_managed(
+            policy.continuation(),
+            &locator,
+            &identity,
+            &context,
+            config::RedactionSet::default(),
+        )
+        .map_err(cleanup_recovery::unavailable)?;
+        cleanup_recovery::reconcile_allure(
+            &mut store,
+            &snapshot,
+            &policy,
+            &context,
+            *operation,
+            phase,
+            *outcome,
+            report_url.as_deref(),
+        )?;
+        return Ok(AppExitCode::Success);
+    }
     if let Command::Continue {
         handoff,
         handoff_out,
@@ -306,6 +346,7 @@ async fn run_cli_inner(
         | Command::Plan { profile, .. }
         | Command::Run { profile, .. } => profile.clone(),
         Command::AllureCheck
+        | Command::ReconcileAllure { .. }
         | Command::Continue { .. }
         | Command::Cleanup { .. }
         | Command::Clean { .. } => {
@@ -367,6 +408,7 @@ async fn run_cli_inner(
             .clone()
             .or_else(|| raw.default_pipeline().map(str::to_owned)),
         Command::AllureCheck
+        | Command::ReconcileAllure { .. }
         | Command::Continue { .. }
         | Command::Cleanup { .. }
         | Command::Clean { .. } => {
@@ -596,6 +638,7 @@ async fn run_cli_inner(
             .await
         }
         Command::AllureCheck
+        | Command::ReconcileAllure { .. }
         | Command::Continue { .. }
         | Command::Cleanup { .. }
         | Command::Clean { .. } => {
@@ -736,6 +779,31 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<HostPolicy, AppError> {
                     policy
                 }
             };
+            let allure_recovery = raw
+                .allure_recovery
+                .map(|source| {
+                    let service_url = url::Url::parse(&source.service_url).map_err(|_| {
+                        AppError::Config("invalid Allure recovery service URL".into())
+                    })?;
+                    if !matches!(service_url.scheme(), "http" | "https")
+                        || service_url.host().is_none()
+                        || !service_url.username().is_empty()
+                        || service_url.password().is_some()
+                        || service_url.query().is_some()
+                        || service_url.fragment().is_some()
+                    {
+                        return Err(AppError::Config(
+                            "invalid Allure recovery service URL".into(),
+                        ));
+                    }
+                    Ok(config::AllureRecoverySource {
+                        service_url,
+                        projects_root: std::path::absolute(resolve_policy_path(base, source.projects_root))
+                            .map_err(|error| AppError::Config(format!("invalid Allure projects root: {error}")))?,
+                        lock_root: resolve_policy_path(base, source.lock_root),
+                    })
+                })
+                .transpose()?;
             Ok(HostPolicy {
                 sonar_mounts: raw.sonar_mounts,
                 allowed_env: raw.allowed_env,
@@ -761,6 +829,7 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<HostPolicy, AppError> {
                         }
                     })
                     .collect(),
+                allure_recovery,
                 continuation,
             })
         }
@@ -782,7 +851,17 @@ struct RawHostPolicy {
     #[serde(default)]
     approved_shared_lock_roots: std::collections::BTreeSet<std::path::PathBuf>,
     #[serde(default)]
+    allure_recovery: Option<RawAllureRecoverySource>,
+    #[serde(default)]
     continuation: Option<RawContinuationPolicy>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAllureRecoverySource {
+    service_url: String,
+    projects_root: std::path::PathBuf,
+    lock_root: std::path::PathBuf,
 }
 
 #[derive(serde::Deserialize)]

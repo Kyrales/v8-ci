@@ -1,5 +1,5 @@
 use super::{
-    AllurePublisher,
+    AllurePublisher, IntegrationError,
     provenance::{Provenance, valid_project_id},
     urlencoding,
 };
@@ -183,10 +183,31 @@ impl AllurePublisher {
                 continue;
             }
             let path = format!("allure-docker-service/projects/{}", urlencoding(id));
-            let removed = self
-                .expect_success(Method::DELETE, &path, None, cancel, deadline)
-                .await
-                .is_ok();
+            let removed = async {
+                let mut journal = self.open_project_journal(&lease, id)?;
+                let owner = uuid::Uuid::new_v4();
+                let operation = uuid::Uuid::new_v4();
+                if let Some(journal) = &mut journal {
+                    journal.begin(owner, operation)?;
+                }
+                let (status, _) = self
+                    .client
+                    .request(Method::DELETE, &path, None, None, cancel.clone(), deadline)
+                    .await?;
+                if status.is_success()
+                    || matches!(
+                        status,
+                        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                    )
+                {
+                    if let Some(journal) = &mut journal {
+                        journal.finish(owner, operation, status.is_success())?;
+                    }
+                }
+                Ok::<_, IntegrationError>(status.is_success())
+            }
+            .await
+            .unwrap_or(false);
             drop(lease);
             if removed {
                 summary.deleted += 1;

@@ -6,13 +6,15 @@ mod auth;
 mod cleanup;
 pub(crate) mod git;
 pub(crate) mod provenance;
-use crate::config::{AllureAuth, LockMode, PublishMode};
+pub(crate) mod recovery;
+use crate::config::{AllureAuth, AllureRecoverySource, HostPolicy, LockMode, PublishMode};
 use crate::infobase::lock::{
-    DatabaseLockKey, LockAccessMode, LockOwner, acquire_with_mode, inspect_shared_lock_dir,
-    inspect_shared_protocol_files, verify_exclusive_semantics_with_mode,
+    DatabaseLockKey, DatabaseLockLease, LockAccessMode, LockOwner, acquire_with_mode,
+    inspect_shared_lock_dir, inspect_shared_protocol_files, verify_exclusive_semantics_with_mode,
 };
 use async_trait::async_trait;
 pub(crate) use auth::check_connection;
+use recovery::{AllureMutation, ProjectJournal, ProjectRevision, PublicationCheckpoint, PublicationPlan, UploadBody};
 use reqwest::Method;
 use reqwest::multipart::{Form, Part};
 use serde::Serialize;
@@ -25,11 +27,13 @@ use tokio::time::Instant;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct AllurePublisher {
     auth: Option<AllureAuth>,
     client: BoundedHttpClient,
+    endpoint: Url,
     project_id: String,
     lock_root: PathBuf,
     lock_timeout: Duration,
@@ -37,16 +41,83 @@ pub struct AllurePublisher {
     provenance: Option<(git::BranchSource, Option<String>)>,
     cleanup_enabled: bool,
     cleanup_log: Option<crate::stage_log::StageLogHandle>,
+    recovery_source: Option<AllureRecoverySource>,
 }
 
 pub(crate) enum ReportProgress<'a> {
-    Sending(&'a str),
-    ProjectCreated,
-    RejectedWithoutMutation,
-    Generated(&'a ReportPublication),
+    Planned(&'a PublicationPlan, Option<ProjectRevision>),
+    Sending(Uuid, AllureMutation),
+    Confirmed(Uuid, AllureMutation),
+    RejectedWithoutMutation(Uuid, AllureMutation),
+    Generated(Uuid, &'a ReportPublication),
 }
 
 type ReportObserver<'a> = dyn FnMut(ReportProgress<'_>) -> Result<(), IntegrationError> + Send + 'a;
+
+pub(crate) struct RecoveryUpload {
+    pub(crate) owner: Uuid,
+    pub(crate) checkpoint: Option<PublicationCheckpoint>,
+    pub(crate) plan: Option<PublicationPlan>,
+    pub(crate) reconciliation: Option<(Uuid, bool, Option<ProjectRevision>)>,
+}
+
+struct MutationLog<'a, 'observer> {
+    owner: Uuid,
+    journal: Option<ProjectJournal<'a>>,
+    observer: Option<&'a mut ReportObserver<'observer>>,
+}
+
+impl MutationLog<'_, '_> {
+    fn begin(&mut self, phase: AllureMutation) -> Result<Uuid, IntegrationError> {
+        let operation = Uuid::new_v4();
+        if let Some(observer) = &mut self.observer {
+            observer(ReportProgress::Sending(operation, phase))?;
+        }
+        self.journal
+            .as_mut()
+            .map(|journal| journal.begin(self.owner, operation))
+            .transpose()?;
+        Ok(operation)
+    }
+
+    fn finish(
+        &mut self,
+        operation: Uuid,
+        event: ReportProgress<'_>,
+    ) -> Result<(), IntegrationError> {
+        let applied = !matches!(event, ReportProgress::RejectedWithoutMutation(..));
+        self.journal
+            .as_mut()
+            .map(|journal| journal.finish(self.owner, operation, applied))
+            .transpose()?;
+        if let Some(observer) = &mut self.observer {
+            observer(event)?;
+        }
+        Ok(())
+    }
+
+    fn check_status(
+        &mut self,
+        operation: Uuid,
+        phase: AllureMutation,
+        status: reqwest::StatusCode,
+        auth: bool,
+    ) -> Result<(), IntegrationError> {
+        if status.is_success() {
+            return Ok(());
+        }
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            self.finish(
+                operation,
+                ReportProgress::RejectedWithoutMutation(operation, phase),
+            )?;
+        }
+        Err(auth::status_error(status, auth))
+    }
+}
 
 impl AllurePublisher {
     pub fn new(
@@ -58,7 +129,8 @@ impl AllurePublisher {
     ) -> Result<Self, IntegrationError> {
         Ok(Self {
             auth: None,
-            client: BoundedHttpClient::new(allure_api_base(endpoint), connect_timeout)?,
+            client: BoundedHttpClient::new(allure_api_base(endpoint.clone()), connect_timeout)?,
+            endpoint: allure_api_base(endpoint),
             project_id,
             lock_root,
             lock_timeout,
@@ -66,6 +138,7 @@ impl AllurePublisher {
             provenance: None,
             cleanup_enabled: false,
             cleanup_log: None,
+            recovery_source: None,
         })
     }
 
@@ -76,6 +149,15 @@ impl AllurePublisher {
 
     pub fn with_lock_mode(mut self, mode: LockMode) -> Self {
         self.lock_mode = mode;
+        self
+    }
+
+    pub(crate) fn with_recovery_source(mut self, policy: &HostPolicy) -> Self {
+        self.recovery_source = policy
+            .allure_recovery
+            .as_ref()
+            .filter(|source| allure_api_base(source.service_url.clone()) == self.endpoint)
+            .cloned();
         self
     }
 
@@ -104,7 +186,11 @@ impl AllurePublisher {
     ) -> Result<Self, IntegrationError> {
         Ok(Self {
             auth: None,
-            client: BoundedHttpClient::for_local_test(allure_api_base(endpoint), connect_timeout)?,
+            client: BoundedHttpClient::for_local_test(
+                allure_api_base(endpoint.clone()),
+                connect_timeout,
+            )?,
+            endpoint: allure_api_base(endpoint),
             project_id,
             lock_root,
             lock_timeout,
@@ -112,6 +198,7 @@ impl AllurePublisher {
             provenance: None,
             cleanup_enabled: false,
             cleanup_log: None,
+            recovery_source: None,
         })
     }
 }
@@ -137,7 +224,7 @@ impl AllurePublisher {
         mode: PublishMode,
         cancellation: CancellationToken,
         deadline: Instant,
-        mut observer: Option<&mut ReportObserver<'_>>,
+        recovery: Option<(RecoveryUpload, &mut ReportObserver<'_>)>,
     ) -> Result<ReportPublication, IntegrationError> {
         let files = collect_result_files(&request.results_root, &request.results)?;
         match mode {
@@ -157,50 +244,72 @@ impl AllurePublisher {
             }
             PublishMode::Live => {}
         }
-        let lock_root = self.lock_root.clone();
-        let access_mode = LockAccessMode::from(self.lock_mode);
-        let normalized_project = self.project_id.trim().to_ascii_lowercase();
-        let key = DatabaseLockKey::new("allure", &normalized_project)?;
-        let owner = LockOwner {
-            run_id: format!("allure-{}", std::process::id()),
-            host: "local".into(),
+        let (recovery_upload, observer) = match recovery {
+            Some((upload, observer)) => (Some(upload), Some(observer)),
+            None => (None, None),
         };
-        let timeout = self.lock_timeout;
-        let lock_cancel = cancellation.child_token();
-        let worker_cancel = lock_cancel.clone();
-        let mut acquisition = tokio::task::spawn_blocking(move || {
-            if access_mode == LockAccessMode::Shared {
-                inspect_shared_lock_dir(&lock_root)?;
-                inspect_shared_protocol_files(&lock_root)?;
-                verify_exclusive_semantics_with_mode(&lock_root, LockAccessMode::Shared)?;
+        let owner = recovery_upload.as_ref().map_or_else(Uuid::new_v4, |upload| upload.owner);
+        let saved = recovery_upload.as_ref().and_then(|upload| upload.checkpoint.as_ref());
+        let saved_plan = recovery_upload.as_ref().and_then(|upload| upload.plan.as_ref());
+        let source = self.recovery_source.as_ref();
+        let scope = self.project_scope(&self.project_id);
+        if let Some(saved) = saved {
+            if saved.plan.scope != scope || saved.plan.owner != owner || saved.plan.guarded != source.is_some() {
+                return Err(IntegrationError::Allure("Allure target or recovery policy changed"));
             }
-            acquire_with_mode(
-                &lock_root,
-                &key,
-                &owner,
-                timeout,
-                Some(&worker_cancel),
-                access_mode,
-            )
-        });
-        let lease = tokio::select! {
-            _ = cancellation.cancelled() => {
-                lock_cancel.cancel();
-                return Err(IntegrationError::Cancelled);
+            if source.is_none() && saved.changed_results() {
+                return Err(IntegrationError::Allure("Allure results verification is required to resume publication"));
             }
-            _ = tokio::time::sleep_until(deadline) => {
-                lock_cancel.cancel();
-                return Err(IntegrationError::Deadline);
-            }
-            result = &mut acquisition => result.map_err(|_| IntegrationError::LockWorker)??,
+        }
+        let lease = self.acquire_project_lock(&cancellation, deadline).await?;
+        let mut log = MutationLog {
+            owner, journal: self.open_project_journal(&lease, &self.project_id)?, observer,
         };
+        if let Some(journal) = &mut log.journal {
+            if let Some((operation, applied, previous)) =
+                recovery_upload.as_ref().and_then(|upload| upload.reconciliation)
+            {
+                journal.reconcile(owner, operation, applied, previous)?;
+            }
+            if recovery_upload.is_some() {
+                journal.require_idle()?;
+            }
+            if saved.is_some_and(|saved| journal.revision() != saved.revision) {
+                return Err(IntegrationError::Allure("Allure project ownership cannot be verified"));
+            }
+        }
         let mut session = self.clone();
         if let Some(auth) = &self.auth {
             auth::login(&mut session.client, auth, &cancellation, deadline).await?;
         }
-        let created = session
-            .ensure_project(&cancellation, deadline, &mut observer)
-            .await?;
+        if recovery_upload.is_some() && source.is_some() {
+            session.verify_recovery_capability(&cancellation, deadline).await?;
+        }
+        let exists = session.project_exists(&cancellation, deadline).await?;
+        if !exists && saved.is_some_and(PublicationCheckpoint::changed_results) {
+            return Err(IntegrationError::Allure("saved Allure project is missing"));
+        }
+        let mut observed = None;
+        if recovery_upload.is_some()
+            && let Some(source) = source
+        {
+            let results = recovery::read_results(&source.projects_root, &self.project_id)?;
+            if results.is_some() != exists
+                || saved.zip(saved_plan).is_some_and(|(saved, plan)| !saved.matches_results(plan, results.clone()))
+            {
+                return Err(IntegrationError::Allure(
+                    "Allure project results no longer match the saved publication",
+                ));
+            }
+            observed = results;
+        }
+        let created = if exists {
+            false
+        } else if log.observer.is_none() {
+            session.create_project(&cancellation, deadline, &mut log).await?
+        } else {
+            true
+        };
         let project = urlencoding(&self.project_id);
         let path = files.iter().find(|path| provenance::is_properties(path));
         let properties = if let Some((source, branch)) = &self.provenance {
@@ -227,7 +336,9 @@ impl AllurePublisher {
         } else {
             None
         };
-        let properties = if observer.is_some() {
+        let properties = if let Some(plan) = saved_plan {
+            Some(plan.properties()?)
+        } else if log.observer.is_some() {
             let mut bytes = match properties {
                 Some(bytes) => bytes,
                 None => provenance::attach(path.map(PathBuf::as_path), None)
@@ -241,84 +352,137 @@ impl AllurePublisher {
         } else {
             properties
         };
-        if let Some(observer) = observer.as_mut() {
-            observer(ReportProgress::Sending("clean-results"))?;
+        let mut checkpoint = saved.cloned();
+        let mut recovery_batches = None;
+        let mut upload_plan = None;
+        if let Some(observer) = &mut log.observer {
+            let bytes = properties.as_ref().expect("recovery always has properties");
+            let baseline = saved_plan.map_or(observed, |saved| saved.baseline.clone());
+            let (plan, batches) = recovery::prepare_upload(
+                &request.results_root,
+                &files,
+                bytes,
+                scope,
+                owner,
+                source.is_some(),
+                baseline,
+            )?;
+            if let Some(saved) = saved_plan {
+                if saved != &plan {
+                    return Err(IntegrationError::Allure(
+                        "Allure publication files differ from the saved plan",
+                    ));
+                }
+            } else {
+                let revision = log.journal.as_ref().and_then(ProjectJournal::revision);
+                checkpoint = Some(PublicationCheckpoint {
+                    plan: plan.reference()?,
+                    created: false,
+                    cleaned: false,
+                    batches: 0,
+                    touched: false,
+                    revision,
+                });
+            }
+            observer(ReportProgress::Planned(&plan, checkpoint.as_ref().and_then(|checkpoint| checkpoint.revision)))?;
+            upload_plan = Some(plan);
+            recovery_batches = Some(batches);
         }
-        let (status, _) = session
+        if !exists && log.observer.is_some() {
+            session
+                .create_project(&cancellation, deadline, &mut log)
+                .await?;
+            if let Some(checkpoint) = &mut checkpoint {
+                checkpoint.created = true;
+                session.verify_results(checkpoint, upload_plan.as_ref().expect("recovery has a plan"))?;
+            }
+        }
+        if !checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.cleaned)
+        {
+            let phase = AllureMutation::CleanResults;
+            let operation = log.begin(phase)?;
+            let (status, body) = session
+                .client
+                .request(
+                    Method::GET,
+                    &format!("allure-docker-service/clean-results?project_id={project}"),
+                    None,
+                    None,
+                    cancellation.clone(),
+                    deadline,
+                )
+                .await?;
+            log.check_status(operation, phase, status, self.auth.is_some())?;
+            session.verify_mutation_reply(status, &body, phase)?;
+            if let Some(checkpoint) = &mut checkpoint {
+                checkpoint.cleaned = true;
+                session.verify_results(checkpoint, upload_plan.as_ref().expect("recovery has a plan"))?;
+            }
+            log.finish(operation, ReportProgress::Confirmed(operation, phase))?;
+        }
+        if let Some(batches) = recovery_batches {
+            let checkpoint = checkpoint.as_mut().expect("recovery has a checkpoint");
+            let properties = properties.expect("recovery has prepared properties");
+            for (index, batch) in batches.into_iter().enumerate().skip(checkpoint.batches) {
+                let mut form = Form::new();
+                for file in batch {
+                    let part = match file.body {
+                        UploadBody::File(path) => {
+                            let file_handle = tokio::fs::File::open(path).await?;
+                            let body = reqwest::Body::wrap_stream(ReaderStream::new(file_handle));
+                            Part::stream_with_length(body, file.size)
+                        }
+                        UploadBody::Properties => Part::bytes(properties.clone()),
+                    };
+                    form = form.part("files[]", part.file_name(file.name));
+                }
+                let phase = batch_phase(index);
+                let operation = log.begin(phase)?;
+                session
+                    .upload(
+                        &project,
+                        form,
+                        false,
+                        &cancellation,
+                        deadline,
+                        &mut log,
+                        operation,
+                        phase,
+                    )
+                    .await?;
+                checkpoint.batches = index + 1;
+                session.verify_results(checkpoint, upload_plan.as_ref().expect("recovery has a plan"))?;
+                log.finish(operation, ReportProgress::Confirmed(operation, phase))?;
+            }
+        } else {
+            session
+                .upload_regular_batches(
+                    &project,
+                    &files,
+                    properties,
+                    &cancellation,
+                    deadline,
+                    &mut log,
+                )
+                .await?;
+        }
+        let phase = AllureMutation::GenerateReport;
+        let operation = log.begin(phase)?;
+        let (status, body) = session
             .client
             .request(
                 Method::GET,
-                &format!("allure-docker-service/clean-results?project_id={project}"),
+                &format!("allure-docker-service/generate-report?project_id={project}"),
                 None,
                 None,
                 cancellation.clone(),
                 deadline,
             )
             .await?;
-        if !status.is_success() {
-            note_denied_mutation(status, &mut observer)?;
-            return Err(auth::status_error(status, self.auth.is_some()));
-        }
-        let mut properties = properties;
-        let existing_properties = files.iter().any(|path| provenance::is_properties(path));
-        let append_properties = properties.is_some() && !existing_properties;
-        let batch_count = (files.len() + usize::from(append_properties)).div_ceil(100);
-        for batch_index in 0..batch_count {
-            let mut form = Form::new();
-            for path in files.iter().skip(batch_index * 100).take(100) {
-                if provenance::is_properties(path)
-                    && let Some(bytes) = properties.take()
-                {
-                    form = form.part(
-                        "files[]",
-                        Part::bytes(bytes).file_name(provenance::properties_name()),
-                    );
-                    continue;
-                }
-                let name = result_file_name(path);
-                let length = fs::metadata(path)?.len();
-                let file = tokio::fs::File::open(path).await?;
-                let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
-                let part = Part::stream_with_length(body, length).file_name(name);
-                form = form.part("files[]", part);
-            }
-            if append_properties
-                && batch_index + 1 == batch_count
-                && let Some(bytes) = properties.take()
-            {
-                form = form.part(
-                    "files[]",
-                    Part::bytes(bytes).file_name(provenance::properties_name()),
-                );
-            }
-            if let Some(observer) = observer.as_mut() {
-                observer(ReportProgress::Sending(&format!(
-                    "send-results/{}",
-                    batch_index + 1
-                )))?;
-            }
-            session.expect_multipart_success(
-                &format!(
-                    "allure-docker-service/send-results?project_id={project}&force_project_creation=true"
-                ),
-                form,
-                &cancellation,
-                deadline,
-            )
-            .await?;
-        }
-        if let Some(observer) = observer.as_mut() {
-            observer(ReportProgress::Sending("generate-report"))?;
-        }
-        let body = session
-            .expect_success(
-                Method::GET,
-                &format!("allure-docker-service/generate-report?project_id={project}"),
-                None,
-                &cancellation,
-                deadline,
-            )
-            .await?;
+        log.check_status(operation, phase, status, self.auth.is_some())?;
+        session.verify_mutation_reply(status, &body, phase)?;
         let report_url = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|value| {
@@ -337,27 +501,36 @@ impl AllurePublisher {
                     .map(str::to_owned)
             })
             .ok_or(IntegrationError::InvalidResponse("missing data.report_url"))?;
-        if let Some(observer) = observer.as_mut() {
-            observer(ReportProgress::Generated(&ReportPublication::Published {
-                project_id: self.project_id.clone(),
-                report_url: report_url.clone(),
-                files: file_names(&files),
-                emailable: EmailableReport::Unavailable {
-                    reason: EmailableUnavailableReason::Cancelled,
-                },
-            }))?;
+        if source.is_some() && !verified_report_url(&report_url, &self.endpoint, &self.project_id) {
+            return Err(IntegrationError::InvalidResponse("Allure returned an unrelated or non-versioned report URL"));
         }
+        let reported_files = upload_plan.as_ref().map_or_else(|| file_names(&files), PublicationPlan::names);
+        log.finish(
+            operation,
+            ReportProgress::Generated(
+                operation,
+                &ReportPublication::Published {
+                    project_id: self.project_id.clone(),
+                    report_url: report_url.clone(),
+                    files: reported_files.clone(),
+                    emailable: EmailableReport::Unavailable {
+                        reason: EmailableUnavailableReason::Cancelled,
+                    },
+                },
+            ),
+        )?;
+        drop(log);
         let emailable = session
             .fetch_emailable(&project, &cancellation, deadline)
             .await;
         drop(lease);
-        if self.cleanup_enabled && observer.is_none() {
+        if self.cleanup_enabled && recovery_upload.is_none() {
             session.cleanup(&cancellation).await;
         }
         Ok(ReportPublication::Published {
             project_id: self.project_id.clone(),
             report_url,
-            files: file_names(&files),
+            files: reported_files,
             emailable,
         })
     }
@@ -448,11 +621,144 @@ impl AllurePublisher {
         }
     }
 
-    async fn ensure_project(
+    async fn acquire_project_lock(
         &self,
         cancellation: &CancellationToken,
         deadline: Instant,
-        observer: &mut Option<&mut ReportObserver<'_>>,
+    ) -> Result<DatabaseLockLease, IntegrationError> {
+        let lock_root = self.lock_root.clone();
+        let access_mode = LockAccessMode::from(self.lock_mode);
+        let normalized_project = self.project_id.trim().to_ascii_lowercase();
+        let key = DatabaseLockKey::new("allure", &normalized_project)?;
+        let owner = LockOwner {
+            run_id: format!("allure-{}", std::process::id()),
+            host: "local".into(),
+        };
+        let timeout = self.lock_timeout;
+        let lock_cancel = cancellation.child_token();
+        let worker_cancel = lock_cancel.clone();
+        let mut acquisition = tokio::task::spawn_blocking(move || {
+            if access_mode == LockAccessMode::Shared {
+                inspect_shared_lock_dir(&lock_root)?;
+                inspect_shared_protocol_files(&lock_root)?;
+                verify_exclusive_semantics_with_mode(&lock_root, LockAccessMode::Shared)?;
+            }
+            acquire_with_mode(
+                &lock_root,
+                &key,
+                &owner,
+                timeout,
+                Some(&worker_cancel),
+                access_mode,
+            )
+        });
+        tokio::select! {
+            _ = cancellation.cancelled() => {
+                lock_cancel.cancel();
+                return Err(IntegrationError::Cancelled);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                lock_cancel.cancel();
+                return Err(IntegrationError::Deadline);
+            }
+            result = &mut acquisition => Ok(result.map_err(|_| IntegrationError::LockWorker)??),
+        }
+    }
+
+    fn project_scope(&self, project: &str) -> String {
+        publication_scope(&self.endpoint, project)
+    }
+
+    fn open_project_journal<'a>(
+        &self,
+        lease: &'a DatabaseLockLease,
+        project: &str,
+    ) -> Result<Option<ProjectJournal<'a>>, IntegrationError> {
+        let Some(source) = &self.recovery_source else {
+            return Ok(None);
+        };
+        if self.lock_mode != LockMode::Shared
+            || self.lock_root.canonicalize()? != source.lock_root.canonicalize()?
+        {
+            return Err(IntegrationError::Allure(
+                "Allure recovery requires the configured shared lock root",
+            ));
+        }
+        Ok(Some(ProjectJournal::open(
+            lease,
+            self.project_scope(project),
+        )?))
+    }
+
+    pub(crate) async fn release_reconciled_generation(
+        &self,
+        checkpoint: &PublicationCheckpoint,
+        operation: Uuid,
+        previous: Option<ProjectRevision>,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<(), IntegrationError> {
+        if checkpoint.plan.scope != self.project_scope(&self.project_id) {
+            return Err(IntegrationError::Allure(
+                "Allure target changed before recording the confirmed report",
+            ));
+        }
+        let lease = self.acquire_project_lock(cancellation, deadline).await?;
+        let mut journal = self.open_project_journal(&lease, &self.project_id)?.ok_or(
+            IntegrationError::Allure(
+                "restore the Allure recovery source to finalize the reconciled operation",
+            ),
+        )?;
+        journal.finish_reconciled_report(checkpoint.plan.owner, operation, previous)
+    }
+
+    async fn verify_recovery_capability(
+        &self,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<(), IntegrationError> {
+        let body = self
+            .expect_success(
+                Method::GET,
+                "allure-docker-service/config",
+                None,
+                cancellation,
+                deadline,
+            )
+            .await?;
+        let config: serde_json::Value = serde_json::from_slice(&body)?;
+        if config
+            .pointer("/data/version")
+            .and_then(serde_json::Value::as_str)
+            != Some("2.44.0")
+            || config
+                .pointer("/data/check_results_every_seconds")
+                .and_then(serde_json::Value::as_str)
+                != Some("NONE")
+        {
+            return Err(IntegrationError::Allure(
+                "unsupported Allure version or background generation for recovery",
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_results(&self, checkpoint: &PublicationCheckpoint, plan: &PublicationPlan) -> Result<(), IntegrationError> {
+        if let Some(source) = &self.recovery_source {
+            let results = recovery::read_results(&source.projects_root, &self.project_id)?;
+            if !checkpoint.matches_results(plan, results) {
+                return Err(IntegrationError::Allure(
+                    "Allure project results do not match the confirmed operation",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn project_exists(
+        &self,
+        cancellation: &CancellationToken,
+        deadline: Instant,
     ) -> Result<bool, IntegrationError> {
         let body = self
             .expect_success(
@@ -467,17 +773,52 @@ impl AllurePublisher {
             .ok()
             .and_then(|value| value.pointer("/data/projects").cloned())
             .and_then(|projects| projects.as_object().cloned());
-        if projects
-            .as_ref()
-            .is_some_and(|projects| projects.contains_key(&self.project_id))
+        let projects = projects.ok_or(IntegrationError::InvalidResponse(
+            "missing Allure project list",
+        ))?;
+        Ok(projects.contains_key(&self.project_id))
+    }
+
+    fn verify_mutation_reply(
+        &self, status: reqwest::StatusCode, body: &[u8], phase: AllureMutation,
+    ) -> Result<(), IntegrationError> {
+        if self.recovery_source.is_none() {
+            return Ok(());
+        }
+        let reply: serde_json::Value = serde_json::from_slice(body)?;
+        let message = reply.pointer("/meta_data/message").and_then(serde_json::Value::as_str);
+        let expected = match phase {
+            AllureMutation::CreateProject => {
+                if status == reqwest::StatusCode::CREATED
+                    && reply.pointer("/data/id").and_then(serde_json::Value::as_str) == Some(self.project_id.as_str())
+                    && message == Some("Project successfully created")
+                {
+                    return Ok(());
+                }
+                return Err(IntegrationError::InvalidResponse("Allure did not confirm the project identity"));
+            }
+            AllureMutation::CleanResults => "Results successfully cleaned",
+            AllureMutation::SendBatch(_) => "Results successfully sent",
+            AllureMutation::GenerateReport => "Report successfully generated",
+        };
+        if status != reqwest::StatusCode::OK
+            || message != Some(format!("{expected} for project_id '{}'", self.project_id).as_str())
         {
-            return Ok(false);
+            return Err(IntegrationError::InvalidResponse("unexpected Allure success response"));
         }
+        Ok(())
+    }
+
+    async fn create_project(
+        &self,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+        log: &mut MutationLog<'_, '_>,
+    ) -> Result<bool, IntegrationError> {
         let payload = serde_json::to_vec(&serde_json::json!({ "id": self.project_id }))?;
-        if let Some(observer) = observer.as_mut() {
-            observer(ReportProgress::Sending("create-project"))?;
-        }
-        let (status, _) = self
+        let phase = AllureMutation::CreateProject;
+        let operation = log.begin(phase)?;
+        let (status, body) = self
             .client
             .request_json(
                 Method::POST,
@@ -487,31 +828,95 @@ impl AllurePublisher {
                 deadline,
             )
             .await?;
-        if !status.is_success() {
-            note_denied_mutation(status, observer)?;
-            return Err(auth::status_error(status, self.auth.is_some()));
+        log.check_status(operation, phase, status, self.auth.is_some())?;
+        if log.observer.is_some() && status != reqwest::StatusCode::CREATED {
+            return Err(IntegrationError::InvalidResponse("Allure did not confirm project creation"));
         }
-        if let Some(observer) = observer.as_mut() {
-            observer(ReportProgress::ProjectCreated)?;
-        }
-        Ok(projects.is_some() && status == reqwest::StatusCode::CREATED)
+        self.verify_mutation_reply(status, &body, phase)?;
+        log.finish(operation, ReportProgress::Confirmed(operation, phase))?;
+        Ok(status == reqwest::StatusCode::CREATED)
     }
 
-    async fn expect_multipart_success(
+    #[allow(clippy::too_many_arguments)]
+    async fn upload(
         &self,
-        path: &str,
+        project: &str,
         form: Form,
+        force_creation: bool,
         cancellation: &CancellationToken,
         deadline: Instant,
-    ) -> Result<Vec<u8>, IntegrationError> {
+        log: &mut MutationLog<'_, '_>,
+        operation: Uuid,
+        phase: AllureMutation,
+    ) -> Result<(), IntegrationError> {
+        let path = format!(
+            "allure-docker-service/send-results?project_id={project}&force_project_creation={force_creation}"
+        );
         let (status, body) = self
             .client
-            .request_multipart(Method::POST, path, form, cancellation.clone(), deadline)
+            .request_multipart(Method::POST, &path, form, cancellation.clone(), deadline)
             .await?;
-        if !status.is_success() {
-            return Err(auth::status_error(status, self.auth.is_some()));
+        log.check_status(operation, phase, status, self.auth.is_some())?;
+        self.verify_mutation_reply(status, &body, phase)
+    }
+
+    async fn upload_regular_batches(
+        &self,
+        project: &str,
+        files: &[PathBuf],
+        properties: Option<Vec<u8>>,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+        log: &mut MutationLog<'_, '_>,
+    ) -> Result<(), IntegrationError> {
+        let mut properties = properties;
+        let existing_properties = files.iter().any(|path| provenance::is_properties(path));
+        let append_properties = properties.is_some() && !existing_properties;
+        let batch_count = (files.len() + usize::from(append_properties)).div_ceil(100);
+        for batch_index in 0..batch_count {
+            let mut form = Form::new();
+            for path in files.iter().skip(batch_index * 100).take(100) {
+                if provenance::is_properties(path)
+                    && let Some(bytes) = properties.take()
+                {
+                    form = form.part(
+                        "files[]",
+                        Part::bytes(bytes).file_name(provenance::properties_name()),
+                    );
+                    continue;
+                }
+                let name = result_file_name(path);
+                let length = fs::metadata(path)?.len();
+                let file = tokio::fs::File::open(path).await?;
+                let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+                let part = Part::stream_with_length(body, length).file_name(name);
+                form = form.part("files[]", part);
+            }
+            if append_properties
+                && batch_index + 1 == batch_count
+                && let Some(bytes) = properties.take()
+            {
+                form = form.part(
+                    "files[]",
+                    Part::bytes(bytes).file_name(provenance::properties_name()),
+                );
+            }
+            let phase = batch_phase(batch_index);
+            let operation = log.begin(phase)?;
+            self.upload(
+                project,
+                form,
+                true,
+                cancellation,
+                deadline,
+                log,
+                operation,
+                phase,
+            )
+            .await?;
+            log.finish(operation, ReportProgress::Confirmed(operation, phase))?;
         }
-        Ok(body)
+        Ok(())
     }
 
     async fn expect_success(
@@ -533,18 +938,10 @@ impl AllurePublisher {
     }
 }
 
-fn note_denied_mutation(
-    status: reqwest::StatusCode,
-    observer: &mut Option<&mut ReportObserver<'_>>,
-) -> Result<(), IntegrationError> {
-    if matches!(
-        status,
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ) && let Some(observer) = observer.as_mut()
-    {
-        observer(ReportProgress::RejectedWithoutMutation)?;
-    }
-    Ok(())
+fn batch_phase(index: usize) -> AllureMutation {
+    AllureMutation::SendBatch(
+        std::num::NonZeroUsize::new(index + 1).expect("one-based Allure batch"),
+    )
 }
 
 pub fn collect_result_files(
@@ -601,6 +998,42 @@ fn allure_api_base(mut endpoint: Url) -> Url {
         endpoint.set_path(&path);
     }
     endpoint
+}
+
+pub(crate) fn verified_report_url(raw: &str, endpoint: &Url, project: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    let Some(suffix) = url
+        .path()
+        .strip_prefix(endpoint.path().trim_end_matches('/'))
+    else {
+        return false;
+    };
+    let report_path = format!("/allure-docker-service/projects/{project}/reports/");
+    let Some(number) = suffix
+        .strip_prefix(&report_path)
+        .and_then(|path| path.strip_suffix("/index.html"))
+    else {
+        return false;
+    };
+    url.origin() == endpoint.origin()
+        && matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && number.parse::<u64>().is_ok()
+}
+
+pub(crate) fn publication_scope(endpoint: &Url, project: &str) -> String {
+    let endpoint = allure_api_base(endpoint.clone());
+    format!(
+        "{:x}",
+        Sha256::digest(format!("{endpoint}\n{project}").as_bytes())
+    )
 }
 
 #[derive(Serialize)]

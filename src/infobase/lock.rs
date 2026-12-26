@@ -2,7 +2,7 @@ use fs2::FileExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -78,6 +78,26 @@ pub struct DatabaseLockLease {
 impl DatabaseLockLease {
     pub fn mark_dirty(&self, message: &str) -> Result<(), LockError> {
         atomic_write(&self.marker, message.as_bytes(), self.mode)
+    }
+
+    pub(crate) fn read_dirty(&self, limit: u64) -> Result<Option<Vec<u8>>, LockError> {
+        if !self.is_dirty()? {
+            return Ok(None);
+        }
+        let file = open_nofollow_existing(&self.marker, true, false)
+            .map_err(|error| io_err("open dirty marker", &self.marker, error))?;
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| io_err("read dirty marker", &self.marker, error))?;
+        if bytes.len() as u64 > limit {
+            return Err(io_err(
+                "read dirty marker",
+                &self.marker,
+                io::ErrorKind::InvalidData.into(),
+            ));
+        }
+        Ok(Some(bytes))
     }
 
     pub fn is_dirty(&self) -> Result<bool, LockError> {

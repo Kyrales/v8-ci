@@ -1576,6 +1576,7 @@ mod tests {
                 allowed_env: Default::default(),
                 mount_roots: vec![project.into()],
                 approved_shared_lock_roots: Default::default(),
+                allure_recovery: None,
                 continuation: Default::default(),
             },
             layout: ExecutorLayout {

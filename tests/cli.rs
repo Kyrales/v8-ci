@@ -2,7 +2,15 @@ use assert_cmd::Command;
 
 #[test]
 fn exposes_public_commands() {
-    for name in ["validate", "plan", "run", "continue", "cleanup", "clean"] {
+    for name in [
+        "validate",
+        "plan",
+        "run",
+        "continue",
+        "cleanup",
+        "clean",
+        "reconcile-allure",
+    ] {
         Command::cargo_bin("v8-ci")
             .unwrap()
             .arg(name)

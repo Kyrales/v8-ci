@@ -1681,6 +1681,7 @@ async fn local_context<'a>(
                 allowed_env: BTreeSet::new(),
                 mount_roots: vec![project.to_path_buf()],
                 approved_shared_lock_roots: BTreeSet::new(),
+                allure_recovery: None,
                 continuation: Default::default(),
             },
             ExecutorLayout {

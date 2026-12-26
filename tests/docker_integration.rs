@@ -135,6 +135,7 @@ async fn check_prepare_volume(xml: bool) {
             allowed_env: BTreeSet::new(),
             approved_shared_lock_roots: BTreeSet::new(),
             sonar_mounts: Default::default(),
+            allure_recovery: None,
             continuation: Default::default(),
         },
         ExecutorLayout {
@@ -475,6 +476,7 @@ async fn real_docker_lifecycle_without_1c() {
         allowed_env: BTreeSet::from(["V8_CI_ALLOWED".to_owned()]),
         mount_roots: vec![temp.path().to_path_buf()],
         approved_shared_lock_roots: BTreeSet::new(),
+        allure_recovery: None,
         continuation: Default::default(),
     };
     let layout = ExecutorLayout {

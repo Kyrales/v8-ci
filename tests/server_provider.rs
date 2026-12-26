@@ -1072,6 +1072,7 @@ async fn common_test_executor_runs_yaxunit_on_a_prepared_server_infobase() {
                 allowed_env: BTreeSet::new(),
                 mount_roots: vec![project.clone()],
                 approved_shared_lock_roots: BTreeSet::new(),
+                allure_recovery: None,
                 continuation: Default::default(),
             },
             ExecutorLayout {
@@ -1191,6 +1192,7 @@ fn config(lock_root: &Path) -> ServerProviderConfig {
             allowed_env: BTreeSet::new(),
             mount_roots: Vec::new(),
             approved_shared_lock_roots: BTreeSet::from([lock_root.to_path_buf()]),
+            allure_recovery: None,
             continuation: Default::default(),
         },
         shared_lock_semantics_attested: true,

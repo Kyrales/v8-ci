@@ -222,6 +222,26 @@ fn cli_partial_report_does_not_retry_an_ambiguous_allure_mutation() {
 }
 
 #[test]
+fn cli_reconciles_generated_partial_report_without_allure_retry() {
+    graph_segment_then_report(
+        "--before",
+        "report.publish",
+        "cleanup-pending-ambiguous-generate",
+    );
+}
+
+#[test]
+fn cli_resumes_partial_allure_from_confirmed_phase() {
+    for phase in ["created", "clean", "batch", "generate"] {
+        graph_segment_then_report(
+            "--before",
+            "report.publish",
+            &format!("cleanup-pending-guarded-{phase}"),
+        );
+    }
+}
+
+#[test]
 fn cli_partial_report_can_retry_after_allure_denies_the_first_mutation() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-denied");
 }
@@ -242,7 +262,7 @@ fn cli_partial_report_exports_compact_result_when_allure_returns_a_long_url() {
 }
 
 #[test]
-fn cli_partial_report_can_retry_after_allure_denies_cleanup_of_new_project() {
+fn cli_partial_report_cannot_clean_a_created_project_without_verifying_ownership() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-denied-clean");
 }
 
@@ -255,6 +275,8 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     let staged_result = (scenario == "cleanup-pending-staged")
         .then_some(br#"{"partial":true,"publication":{"outcome":"dry-run"}}"#);
     let ambiguous = scenario == "cleanup-pending-ambiguous";
+    let manual = scenario == "cleanup-pending-ambiguous-generate";
+    let guarded = scenario.starts_with("cleanup-pending-guarded-");
     let denied = match scenario {
         "cleanup-pending-denied" => Some("POST /allure-docker-service/projects"),
         "cleanup-pending-denied-clean" => Some("GET /allure-docker-service/clean-results"),
@@ -262,8 +284,14 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     };
     let oversized_html = scenario == "cleanup-pending-oversized-html";
     let report_budget = scenario == "cleanup-pending-report-budget";
-    let live = scenario == "cleanup-pending-live" || ambiguous || denied.is_some()
-        || oversized_html || report_budget || long_url;
+    let live = scenario == "cleanup-pending-live"
+        || ambiguous
+        || manual
+        || guarded
+        || denied.is_some()
+        || oversized_html
+        || report_budget
+        || long_url;
     let temp = tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     for directory in ["workspace", "state", "exports", "locks", "tools"] {
@@ -275,12 +303,24 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         .join("tools")
         .join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
     fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
-    let runner = fake_runner(&temp, if recover { "success" } else { scenario });
+    let runner = fake_runner(
+        &temp,
+        if guarded {
+            "allure-recovery-batches"
+        } else if recover {
+            "success"
+        } else {
+            scenario
+        },
+    );
     fs::write(workspace.join("seed.1CD"), b"seed").unwrap();
     fs::write(workspace.join("exceptions.txt"), "original-known-message\n").unwrap();
     fs::write(workspace.join("VAParams.json"), "{}").unwrap();
     fs::write(workspace.join("v8project.yaml"), "format: EDT\nworkPath: build\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: missing-edt\ntests:\n  va:\n    params_path: VAParams.json\n").unwrap();
     let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
+    let projects_dir = temp.path().join("allure-projects");
+    let guarded_allure = guarded
+        .then(|| fake_allure_recovery_server(&projects_dir, scenario.rsplit_once('-').unwrap().1));
     let config = workspace.join("v8ci.yaml");
     fs::write(&config, format!("version: 2\ndefault_pipeline: ci\nsyntax:\n  exception_file: exceptions.txt\ninfobase: {{ type: file, seed: seed.1CD }}\nreport:\n  publish:\n    allure:\n      service_url: https://reports.example.org\n      project_id: syntax-tests\n      request_timeout: 5s\n      locks: {{ mode: local, root: '{}' }}\n      publish_mode: dry-run\npipelines:\n  ci:\n    - v8.prepare\n    - step: v8.syntax\n      needs: [v8.prepare]\n    - step: v8.test.yaxunit\n      needs: [v8.prepare]\n    - step: v8.test.va\n      needs: [v8.test.yaxunit]\n    - report.publish\n    - v8.cleanup\n", slash(&temp.path().join("locks/report")))).unwrap();
     if boundary_option == "--before" {
@@ -293,6 +333,9 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             );
         if live {
             yaml = yaml.replace("publish_mode: dry-run", "publish_mode: live");
+        }
+        if guarded {
+            yaml = yaml.replace("locks: { mode: local,", "locks: { mode: shared,");
         }
         if resumed_secret {
             yaml = yaml.replace(
@@ -310,10 +353,26 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             .replace("max_handoff_file_bytes: 524288", "max_handoff_file_bytes: 102400");
         fs::write(&policy, text).unwrap();
     }
-    let policy_yaml = fs::read_to_string(&policy).unwrap();
+    let mut policy_yaml = fs::read_to_string(&policy).unwrap();
+    if guarded {
+        policy_yaml = policy_yaml.replace("max_handoff_files: 64", "max_handoff_files: 256");
+    }
+    let recovery_policy = guarded_allure.as_ref().map(|(url, _)| {
+        let lock_root = temp.path().join("locks/report");
+        fs::create_dir(&lock_root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&lock_root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        format!("approved_shared_lock_roots: ['{0}']\nallure_recovery:\n  service_url: '{url}'\n  projects_root: '{1}'\n  lock_root: '{0}'\n",
+            slash(&lock_root), slash(&projects_dir))
+    }).unwrap_or_default();
     fs::write(
         &policy,
-        format!("allowed_env: [LATER_REPORT_URL, RECOVERY_TEST_SECRET]\n{policy_yaml}"),
+        format!(
+            "allowed_env: [LATER_REPORT_URL, RECOVERY_TEST_SECRET]\n{recovery_policy}{policy_yaml}"
+        ),
     )
     .unwrap();
     let context = temp.path().join("context.json");
@@ -640,8 +699,22 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         );
         fs::write(&policy, policy_yaml).unwrap();
     }
-    let mut allure = (live && !report_budget)
-        .then(|| fake_allure_server_with_marker(true, ambiguous, denied, false, oversized_html, long_url));
+    let mut allure = (live && !report_budget && !guarded).then(|| {
+        fake_allure_server_with_marker(
+            true,
+            if manual {
+                Some("GET /allure-docker-service/generate-report")
+            } else if ambiguous {
+                Some("GET /allure-docker-service/clean-results")
+            } else {
+                None
+            },
+            denied,
+            false,
+            oversized_html,
+            long_url,
+        )
+    });
     let mut report_command = Command::new(&binary);
     report_command.env("V8_CI_RUNNER", &runner);
     if let Some(listener) = &no_requests {
@@ -655,6 +728,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             "LATER_REPORT_URL",
             allure
                 .as_ref()
+                .or(guarded_allure.as_ref())
                 .map_or("https://reports.example.org", |(url, _)| url.as_str()),
         );
     }
@@ -696,8 +770,121 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         assert!(!second.exists());
         return;
     }
-    if let Some((_, server)) = allure.take() {
+    let mut manually_confirmed_url = None;
+    if let Some((url, server)) = guarded_allure {
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&first_run).unwrap()).unwrap();
+        let recovery = &state["graph_recovery"];
+        assert!(recovery["report"].is_null());
+        let batches = match scenario.rsplit_once('-').unwrap().1 {
+            "created" | "clean" => 0,
+            "batch" => 1,
+            "generate" => 2,
+            _ => unreachable!(),
+        };
+        assert_eq!(recovery["publication_checkpoint"]["batches"], batches);
+        assert!(!second.exists());
+        let path = find_file_option(first_run.parent().unwrap(), "generation.json").unwrap();
+        let mut generation: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        generation["lease_deadline_unix_ms"] = 0.into();
+        fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
+        Command::new(&binary)
+            .env("LATER_REPORT_URL", &url)
+            .args([
+                "--policy",
+                policy.to_str().unwrap(),
+                "continue",
+                "--handoff",
+                first.to_str().unwrap(),
+                "--context",
+                context.to_str().unwrap(),
+                "--through",
+                "report.publish",
+                "--handoff-out",
+                second.to_str().unwrap(),
+            ])
+            .assert()
+            .code(3);
         server.join().unwrap();
+        let result: serde_json::Value = serde_json::from_slice(
+            &fs::read(second.join("results/publications/report.publish/result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["partial"], true);
+        assert_eq!(result["publication"]["outcome"], "published");
+        return;
+    }
+    let mut previous_allure_url = None;
+    if let Some((url, server)) = allure.take() {
+        server.join().unwrap();
+        previous_allure_url = Some(url.clone());
+        if manual {
+            let run = first_run.parent().unwrap();
+            let state: serde_json::Value =
+                serde_json::from_slice(&fs::read(&first_run).unwrap()).unwrap();
+            let pending = &state["graph_recovery"]["report"];
+            assert_eq!(pending["phase"], "generate-report");
+            let report_url =
+                format!("{url}allure-docker-service/projects/syntax-tests/reports/12/index.html");
+            let reconcile = |operation: &str, outcome: &str, report_url: Option<&str>| {
+                let mut cmd = Command::new(&binary);
+                cmd.env("LATER_REPORT_URL", &url).args([
+                    "--policy",
+                    policy.to_str().unwrap(),
+                    "reconcile-allure",
+                    "--run-id",
+                    run.file_name().unwrap().to_str().unwrap(),
+                    "--context",
+                    context.to_str().unwrap(),
+                    "--operation",
+                    operation,
+                    "--phase",
+                    "generate-report",
+                    "--outcome",
+                    outcome,
+                ]);
+                if let Some(report_url) = report_url {
+                    cmd.args(["--report-url", report_url]);
+                }
+                cmd.assert()
+            };
+            let operation = pending["operation"].as_str().unwrap();
+            reconcile(&uuid::Uuid::new_v4().to_string(), "unknown", None).code(3);
+            reconcile(operation, "unknown", None).code(0);
+            reconcile(
+                operation,
+                "applied",
+                Some(&report_url.replace("syntax-tests", "other")),
+            )
+            .code(2);
+            reconcile(operation, "applied", Some(&report_url)).code(0);
+            reconcile(operation, "applied", Some(&report_url)).code(0);
+            reconcile(operation, "no-effect", None).code(3);
+            let path = find_file_option(run, "generation.json").unwrap();
+            let mut generation: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            generation["lease_deadline_unix_ms"] = 0.into();
+            fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
+            Command::new(&binary)
+                .env("LATER_REPORT_URL", url)
+                .args([
+                    "--policy",
+                    policy.to_str().unwrap(),
+                    "continue",
+                    "--handoff",
+                    first.to_str().unwrap(),
+                    "--context",
+                    context.to_str().unwrap(),
+                    "--through",
+                    "report.publish",
+                    "--handoff-out",
+                    second.to_str().unwrap(),
+                ])
+                .assert()
+                .code(3);
+            manually_confirmed_url = Some(report_url);
+        }
     }
     if denied.is_some() {
         let run = first_run.parent().unwrap();
@@ -708,12 +895,57 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         generation["lease_deadline_unix_ms"] = 0.into();
         fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
         let project_exists = scenario == "cleanup-pending-denied-clean";
-        let (url, server) = fake_allure_server_with_marker(true, false, None, project_exists, false, false);
-        Command::new(&binary).env("LATER_REPORT_URL", url)
-            .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
-                "--context", context.to_str().unwrap(), "--through", "report.publish",
-                "--handoff-out", second.to_str().unwrap()])
-            .assert().code(3);
+        if project_exists {
+            let foreign = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = format!("http://{}/", foreign.local_addr().unwrap());
+            let attempt = Command::new(&binary)
+                .env("LATER_REPORT_URL", target)
+                .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
+                    "--context", context.to_str().unwrap(), "--through", "report.publish",
+                    "--handoff-out", second.to_str().unwrap()])
+                .assert().code(3);
+            assert!(String::from_utf8_lossy(&attempt.get_output().stderr).contains("Allure target or recovery policy changed"));
+            foreign.set_nonblocking(true).unwrap();
+            assert!(matches!(foreign.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+            let mut generation: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            generation["lease_deadline_unix_ms"] = 0.into();
+            fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
+        }
+        let address = previous_allure_url.as_deref().unwrap()
+            .trim_start_matches("http://").trim_end_matches('/');
+        let listener = TcpListener::bind(address).expect("reuse the same Allure endpoint");
+        if project_exists {
+            let retry = Command::new(&binary)
+                .env("LATER_REPORT_URL", previous_allure_url.as_deref().unwrap())
+                .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
+                    "--context", context.to_str().unwrap(), "--through", "report.publish",
+                    "--handoff-out", second.to_str().unwrap()])
+                .assert().code(3);
+            assert!(String::from_utf8_lossy(&retry.get_output().stderr)
+                .contains("Allure results verification is required"));
+            listener.set_nonblocking(true).unwrap();
+            assert!(matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+            assert!(!second.exists());
+            return;
+        }
+        let (url, server) = fake_allure_server_on(listener, true, None, None, project_exists, false, false);
+        Command::new(&binary)
+            .env("LATER_REPORT_URL", url)
+            .args([
+                "--policy",
+                policy.to_str().unwrap(),
+                "continue",
+                "--handoff",
+                first.to_str().unwrap(),
+                "--context",
+                context.to_str().unwrap(),
+                "--through",
+                "report.publish",
+                "--handoff-out",
+                second.to_str().unwrap(),
+            ])
+            .assert()
+            .code(3);
         server.join().unwrap();
         let result: serde_json::Value = serde_json::from_slice(
             &fs::read(second.join("results/publications/report.publish/result.json")).unwrap()
@@ -790,6 +1022,9 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             assert_eq!(report["publication"]["report_url"], "https://reports.invalid/e2e");
             assert_eq!(report["publication"]["emailable"]["reason"], "oversized");
             assert!(!second.join("results/publications/report.publish/report.html").exists());
+        } else if let Some(url) = manually_confirmed_url {
+            assert_eq!(report["publication"]["report_url"], url);
+            assert_eq!(report["publication"]["emailable"]["state"], "unavailable");
         } else if live {
             let artifact = report["publication"]["emailable"]["artifact"].as_str().unwrap();
             assert_eq!(fs::read(second.join(artifact)).unwrap(), b"<html>exact e2e report</html>");
@@ -798,6 +1033,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             serde_json::from_slice(&fs::read(second.join("run.json")).unwrap()).unwrap();
         assert_eq!(diagnostic["lifecycle"]["phase"], "cleanup-pending");
         assert!(diagnostic.get("graph_recovery").is_none());
+        assert!(!second.join("allure-publication-plan.json").exists());
         assert_eq!(diagnostic["states"]["report.publish"]["state"], "pending");
         if unstarted {
             assert_eq!(diagnostic["states"]["v8.test.va"]["state"], "pending");
@@ -876,7 +1112,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         let state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
         assert_eq!(state["lifecycle"]["phase"], "cleanup-pending");
         assert_eq!(state["database_payloads"], first_state["database_payloads"]);
-        if !live {
+        if !live || manual {
             let mut state = state;
             let docker = serde_json::json!({
                 "context": "fake-context", "endpoint": "tcp://unsupported:2375", "image_id": "sha256:fake"
@@ -2133,7 +2369,7 @@ fn windows_ci_runtime_does_not_resolve_or_send_telegram() {
 }
 
 fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
-    fake_allure_server_with_marker(false, false, None, false, false, false)
+    fake_allure_server_with_marker(false, None, None, false, false, false)
 }
 
 fn long_allure_report_url() -> String {
@@ -2142,13 +2378,25 @@ fn long_allure_report_url() -> String {
 
 fn fake_allure_server_with_marker(
     partial: bool,
-    disconnect: bool,
+    disconnect: Option<&'static str>,
     denied: Option<&'static str>,
     project_exists: bool,
     oversized_html: bool,
     long_url: bool,
 ) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Allure listener");
+    fake_allure_server_on(listener, partial, disconnect, denied, project_exists, oversized_html, long_url)
+}
+
+fn fake_allure_server_on(
+    listener: TcpListener,
+    partial: bool,
+    disconnect: Option<&'static str>,
+    denied: Option<&'static str>,
+    project_exists: bool,
+    oversized_html: bool,
+    long_url: bool,
+) -> (String, std::thread::JoinHandle<()>) {
     listener.set_nonblocking(true).expect("Allure listener mode");
     let service_url = format!(
         "http://{}/",
@@ -2194,7 +2442,7 @@ fn fake_allure_server_with_marker(
                 stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 return;
             }
-            if disconnect && line.starts_with("GET /allure-docker-service/clean-results") {
+            if disconnect.is_some_and(|request| line.starts_with(request)) {
                 return;
             }
             if line.starts_with("POST /allure-docker-service/projects") {
@@ -2234,6 +2482,158 @@ fn fake_allure_server_with_marker(
         }
     });
     (service_url, server)
+}
+
+fn fake_allure_recovery_server(
+    projects: &std::path::Path,
+    resume_after: &str,
+) -> (String, std::thread::JoinHandle<()>) {
+    let results = projects.join("syntax-tests/results");
+    fs::create_dir_all(projects).unwrap();
+    if resume_after != "created" {
+        fs::create_dir_all(&results).unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let report_url =
+        format!("{url}allure-docker-service/projects/syntax-tests/reports/1/index.html");
+    let resume_after = resume_after.to_owned();
+    let thread = std::thread::spawn(move || {
+        let config = r#"{"data":{"version":"2.44.0","check_results_every_seconds":"NONE"}}"#;
+        let projects = r#"{"data":{"projects":{"syntax-tests":{}}}}"#;
+        let generated = serde_json::json!({"data":{"report_url":report_url},
+            "meta_data":{"message":"Report successfully generated for project_id 'syntax-tests'"}}).to_string();
+        let clean = ("GET", "clean-results", 200,
+            r#"{"meta_data":{"message":"Results successfully cleaned for project_id 'syntax-tests'"}}"#);
+        let mut routes = vec![("GET", "config", 200, config)];
+        if resume_after == "created" {
+            routes.extend([
+                ("GET", "projects", 200, r#"{"data":{"projects":{}}}"#),
+                ("POST", "projects", 201, r#"{"data":{"id":"syntax-tests"},"meta_data":{"message":"Project successfully created"}}"#),
+            ]);
+        } else {
+            routes.extend([("GET", "projects", 200, projects), clean]);
+        }
+        let send = ("POST", "send-results", 200,
+            r#"{"meta_data":{"message":"Results successfully sent for project_id 'syntax-tests'"}}"#);
+        let accepted = match resume_after.as_str() {
+            "created" | "clean" => 0,
+            "batch" => 1,
+            "generate" => 2,
+            _ => unreachable!(),
+        };
+        routes.extend(std::iter::repeat_n(send, accepted));
+        routes.push(if accepted == 2 {
+            ("GET", "generate-report", 403, "{}")
+        } else if resume_after == "created" {
+            ("GET", "clean-results", 403, "{}")
+        } else {
+            ("POST", "send-results", 401, "{}")
+        });
+        routes.extend([
+            ("GET", "config", 200, config),
+            ("GET", "projects", 200, projects),
+        ]);
+        if resume_after == "created" {
+            routes.push(clean);
+        }
+        routes.extend(std::iter::repeat_n(send, 2 - accepted));
+        routes.extend([
+            ("GET", "generate-report", 200, generated.as_str()),
+            (
+                "GET",
+                "emailable-report/export",
+                200,
+                "<html>recovered</html>",
+            ),
+        ]);
+        for (method, route, status, response) in routes {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "missing {method} {route}"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let request = read_e2e_http_request(&mut socket);
+            let request_line = request.split(|byte| *byte == b'\n').next().unwrap();
+            assert!(
+                request_line
+                    .starts_with(format!("{method} /allure-docker-service/{route}").as_bytes()),
+                "expected {method} {route}, got {}",
+                String::from_utf8_lossy(request_line)
+            );
+            if method == "POST" && route == "projects" {
+                fs::create_dir_all(&results).unwrap();
+            }
+            if route == "send-results" && status == 200 {
+                let expected_max = fs::read_dir(&results).unwrap().count();
+                write_multipart_results(&request, &results);
+                assert!(fs::read_dir(&results).unwrap().count() > expected_max);
+            }
+            if route == "generate-report" {
+                assert!(fs::read_dir(&results).unwrap().count() > 100);
+            }
+            write!(socket, "HTTP/1.1 {status} Test\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                if route == "emailable-report/export" { "text/html" } else { "application/json" }, response.len()).unwrap();
+        }
+    });
+    (url, thread)
+}
+
+fn write_multipart_results(request: &[u8], results: &std::path::Path) {
+    fn find(bytes: &[u8], needle: &[u8]) -> usize {
+        bytes
+            .windows(needle.len())
+            .position(|part| part == needle)
+            .unwrap()
+    }
+    let head_end = find(request, b"\r\n\r\n");
+    let head = std::str::from_utf8(&request[..head_end]).unwrap();
+    let boundary = head
+        .lines()
+        .find_map(|line| line.split_once("boundary="))
+        .unwrap()
+        .1;
+    let separator = format!("\r\n--{boundary}");
+    let mut body = &request[head_end + 4..];
+    body = &body[find(body, b"\r\n") + 2..];
+    loop {
+        let part_head_end = find(body, b"\r\n\r\n");
+        let part_head = std::str::from_utf8(&body[..part_head_end]).unwrap();
+        let name = part_head
+            .split_once("filename=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(
+            name.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        );
+        let content = &body[part_head_end + 4..];
+        let tail = find(content, separator.as_bytes());
+        fs::write(results.join(name), &content[..tail]).unwrap();
+        body = &content[tail + separator.len()..];
+        if body.starts_with(b"--") {
+            break;
+        }
+        assert!(body.starts_with(b"\r\n"));
+        body = &body[2..];
+    }
 }
 
 fn read_e2e_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {

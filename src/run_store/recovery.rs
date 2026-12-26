@@ -1,9 +1,14 @@
 use super::*;
+use crate::cli::ReconciliationOutcome;
 use crate::executor::DockerIdentity;
 use crate::integrations::ReportPublication;
+use crate::integrations::allure::recovery::{
+    AllureMutation, ProjectRevision, PublicationCheckpoint, PublicationPlan,
+};
 
 pub(crate) const RECOVERY_RESULT_PATH: &str = "results/publications/report.publish/result.json";
 pub(crate) const RECOVERY_HTML_PATH: &str = "results/publications/report.publish/report.html";
+const ALLURE_PLAN_PATH: &str = "allure-publication-plan.json";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct GraphRecovery {
@@ -18,6 +23,20 @@ pub(crate) struct GraphRecovery {
     pub(crate) reconciled_containers: BTreeSet<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) initial_handoff: Option<InitialHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reconciliation: Option<PublicationReconciliation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) publication_checkpoint: Option<PublicationCheckpoint>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PublicationReconciliation {
+    pub(crate) operation: Uuid,
+    pub(crate) phase: String,
+    pub(crate) outcome: ReconciliationOutcome,
+    report_url_sha256: Option<String>,
+    #[serde(default)]
+    pub(crate) previous_revision: Option<ProjectRevision>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -615,45 +634,182 @@ impl RunStore {
         if let RecoveryPublication::Generated(publication) = &mut report {
             self.redact_recovery_publication(publication);
         }
-        self.record
-            .graph_recovery
-            .as_mut()
-            .ok_or(RunStoreError::GraphRecoveryRequired)?
-            .report = Some(report);
-        self.persist()
-    }
-
-    pub(crate) fn clear_rejected_recovery_publication(&mut self) -> Result<(), RunStoreError> {
         let recovery = self
             .record
             .graph_recovery
             .as_mut()
             .ok_or(RunStoreError::GraphRecoveryRequired)?;
-        if !matches!(recovery.report, Some(RecoveryPublication::Sending { .. })) {
-            return Err(RunStoreError::InvalidExternalPublication);
+        if matches!(report, RecoveryPublication::Sending { .. }) {
+            recovery.reconciliation = None;
+            if let Some(checkpoint) = &mut recovery.publication_checkpoint {
+                checkpoint.touched = true;
+            }
         }
-        recovery.report = None;
+        recovery.report = Some(report);
         self.persist()
     }
 
-    pub(crate) fn confirm_recovery_project_creation(
+    pub(crate) fn reconcile_recovery_publication(
         &mut self,
         operation: Uuid,
+        phase: &str,
+        outcome: ReconciliationOutcome,
+        mut publication: Option<ReportPublication>,
     ) -> Result<(), RunStoreError> {
-        let report = &self
-            .record
-            .graph_recovery
-            .as_ref()
-            .ok_or(RunStoreError::GraphRecoveryRequired)?
-            .report;
-        if !matches!(
-            report,
-            Some(RecoveryPublication::Sending { operation: current, phase, .. })
-                if *current == operation && phase == "create-project"
-        ) {
+        if !matches!(self.record.lifecycle, RunLifecycle::CleanupPending) {
+            return Err(RunStoreError::GraphRecoveryRequired);
+        }
+        if (phase == "generate-report" && outcome == ReconciliationOutcome::Applied)
+            != matches!(publication, Some(ReportPublication::Published { .. }))
+        {
             return Err(RunStoreError::InvalidExternalPublication);
         }
-        self.clear_rejected_recovery_publication()
+        if let Some(result) = &mut publication {
+            self.redact_recovery_publication(result);
+        }
+        let recovery = self
+            .record
+            .graph_recovery
+            .as_mut()
+            .ok_or(RunStoreError::GraphRecoveryRequired)?;
+        let report_url_sha256 = match &publication {
+            Some(ReportPublication::Published { report_url, .. }) =>
+                Some(format!("{:x}", Sha256::digest(report_url.as_bytes()))),
+            _ => None,
+        };
+        let decision = PublicationReconciliation {
+            operation,
+            phase: phase.to_owned(),
+            outcome,
+            report_url_sha256,
+            previous_revision: recovery.reconciliation.as_ref().map_or_else(
+                || recovery.publication_checkpoint.as_ref().and_then(|checkpoint| checkpoint.revision),
+                |saved| saved.previous_revision,
+            ),
+        };
+        if let Some(saved) = &recovery.reconciliation {
+            return if *saved == decision {
+                Ok(())
+            } else {
+                Err(RunStoreError::InvalidExternalPublication)
+            };
+        }
+        if !matches!(&recovery.report, Some(RecoveryPublication::Sending {
+            operation: current, phase: current_phase, ..
+        }) if *current == operation && current_phase == phase)
+        {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        if outcome == ReconciliationOutcome::Unknown {
+            return Ok(());
+        }
+        if outcome == ReconciliationOutcome::Applied
+            && phase != "generate-report"
+            && let Some(checkpoint) = &mut recovery.publication_checkpoint
+            && !AllureMutation::parse(phase).is_some_and(|phase| checkpoint.confirm(phase))
+        {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        if outcome == ReconciliationOutcome::Applied
+            && let Some(checkpoint) = &mut recovery.publication_checkpoint
+            && checkpoint.plan.guarded
+        {
+            checkpoint.revision = Some(ProjectRevision { owner: checkpoint.plan.owner, operation });
+        }
+        if let Some(publication) = publication {
+            recovery.report = Some(RecoveryPublication::Generated(publication));
+        } else if outcome == ReconciliationOutcome::NoEffect
+            && let Some(checkpoint) = &mut recovery.publication_checkpoint
+            && !checkpoint.plan.guarded
+            && !checkpoint.changed_results()
+            && matches!(
+                AllureMutation::parse(phase),
+                Some(AllureMutation::CreateProject | AllureMutation::CleanResults)
+            )
+        {
+            checkpoint.touched = false;
+            recovery.report = None;
+        }
+        recovery.reconciliation = Some(decision);
+        self.persist()
+    }
+
+    pub(crate) fn plan_recovery_publication(
+        &mut self,
+        plan: &PublicationPlan,
+        revision: Option<ProjectRevision>,
+    ) -> Result<(), RunStoreError> {
+        if !matches!(self.record.lifecycle, RunLifecycle::CleanupPending) {
+            return Err(RunStoreError::GraphRecoveryRequired);
+        }
+        let recovery = self
+            .record
+            .graph_recovery
+            .as_mut()
+            .ok_or(RunStoreError::GraphRecoveryRequired)?;
+        if recovery.publication_checkpoint.is_some() || recovery.report.is_some() {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        atomic_json(&self.dir, &self.root, Path::new(ALLURE_PLAN_PATH), plan)?;
+        recovery.publication_checkpoint = Some(PublicationCheckpoint {
+            plan: plan.reference()?,
+            created: false,
+            cleaned: false,
+            batches: 0,
+            touched: false,
+            revision,
+        });
+        self.persist()
+    }
+
+    pub(crate) fn load_recovery_publication_plan(&self) -> Result<Option<PublicationPlan>, RunStoreError> {
+        let Some(checkpoint) = self.graph_recovery().and_then(|recovery| recovery.publication_checkpoint.as_ref()) else {
+            return Ok(None);
+        };
+        let plan: PublicationPlan = read_json(&self.dir, Path::new(ALLURE_PLAN_PATH))?;
+        if plan.reference()? != checkpoint.plan {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        Ok(Some(plan))
+    }
+
+    pub(crate) fn observe_recovery_mutation(
+        &mut self,
+        operation: Uuid,
+        phase: AllureMutation,
+        confirmed: bool,
+        publication: Option<&ReportPublication>,
+    ) -> Result<(), RunStoreError> {
+        let mut publication = publication.cloned();
+        if let Some(result) = &mut publication {
+            self.redact_recovery_publication(result);
+        }
+        let recovery = self
+            .record
+            .graph_recovery
+            .as_mut()
+            .ok_or(RunStoreError::GraphRecoveryRequired)?;
+        if !matches!(&recovery.report, Some(RecoveryPublication::Sending {
+            operation: saved, phase: name, ..
+        }) if *saved == operation && *name == phase.phase())
+        {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        let checkpoint = recovery
+            .publication_checkpoint
+            .as_mut()
+            .ok_or(RunStoreError::InvalidExternalPublication)?;
+        if confirmed && phase != AllureMutation::GenerateReport && !checkpoint.confirm(phase) {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        if confirmed && checkpoint.plan.guarded {
+            checkpoint.revision = Some(ProjectRevision { owner: checkpoint.plan.owner, operation });
+        }
+        if !confirmed && !checkpoint.plan.guarded && !checkpoint.changed_results() {
+            recovery.publication_checkpoint = None;
+        }
+        recovery.report = publication.map(RecoveryPublication::Generated);
+        self.persist()
     }
 
     pub(crate) fn recovery_attempt_is_usable(&self, step: &str, attempt: u32) -> bool {
@@ -832,26 +988,56 @@ mod tests {
     }
 
     #[test]
-    fn recovery_confirms_only_the_current_create_project_request() {
+    fn reconciliation_matches_operation_and_phase() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
         store.defer_graph_cleanup(AppExitCode::Infra).unwrap();
         let operation = Uuid::new_v4();
-        for phase in ["clean-results", "create-project"] {
-            store.recovery_report(RecoveryPublication::Sending {
+        store
+            .recovery_report(RecoveryPublication::Sending {
                 operation,
+                phase: "send-results/2".into(),
                 project: "tests".into(),
-                phase: phase.into(),
                 unix_ms: 0,
-            }).unwrap();
-            assert!(store.confirm_recovery_project_creation(Uuid::new_v4()).is_err());
-            if phase == "create-project" {
-                store.confirm_recovery_project_creation(operation).unwrap();
-                assert!(store.graph_recovery().unwrap().report.is_none());
-            } else {
-                assert!(store.confirm_recovery_project_creation(operation).is_err());
-            }
-        }
+            })
+            .unwrap();
+        use ReconciliationOutcome::{Applied, NoEffect, Unknown};
+        assert!(
+            store
+                .reconcile_recovery_publication(Uuid::new_v4(), "send-results/2", Applied, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .reconcile_recovery_publication(operation, "send-results/1", Applied, None)
+                .is_err()
+        );
+        store
+            .reconcile_recovery_publication(operation, "send-results/2", Unknown, None)
+            .unwrap();
+        assert!(store.graph_recovery().unwrap().reconciliation.is_none());
+        store
+            .reconcile_recovery_publication(operation, "send-results/2", NoEffect, None)
+            .unwrap();
+        let saved: super::super::RunRecord = read_json(&store.dir, Path::new(RUN_FILE)).unwrap();
+        assert_eq!(
+            saved
+                .graph_recovery
+                .unwrap()
+                .reconciliation
+                .as_ref()
+                .unwrap()
+                .outcome,
+            NoEffect
+        );
+        store
+            .reconcile_recovery_publication(operation, "send-results/2", NoEffect, None)
+            .unwrap();
+        assert!(
+            store
+                .reconcile_recovery_publication(operation, "send-results/2", Applied, None)
+                .is_err()
+        );
     }
 
     #[test]
