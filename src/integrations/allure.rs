@@ -197,7 +197,7 @@ impl AllurePublisher {
         if let Some(auth) = &self.auth {
             auth::login(&mut session.client, auth, &cancellation, deadline).await?;
         }
-        let (created, project_mutated) = session
+        let created = session
             .ensure_project(&cancellation, deadline, &mut observer)
             .await?;
         let project = urlencoding(&self.project_id);
@@ -255,9 +255,7 @@ impl AllurePublisher {
             )
             .await?;
         if !status.is_success() {
-            if !project_mutated {
-                note_denied_mutation(status, &mut observer)?;
-            }
+            note_denied_mutation(status, &mut observer)?;
             return Err(auth::status_error(status, self.auth.is_some()));
         }
         let mut properties = properties;
@@ -454,7 +452,7 @@ impl AllurePublisher {
         cancellation: &CancellationToken,
         deadline: Instant,
         observer: &mut Option<&mut ReportObserver<'_>>,
-    ) -> Result<(bool, bool), IntegrationError> {
+    ) -> Result<bool, IntegrationError> {
         let body = self
             .expect_success(
                 Method::GET,
@@ -472,7 +470,7 @@ impl AllurePublisher {
             .as_ref()
             .is_some_and(|projects| projects.contains_key(&self.project_id))
         {
-            return Ok((false, false));
+            return Ok(false);
         }
         let payload = serde_json::to_vec(&serde_json::json!({ "id": self.project_id }))?;
         if let Some(observer) = observer.as_mut() {
@@ -492,10 +490,7 @@ impl AllurePublisher {
             note_denied_mutation(status, observer)?;
             return Err(auth::status_error(status, self.auth.is_some()));
         }
-        Ok((
-            projects.is_some() && status == reqwest::StatusCode::CREATED,
-            true,
-        ))
+        Ok(projects.is_some() && status == reqwest::StatusCode::CREATED)
     }
 
     async fn expect_multipart_success(

@@ -201,12 +201,21 @@ fn cli_partial_report_can_retry_after_allure_denies_the_first_mutation() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-denied");
 }
 
+#[test]
+fn cli_partial_report_can_retry_after_allure_denies_cleanup_of_new_project() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-denied-clean");
+}
+
 fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str) {
     let recover = scenario.starts_with("cleanup-pending");
     let unstarted = scenario == "cleanup-pending-unstarted";
     let ambiguous = scenario == "cleanup-pending-ambiguous";
-    let denied = scenario == "cleanup-pending-denied";
-    let live = scenario == "cleanup-pending-live" || ambiguous || denied;
+    let denied = match scenario {
+        "cleanup-pending-denied" => Some("POST /allure-docker-service/projects"),
+        "cleanup-pending-denied-clean" => Some("GET /allure-docker-service/clean-results"),
+        _ => None,
+    };
+    let live = scenario == "cleanup-pending-live" || ambiguous || denied.is_some();
     let temp = tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     for directory in ["workspace", "state", "exports", "locks", "tools"] {
@@ -386,7 +395,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     fs::write(workspace.join("exceptions.txt"), "modified-known-message\n").unwrap();
     fs::remove_file(workspace.join("v8project.yaml")).unwrap();
     let second = temp.path().join("exports/second");
-    let mut allure = live.then(|| fake_allure_server_with_marker(true, ambiguous, denied));
+    let mut allure = live.then(|| fake_allure_server_with_marker(true, ambiguous, denied, false));
     let report_attempt = Command::new(&binary)
         .env("V8_CI_RUNNER", &runner)
         .env(
@@ -419,7 +428,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     if let Some((_, server)) = allure.take() {
         server.join().unwrap();
     }
-    if denied {
+    if denied.is_some() {
         let run = first_run.parent().unwrap();
         let state: serde_json::Value = serde_json::from_slice(&fs::read(&first_run).unwrap()).unwrap();
         assert!(state["graph_recovery"]["report"].is_null());
@@ -427,7 +436,8 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         let mut generation: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         generation["lease_deadline_unix_ms"] = 0.into();
         fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
-        let (url, server) = fake_allure_server_with_marker(true, false, false);
+        let project_exists = scenario == "cleanup-pending-denied-clean";
+        let (url, server) = fake_allure_server_with_marker(true, false, None, project_exists);
         Command::new(&binary).env("LATER_REPORT_URL", url)
             .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
                 "--context", context.to_str().unwrap(), "--through", "report.publish",
@@ -1802,10 +1812,15 @@ fn windows_ci_runtime_does_not_resolve_or_send_telegram() {
 }
 
 fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
-    fake_allure_server_with_marker(false, false, false)
+    fake_allure_server_with_marker(false, false, None, false)
 }
 
-fn fake_allure_server_with_marker(partial: bool, disconnect: bool, deny_creation: bool) -> (String, std::thread::JoinHandle<()>) {
+fn fake_allure_server_with_marker(
+    partial: bool,
+    disconnect: bool,
+    denied: Option<&'static str>,
+    project_exists: bool,
+) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Allure listener");
     listener.set_nonblocking(true).expect("Allure listener mode");
     let service_url = format!(
@@ -1814,7 +1829,7 @@ fn fake_allure_server_with_marker(partial: bool, disconnect: bool, deny_creation
     );
     let server = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        for received in 0..6 {
+        for received in 0..(6 - usize::from(project_exists)) {
             let mut stream = loop {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -1841,12 +1856,17 @@ fn fake_allure_server_with_marker(partial: bool, disconnect: bool, deny_creation
                 .expect("Allure write timeout");
             let request = read_e2e_http_request(&mut stream);
             let line = String::from_utf8_lossy(&request);
-            if deny_creation && line.starts_with("POST /allure-docker-service/projects") {
+            if denied.is_some_and(|request| line.starts_with(request)) {
                 stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 return;
             }
             if disconnect && line.starts_with("GET /allure-docker-service/clean-results") {
                 return;
+            }
+            if line.starts_with("POST /allure-docker-service/projects") {
+                assert!(!project_exists, "retry tried to recreate the Allure project");
+                stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                continue;
             }
             if partial && line.starts_with("POST /allure-docker-service/send-results") {
                 assert!(line.contains("v8ci.run.partial=true"), "{line}");
@@ -1856,7 +1876,9 @@ fn fake_allure_server_with_marker(partial: bool, disconnect: bool, deny_creation
                 );
             }
             let (content_type, body): (&str, &[u8]) =
-                if line.starts_with("GET /allure-docker-service/projects") {
+                if project_exists && line.starts_with("GET /allure-docker-service/projects") {
+                    ("application/json", br#"{"data":{"projects":{"syntax-tests":{}}}}"#)
+                } else if line.starts_with("GET /allure-docker-service/projects") {
                     ("application/json", b"{\"data\":{\"projects\":{}}}")
                 } else if line.starts_with("GET /allure-docker-service/generate-report") {
                     (
