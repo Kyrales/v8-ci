@@ -322,37 +322,39 @@ pub(crate) async fn finish(
     }
     let observations = store.recovery_containers().map_err(unavailable)?;
     store.verify_reservation().map_err(unavailable)?;
-    let identity = store
-        .identity()
-        .ok_or_else(|| unavailable("missing managed run identity"))?;
-    let docker = store
-        .docker_identity()
-        .cloned()
-        .ok_or_else(|| unavailable("missing Docker identity"))?;
-    let pinned = options
-        .pin_cleanup(Some(&docker))
-        .map_err(crate::executor_bootstrap_error)?;
-    let port = SystemProcessPort::new();
-    let executor = DockerExecutor::prepare_workspace_cleanup(
-        docker,
-        policy.clone(),
-        ExecutorLayout {
-            project_root: store.root().to_path_buf(),
-            run_root: store.root().to_path_buf(),
-            docker_executable: crate::executable_from_env("V8_CI_DOCKER", "docker"),
-            runner_executable: crate::executable_from_env("V8_CI_RUNNER", "v8-runner"),
-            run_id: identity.run_id.clone(),
-        },
-        &port,
-        cancellation.clone(),
-        pinned,
-    )
-    .await
-    .map_err(crate::executor_bootstrap_error)?;
-    executor
-        .reconcile_test_containers(&observations, cancellation.clone())
+    if !observations.is_empty() {
+        let identity = store
+            .identity()
+            .ok_or_else(|| unavailable("missing managed run identity"))?;
+        let docker = store
+            .docker_identity()
+            .cloned()
+            .ok_or_else(|| unavailable("missing Docker identity"))?;
+        let pinned = options
+            .pin_cleanup(Some(&docker))
+            .map_err(crate::executor_bootstrap_error)?;
+        let port = SystemProcessPort::new();
+        let executor = DockerExecutor::prepare_workspace_cleanup(
+            docker,
+            policy.clone(),
+            ExecutorLayout {
+                project_root: store.root().to_path_buf(),
+                run_root: store.root().to_path_buf(),
+                docker_executable: crate::executable_from_env("V8_CI_DOCKER", "docker"),
+                runner_executable: crate::executable_from_env("V8_CI_RUNNER", "v8-runner"),
+                run_id: identity.run_id.clone(),
+            },
+            &port,
+            cancellation.clone(),
+            pinned,
+        )
         .await
-        .map_err(unavailable)?;
+        .map_err(crate::executor_bootstrap_error)?;
+        executor
+            .reconcile_test_containers(&observations, cancellation.clone())
+            .await
+            .map_err(unavailable)?;
+    }
     crate::reconcile_cleanup_external_state(
         store,
         plan,

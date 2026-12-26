@@ -30,6 +30,8 @@ pub(super) struct CleanupBlocker {
     attempt: u32,
     consumer: Option<String>,
     docker_test: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepare_workspace_nonce: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -308,13 +310,19 @@ impl RunStore {
         attempt: u32,
         consumer: Option<&str>,
         docker_test: bool,
+        prepare: bool,
     ) -> Result<(), RunStoreError> {
         self.ensure_running("record graph cleanup blocker")?;
+        let prepare_workspace_nonce = self
+            .prepare_workspace()
+            .filter(|workspace| prepare && workspace.is_pending() && workspace.attempt == attempt)
+            .map(|workspace| workspace.nonce.clone());
         self.record.cleanup_blockers.push(CleanupBlocker {
             step: step.clone(),
             attempt,
             consumer: consumer.map(str::to_owned),
             docker_test,
+            prepare_workspace_nonce,
         });
         self.persist()
     }
@@ -376,7 +384,9 @@ impl RunStore {
     pub(crate) fn recovery_containers(&self) -> Result<Vec<ContainerObservation>, RunStoreError> {
         let blockers = &self.record.cleanup_blockers;
         if blockers.is_empty()
-            || blockers.iter().any(|blocker| !blocker.docker_test)
+            || blockers
+                .iter()
+                .any(|blocker| !blocker.docker_test && !self.matches_prepare_workspace(blocker))
             || self.record.container_observations.iter().any(|entry| {
                 !entry.confirmed
                     && !blockers.iter().any(|blocker| {
@@ -411,6 +421,7 @@ impl RunStore {
         }
         blockers
             .iter()
+            .filter(|blocker| blocker.docker_test)
             .map(|blocker| {
                 let mut observed = self.record.container_observations.iter().filter(|entry| {
                     entry.stage == blocker.step
@@ -429,6 +440,17 @@ impl RunStore {
                 Ok(first.clone())
             })
             .collect()
+    }
+
+    fn matches_prepare_workspace(&self, blocker: &CleanupBlocker) -> bool {
+        self.prepare_workspace().is_some_and(|workspace| {
+            blocker.prepare_workspace_nonce.as_ref() == Some(&workspace.nonce)
+                && workspace.attempt == blocker.attempt
+                && self
+                    .identity()
+                    .is_some_and(|identity| identity.run_id == workspace.run_id)
+                && self.docker_identity() == Some(&workspace.docker_identity)
+        })
     }
 
     pub(crate) fn recovery_report(
@@ -481,6 +503,44 @@ fn manifest_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_blocker_records_only_the_workspace_from_its_own_attempt() {
+        use crate::executor::docker_prepare::PrepareWorkspaceRecord;
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let docker = DockerIdentity {
+            context: "ci".into(),
+            endpoint: "unix:///var/run/docker.sock".into(),
+            image_id: "sha256:image".into(),
+        };
+        let workspace = PrepareWorkspaceRecord::intent("run", 2, docker);
+        let nonce = workspace.nonce.clone();
+        store.write_prepare_workspace(workspace).unwrap();
+        let stage = StepId::new("prepare");
+        store
+            .record_cleanup_blocker(&stage, 1, None, false, true)
+            .unwrap();
+        store
+            .record_cleanup_blocker(&stage, 2, None, false, true)
+            .unwrap();
+        store
+            .record_cleanup_blocker(&stage, 2, None, false, false)
+            .unwrap();
+        assert_eq!(
+            store.record.cleanup_blockers[0].prepare_workspace_nonce,
+            None
+        );
+        assert_eq!(
+            store.record.cleanup_blockers[1].prepare_workspace_nonce,
+            Some(nonce)
+        );
+        assert_eq!(
+            store.record.cleanup_blockers[2].prepare_workspace_nonce,
+            None
+        );
+        assert!(store.recovery_containers().is_err());
+    }
 
     #[test]
     fn recovery_keeps_exact_result_after_interrupt_before_completion() {
@@ -551,7 +611,7 @@ mod tests {
             store.transition(stage, StepState::Ready).unwrap();
             store.transition(stage, StepState::Running).unwrap();
             store
-                .record_cleanup_blocker(stage, 2, Some(stage.as_str()), true)
+                .record_cleanup_blocker(stage, 2, Some(stage.as_str()), true, false)
                 .unwrap();
             store.mark_consumer_unsafe(stage.as_str()).unwrap();
         }
@@ -574,7 +634,7 @@ mod tests {
         store.observe_test_container(observer(&second, 2)).unwrap();
         assert_eq!(store.recovery_containers().unwrap().len(), 2);
         store
-            .record_cleanup_blocker(&second, 2, None, false)
+            .record_cleanup_blocker(&second, 2, None, false, false)
             .unwrap();
         assert!(store.recovery_containers().is_err());
     }

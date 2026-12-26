@@ -472,6 +472,7 @@ async fn run_epoch(
                     consumer.as_deref(),
                     matches!(&result.outcome, StepExecutionOutcome::InfraFailedWithReason { reason }
                             if reason.code == "test.cleanup-uncertain"),
+                    node.and_then(|node| node.payload().built_in_kind()) == Some(crate::config::StepKind::Prepare),
                 )?;
                 if let Some(consumer) = consumer {
                     store.mark_consumer_unsafe(&consumer)
