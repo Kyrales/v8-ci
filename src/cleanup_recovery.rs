@@ -4,14 +4,16 @@ use crate::config::{
     StepKind,
 };
 use crate::continuation::{
-    GenerationLease, GenerationState, GenerationStore, HandoffExporter, HandoffManifestV1,
-    RunIdentity,
+    GenerationLease, GenerationState, GenerationStore, HandoffArtifact, HandoffError,
+    HandoffExporter, HandoffManifestV1, RunIdentity, sanitized_run_diagnostic,
 };
 use crate::domain::{AppExitCode, Plan, PlanPrefix, StepId, StepPayload, StepState};
 use crate::executor::{DockerExecutionOptions, DockerExecutor, ExecutorLayout};
 use crate::integrations::allure::{AllurePublisher, ReportProgress, git::BranchSource};
-use crate::integrations::{IntegrationError, ReportPublication, ReportRequest};
-use crate::run_store::{RecoveryPublication, RunStore};
+use crate::integrations::{
+    EmailableReport, EmailableUnavailableReason, IntegrationError, ReportPublication, ReportRequest,
+};
+use crate::run_store::{RECOVERY_HTML_PATH, RecoveryPublication, RunStore};
 use crate::{AppError, ManagedCiEnv, SystemProcessPort};
 use std::future::Future;
 use std::path::Path;
@@ -184,9 +186,11 @@ fn uncertain_publication(store: &RunStore) -> Option<AppError> {
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn report(
     store: &mut RunStore,
     plan: &Plan,
+    target: &StepId,
     snapshot: &CanonicalConfigSnapshot,
     policy: &HostPolicy,
     context: &CiContext,
@@ -213,7 +217,7 @@ pub(crate) async fn report(
     if let Some(RecoveryPublication::Generated(publication)) = &recovery.report {
         let mut publication = publication.clone();
         if let ReportPublication::Published { emailable, .. } = &mut publication {
-            let path = "results/publications/report.publish/report.html";
+            let path = RECOVERY_HTML_PATH;
             if store
                 .registered_artifact_path(path)
                 .map_err(unavailable)?
@@ -361,13 +365,7 @@ pub(crate) async fn report(
                     .map_err(|error| {
                         uncertain_publication(store).unwrap_or_else(|| unavailable(error))
                     })?;
-                if let ReportPublication::Published {
-                    emailable: crate::integrations::EmailableReport::Available { bytes, artifact },
-                    ..
-                } = &mut publication
-                {
-                    *artifact = Some(store.publish_recovery_html(bytes).map_err(unavailable)?);
-                }
+                attach_recovery_html(store, policy.continuation(), target, &mut publication)?;
                 serde_json::json!({"partial": true, "publication": publication})
             }
         }
@@ -376,6 +374,144 @@ pub(crate) async fn report(
         .publish_recovery_result(&result)
         .map_err(unavailable)?;
     Ok(exit)
+}
+
+fn attach_recovery_html(
+    store: &mut RunStore,
+    policy: &ContinuationPolicy,
+    frontier: &StepId,
+    publication: &mut ReportPublication,
+) -> Result<(), AppError> {
+    let ReportPublication::Published { emailable, .. } = publication else {
+        return Ok(());
+    };
+    let EmailableReport::Available { bytes, .. } = emailable else {
+        return Ok(());
+    };
+    let bytes = std::mem::take(bytes);
+    *emailable = EmailableReport::Available {
+        bytes: Vec::new(),
+        artifact: Some(RECOVERY_HTML_PATH.to_owned()),
+    };
+    let result = serde_json::json!({"partial": true, "publication": publication});
+    let reason = if store.redactions().contains_secret_bytes(&bytes) {
+        EmailableUnavailableReason::SensitiveContent
+    } else if emailable_fits_handoff(store, policy, frontier, bytes.len() as u64, &result)? {
+        store.publish_recovery_html(&bytes).map_err(unavailable)?;
+        return Ok(());
+    } else {
+        EmailableUnavailableReason::Oversized
+    };
+    if let ReportPublication::Published { emailable, .. } = publication {
+        *emailable = EmailableReport::Unavailable { reason };
+    }
+    store
+        .recovery_report(RecoveryPublication::Generated(publication.clone()))
+        .map_err(unavailable)
+}
+
+fn emailable_fits_handoff(
+    store: &RunStore,
+    policy: &ContinuationPolicy,
+    frontier: &StepId,
+    html_size: u64,
+    result: &serde_json::Value,
+) -> Result<bool, AppError> {
+    if html_size > policy.max_handoff_file_bytes {
+        return Ok(false);
+    }
+    let mut artifacts = match HandoffExporter::source_artifacts(
+        policy,
+        store.root(),
+        &store.portable_artifact_paths(),
+    ) {
+        Ok(artifacts) => artifacts,
+        Err(HandoffError::LimitExceeded) => return Ok(false),
+        Err(error) => return Err(unavailable(error)),
+    };
+    let (outputs, projected_run) = store
+        .projected_recovery_export(html_size, result)
+        .map_err(unavailable)?;
+    if projected_run.len() as u64 > policy.max_handoff_file_bytes {
+        return Ok(false);
+    }
+    let diagnostic = sanitized_run_diagnostic(projected_run).map_err(unavailable)?;
+    let run = artifacts
+        .iter_mut()
+        .find(|artifact| artifact.path == Path::new("run.json"))
+        .ok_or_else(|| unavailable("missing run diagnostic"))?;
+    run.size = diagnostic.len() as u64;
+    for output in outputs {
+        if output.size > policy.max_handoff_file_bytes {
+            return Ok(false);
+        }
+        let path = Path::new(&output.relative_path).to_path_buf();
+        artifacts.retain(|entry| entry.path != path);
+        artifacts.push(HandoffArtifact {
+            path,
+            size: output.size,
+            sha256: output.sha256,
+        });
+    }
+    if artifacts.len() + 1 > policy.max_handoff_files as usize {
+        return Ok(false);
+    }
+    let manifest = HandoffManifestV1 {
+        version: 1,
+        run_id: Uuid::nil(),
+        identity_sha256: "0".repeat(64),
+        generation: u64::MAX,
+        nonce: Uuid::nil().to_string(),
+        frontier: frontier.clone(),
+        outcomes: store
+            .state_snapshot()
+            .into_iter()
+            .filter(|(_, state)| state.is_terminal())
+            .collect(),
+        artifacts,
+        docker_image_id: store.docker_identity().map(|identity| identity.image_id.clone()),
+    };
+    let manifest_size = serde_json::to_vec_pretty(&manifest).map_err(unavailable)?.len() as u64;
+    let total = manifest.artifacts.iter().fold(manifest_size, |size, artifact| {
+        size.saturating_add(artifact.size)
+    });
+    Ok(manifest_size <= policy.max_handoff_file_bytes && total <= policy.max_handoff_bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn partial_report_preserves_the_link_but_omits_html_with_a_secret() {
+    let temp = tempfile::tempdir().unwrap();
+    let redactions = RedactionSet::from_secrets([crate::config::SecretString::new("hidden-value")]);
+    let mut store = RunStore::create(temp.path(), redactions).unwrap();
+    store.defer_graph_cleanup(AppExitCode::Infra).unwrap();
+    let mut publication = ReportPublication::Published {
+        project_id: "example".into(),
+        report_url: "https://reports.invalid/example".into(),
+        files: Vec::new(),
+        emailable: EmailableReport::Available {
+            bytes: b"<html>hidden-value</html>".to_vec(),
+            artifact: None,
+        },
+    };
+    attach_recovery_html(
+        &mut store,
+        &ContinuationPolicy::default(),
+        &StepId::new("report.publish"),
+        &mut publication,
+    )
+    .unwrap();
+    assert!(matches!(
+        publication,
+        ReportPublication::Published {
+            report_url,
+            emailable: EmailableReport::Unavailable {
+                reason: EmailableUnavailableReason::SensitiveContent,
+            },
+            ..
+        } if report_url == "https://reports.invalid/example"
+    ));
+    assert!(!store.root().join(RECOVERY_HTML_PATH).exists());
 }
 
 #[allow(clippy::too_many_arguments)]

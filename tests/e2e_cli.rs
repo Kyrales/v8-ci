@@ -202,6 +202,11 @@ fn cli_partial_report_uploads_the_incomplete_marker_to_allure() {
 }
 
 #[test]
+fn cli_partial_report_keeps_the_link_when_html_exceeds_total_handoff_budget() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-oversized-html");
+}
+
+#[test]
 fn cli_partial_report_does_not_retry_an_ambiguous_allure_mutation() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-ambiguous");
 }
@@ -233,7 +238,8 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         "cleanup-pending-denied-clean" => Some("GET /allure-docker-service/clean-results"),
         _ => None,
     };
-    let live = scenario == "cleanup-pending-live" || ambiguous || denied.is_some();
+    let oversized_html = scenario == "cleanup-pending-oversized-html";
+    let live = scenario == "cleanup-pending-live" || ambiguous || denied.is_some() || oversized_html;
     let temp = tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     for directory in ["workspace", "state", "exports", "locks", "tools"] {
@@ -268,6 +274,12 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     }
     let policy = temp.path().join("policy.yaml");
     fs::write(&policy, format!("continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: graph-test\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n", slash(&temp.path().join("state")), slash(&temp.path().join("exports")), slash(&temp.path().join("locks")), slash(binary.parent().unwrap()))).unwrap();
+    if oversized_html {
+        let text = fs::read_to_string(&policy).unwrap()
+            .replace("max_handoff_bytes: 1048576", "max_handoff_bytes: 102400")
+            .replace("max_handoff_file_bytes: 524288", "max_handoff_file_bytes: 102400");
+        fs::write(&policy, text).unwrap();
+    }
     let policy_yaml = fs::read_to_string(&policy).unwrap();
     fs::write(
         &policy,
@@ -569,7 +581,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     fs::write(workspace.join("exceptions.txt"), "modified-known-message\n").unwrap();
     fs::remove_file(workspace.join("v8project.yaml")).unwrap();
     let second = temp.path().join("exports/second");
-    let mut allure = live.then(|| fake_allure_server_with_marker(true, ambiguous, denied, false));
+    let mut allure = live.then(|| fake_allure_server_with_marker(true, ambiguous, denied, false, oversized_html));
     let mut report_command = Command::new(&binary);
     report_command.env("V8_CI_RUNNER", &runner);
     if staged_result.is_some() {
@@ -616,7 +628,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         generation["lease_deadline_unix_ms"] = 0.into();
         fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
         let project_exists = scenario == "cleanup-pending-denied-clean";
-        let (url, server) = fake_allure_server_with_marker(true, false, None, project_exists);
+        let (url, server) = fake_allure_server_with_marker(true, false, None, project_exists, false);
         Command::new(&binary).env("LATER_REPORT_URL", url)
             .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
                 "--context", context.to_str().unwrap(), "--through", "report.publish",
@@ -686,7 +698,11 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             report["publication"]["outcome"],
             if live { "published" } else { "dry-run" }
         );
-        if live {
+        if oversized_html {
+            assert_eq!(report["publication"]["report_url"], "https://reports.invalid/e2e");
+            assert_eq!(report["publication"]["emailable"]["reason"], "oversized");
+            assert!(!second.join("results/publications/report.publish/report.html").exists());
+        } else if live {
             let artifact = report["publication"]["emailable"]["artifact"].as_str().unwrap();
             assert_eq!(fs::read(second.join(artifact)).unwrap(), b"<html>exact e2e report</html>");
         }
@@ -1999,7 +2015,7 @@ fn windows_ci_runtime_does_not_resolve_or_send_telegram() {
 }
 
 fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
-    fake_allure_server_with_marker(false, false, None, false)
+    fake_allure_server_with_marker(false, false, None, false, false)
 }
 
 fn fake_allure_server_with_marker(
@@ -2007,6 +2023,7 @@ fn fake_allure_server_with_marker(
     disconnect: bool,
     denied: Option<&'static str>,
     project_exists: bool,
+    oversized_html: bool,
 ) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Allure listener");
     listener.set_nonblocking(true).expect("Allure listener mode");
@@ -2015,6 +2032,10 @@ fn fake_allure_server_with_marker(
         listener.local_addr().expect("listener address")
     );
     let server = std::thread::spawn(move || {
+        let mut html = b"<html>exact e2e report</html>".to_vec();
+        if oversized_html {
+            html.resize(102_400, b' ');
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         for received in 0..(6 - usize::from(project_exists)) {
             let mut stream = loop {
@@ -2073,7 +2094,7 @@ fn fake_allure_server_with_marker(
                         b"{\"data\":{\"report_url\":\"https://reports.invalid/e2e\"}}",
                     )
                 } else if line.starts_with("GET /allure-docker-service/emailable-report/export") {
-                    ("text/html; charset=utf-8", b"<html>exact e2e report</html>")
+                    ("text/html; charset=utf-8", &html)
                 } else {
                     ("application/json", b"{}")
                 };

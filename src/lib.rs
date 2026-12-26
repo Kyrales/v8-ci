@@ -1845,7 +1845,7 @@ async fn continue_pipeline(
             &cancellation,
             |token| {
                 Box::pin(cleanup_recovery::report(
-                    &mut store, &plan, &snapshot, policy, &context, token,
+                    &mut store, &plan, &target, &snapshot, policy, &context, token,
                 ))
             },
         ))

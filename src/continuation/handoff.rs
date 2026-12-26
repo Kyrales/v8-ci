@@ -215,7 +215,7 @@ impl HandoffExporter {
     }
 }
 
-fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
+pub(crate) fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
     let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
     let object = value.as_object_mut().ok_or(HandoffError::InvalidManifest)?;
     // Saving the export receipt advances this revision without changing the exported run data.

@@ -49,7 +49,7 @@ const EXECUTABLE_PLAN_FILE: &str = "executable-plan.json";
 const INVOCATION_INDEX_DIR: &str = ".index";
 
 mod recovery;
-pub(crate) use recovery::{ContainerObservation, GraphRecovery, RecoveryPublication};
+pub(crate) use recovery::{ContainerObservation, GraphRecovery, RECOVERY_HTML_PATH, RecoveryPublication};
 
 pub(crate) struct ManagedInspection {
     pub root: PathBuf,

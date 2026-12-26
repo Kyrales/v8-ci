@@ -3,6 +3,7 @@ use crate::executor::DockerIdentity;
 use crate::integrations::ReportPublication;
 
 const RECOVERY_RESULT_PATH: &str = "results/publications/report.publish/result.json";
+pub(crate) const RECOVERY_HTML_PATH: &str = "results/publications/report.publish/report.html";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct GraphRecovery {
@@ -310,8 +311,7 @@ impl RunStore {
             return Ok(());
         }
         let destination = ArtifactDestination::new(Path::new(RECOVERY_RESULT_PATH))?;
-        let safe_result: serde_json::Value =
-            serde_json::from_str(&self.redactions.redact(&serde_json::to_string(value)?))?;
+        let safe_result = self.redacted_recovery_result(value)?;
         let staging = Uuid::new_v4();
         let relative = recovery_result_staging_path(staging);
         ensure_parent_dirs(&self.dir, &self.root, &relative)?;
@@ -325,7 +325,37 @@ impl RunStore {
         self.recovery_report(RecoveryPublication::Complete)
     }
 
-    pub(crate) fn publish_recovery_html(&mut self, bytes: &[u8]) -> Result<String, RunStoreError> {
+    fn redacted_recovery_result(&self, value: &serde_json::Value) -> Result<serde_json::Value, RunStoreError> {
+        Ok(serde_json::from_str(&self.redactions.redact(&serde_json::to_string(value)?))?)
+    }
+
+    pub(crate) fn projected_recovery_export(
+        &self,
+        html_size: u64,
+        result: &serde_json::Value,
+    ) -> Result<([ArtifactMetadata; 2], Vec<u8>), RunStoreError> {
+        let result_size = serde_json::to_vec_pretty(&self.redacted_recovery_result(result)?)?.len() as u64;
+        let metadata = |relative_path: &str, size| ArtifactMetadata {
+            relative_path: relative_path.to_owned(),
+            size,
+            sha256: "0".repeat(64),
+        };
+        let artifacts = [metadata(RECOVERY_HTML_PATH, html_size), metadata(RECOVERY_RESULT_PATH, result_size)];
+        let mut record = self.record.clone();
+        let recovery = record.graph_recovery.as_mut().ok_or(RunStoreError::GraphRecoveryRequired)?;
+        recovery.report = Some(RecoveryPublication::Complete);
+        recovery.result_sha256 = Some("0".repeat(64));
+        recovery.result_staging = Some(Uuid::nil());
+        record.version = u64::MAX;
+        // A subsequent ExportOnly invocation also reads the new receipt.
+        record.handoff_manifests.insert(u64::MAX, "0".repeat(64));
+        for artifact in &artifacts {
+            record.artifacts.insert(artifact.relative_path.clone(), artifact.clone());
+        }
+        Ok((artifacts, serde_json::to_vec_pretty(&record)?))
+    }
+
+    pub(crate) fn publish_recovery_html(&mut self, bytes: &[u8]) -> Result<(), RunStoreError> {
         if !matches!(self.record.lifecycle, RunLifecycle::CleanupPending)
             || !self.record.graph_recovery.as_ref().is_some_and(|recovery| {
                 matches!(recovery.report, Some(RecoveryPublication::Generated(_)))
@@ -349,11 +379,9 @@ impl RunStore {
         file.write_all(bytes)
             .map_err(|error| io_error("write partial report HTML", &relative, error))?;
         drop(file);
-        let destination =
-            ArtifactDestination::new(Path::new("results/publications/report.publish/report.html"))?;
-        let metadata =
-            self.publish_artifact_unchecked(&self.root.join(relative), &destination, None)?;
-        Ok(metadata.relative_path)
+        let destination = ArtifactDestination::new(Path::new(RECOVERY_HTML_PATH))?;
+        self.publish_artifact_unchecked(&self.root.join(relative), &destination, None)?;
+        Ok(())
     }
 
     pub(crate) fn recovery_artifact_bytes(
@@ -558,10 +586,26 @@ impl RunStore {
 
     pub(crate) fn recovery_report(
         &mut self,
-        report: RecoveryPublication,
+        mut report: RecoveryPublication,
     ) -> Result<(), RunStoreError> {
         if !matches!(self.record.lifecycle, RunLifecycle::CleanupPending) {
             return Err(RunStoreError::GraphRecoveryRequired);
+        }
+        if let RecoveryPublication::Sending { project, .. } = &mut report {
+            *project = self.redactions.redact(project);
+        }
+        if let RecoveryPublication::Generated(ReportPublication::Published {
+            project_id,
+            report_url,
+            files,
+            ..
+        }) = &mut report
+        {
+            *project_id = self.redactions.redact(project_id);
+            *report_url = self.redactions.redact(report_url);
+            for file in files {
+                *file = self.redactions.redact(file);
+            }
         }
         self.record
             .graph_recovery
@@ -663,6 +707,25 @@ mod tests {
             None
         );
         assert!(store.recovery_containers().is_err());
+    }
+
+    #[test]
+    fn generated_report_is_redacted_before_it_is_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let redactions = RedactionSet::from_secrets([crate::config::SecretString::new("hidden-value")]);
+        let mut store = RunStore::create(temp.path(), redactions).unwrap();
+        store.defer_graph_cleanup(AppExitCode::Infra).unwrap();
+        store.recovery_report(RecoveryPublication::Generated(ReportPublication::Published {
+            project_id: "tests".into(),
+            report_url: "https://reports.invalid/hidden-value/report".into(),
+            files: vec!["hidden-value.json".into()],
+            emailable: crate::integrations::EmailableReport::Unavailable {
+                reason: crate::integrations::EmailableUnavailableReason::Cancelled,
+            },
+        })).unwrap();
+        let saved = std::fs::read_to_string(store.root().join(RUN_FILE)).unwrap();
+        assert!(!saved.contains("hidden-value"));
+        assert!(saved.contains("https://reports.invalid/[REDACTED]/report"));
     }
 
     #[test]
