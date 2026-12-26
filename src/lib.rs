@@ -1711,7 +1711,7 @@ async fn continue_pipeline(
             .into_iter()
             .filter(|(_, state)| state.is_terminal())
             .collect();
-        let manifest = if output.exists() {
+        if output.exists() {
             let exported = continuation::HandoffImporter::import(
                 policy.continuation(),
                 output,
@@ -1745,25 +1745,32 @@ async fn continue_pipeline(
                     "existing handoff differs from its export source",
                 ));
             }
-            exported.manifest().clone()
+            store
+                .remember_handoff(exported.manifest())
+                .map_err(cleanup_recovery::unavailable)?;
         } else {
-            continuation::HandoffExporter::export(
+            let source_root = store.root().to_path_buf();
+            let transferable = store.portable_artifact_paths();
+            continuation::HandoffExporter::export_before_publish(
                 policy.continuation(),
-                store.root(),
+                &source_root,
                 output,
                 &identity,
                 next_generation,
                 next_nonce.clone(),
                 target,
                 outcomes,
-                &store.portable_artifact_paths(),
+                &transferable,
                 &config.redactions,
+                None,
+                |manifest| {
+                    store
+                        .remember_handoff(manifest)
+                        .map_err(|error| std::io::Error::other(error).into())
+                },
             )
-            .map_err(|error| AppError::Unavailable(error.to_string()))?
-        };
-        store
-            .remember_handoff(&manifest)
             .map_err(cleanup_recovery::unavailable)?;
+        }
         generations
             .complete_export(&lease)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -1933,22 +1940,28 @@ async fn continue_pipeline(
         .into_iter()
         .filter(|(_, state)| state.is_terminal())
         .collect();
-    let manifest = continuation::HandoffExporter::export(
+    let source_root = store.root().to_path_buf();
+    let transferable = store.portable_artifact_paths();
+    let redactions = store.redactions();
+    continuation::HandoffExporter::export_before_publish(
         policy.continuation(),
-        store.root(),
+        &source_root,
         output,
         &identity,
         next_generation,
         next_nonce.clone(),
         target,
         outcomes,
-        &store.portable_artifact_paths(),
-        &store.redactions(),
+        &transferable,
+        &redactions,
+        None,
+        |manifest| {
+            store
+                .remember_handoff(manifest)
+                .map_err(|error| std::io::Error::other(error).into())
+        },
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    store
-        .remember_handoff(&manifest)
-        .map_err(cleanup_recovery::unavailable)?;
     let next = generations
         .complete_export(&lease)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;

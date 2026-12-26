@@ -3478,7 +3478,8 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
     let original_manifest = fs::read(third.join("handoff.json")).unwrap();
     let continue_export = || {
         fs::write(&generation_path, &pending_generation).unwrap();
-        Command::new(&binary)
+        let mut command = Command::new(&binary);
+        command
             .env("V8_CI_RUNNER", &runner)
             .env("V8_CI_DESIGNER", &runner)
             .env("V8_CI_IBCMD", &runner)
@@ -3494,18 +3495,33 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
                 "v8.make.cf",
                 "--handoff-out",
                 third.to_str().unwrap(),
-            ])
-            .assert()
-            .success();
+            ]);
+        command
+    };
+    let verify_export = || {
+        continue_export().assert().success();
         assert_eq!(
             fs::read(third.join("handoff.json")).unwrap(),
             original_manifest
         );
     };
-    continue_export();
+    verify_export();
     // A replacement job can have the receipt but no copy of the output directory.
     fs::rename(&third, temp.path().join("original-third")).unwrap();
-    continue_export();
+    let artifact = third_manifest["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|artifact| artifact["path"].as_str())
+        .find(|path| path.starts_with("results/tests/"))
+        .unwrap();
+    let artifact = run_root.join(artifact);
+    let original_artifact = fs::read(&artifact).unwrap();
+    fs::write(&artifact, b"tampered").unwrap();
+    continue_export().assert().code(3);
+    assert!(!third.exists());
+    fs::write(artifact, original_artifact).unwrap();
+    verify_export();
     Command::new(&binary)
         .env("V8_CI_RUNNER", &runner)
         .env("V8_CI_DESIGNER", &runner)

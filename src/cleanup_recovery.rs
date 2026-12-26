@@ -200,7 +200,10 @@ pub(crate) async fn report(
         Some(RecoveryPublication::Sending { .. }) => {
             return Err(uncertain_publication(store).expect("pending publication"));
         }
-        Some(RecoveryPublication::Complete) => return Ok(exit),
+        Some(RecoveryPublication::Complete) => {
+            store.verify_completed_recovery_result().map_err(unavailable)?;
+            return Ok(exit);
+        }
         _ => {}
     }
     if store.resume_recovery_result().map_err(unavailable)? {

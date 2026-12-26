@@ -2,6 +2,8 @@ use super::*;
 use crate::executor::DockerIdentity;
 use crate::integrations::ReportPublication;
 
+const RECOVERY_RESULT_PATH: &str = "results/publications/report.publish/result.json";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct GraphRecovery {
     pub(crate) exit: AppExitCode,
@@ -253,17 +255,10 @@ impl RunStore {
             return Err(RunStoreError::GraphRecoveryRequired);
         }
         self.recover_publication()?;
-        let destination_path = "results/publications/report.publish/result.json";
         let recovery = self.record.graph_recovery.as_ref().unwrap();
-        let destination = ArtifactDestination::new(Path::new(destination_path))?;
+        let destination = ArtifactDestination::new(Path::new(RECOVERY_RESULT_PATH))?;
         if let Some(expected) = &recovery.result_sha256 {
-            if self
-                .record
-                .artifacts
-                .get(destination_path)
-                .is_some_and(|entry| &entry.sha256 == expected)
-                && self.registered_artifact_path(destination_path)?.is_some()
-            {
+            if self.has_verified_recovery_result(expected)? {
                 self.recovery_report(RecoveryPublication::Complete)?;
                 return Ok(true);
             }
@@ -283,6 +278,28 @@ impl RunStore {
         Ok(false)
     }
 
+    fn has_verified_recovery_result(&self, expected: &str) -> Result<bool, RunStoreError> {
+        Ok(self
+            .record
+            .artifacts
+            .get(RECOVERY_RESULT_PATH)
+            .is_some_and(|entry| entry.sha256 == expected)
+            && self.registered_artifact_path(RECOVERY_RESULT_PATH)?.is_some())
+    }
+
+    pub(crate) fn verify_completed_recovery_result(&self) -> Result<(), RunStoreError> {
+        let expected = self
+            .graph_recovery()
+            .and_then(|recovery| recovery.result_sha256.as_deref())
+            .ok_or(RunStoreError::GraphRecoveryRequired)?;
+        if !self.has_verified_recovery_result(expected)? {
+            return Err(RunStoreError::InvalidArtifactSource {
+                path: PathBuf::from(RECOVERY_RESULT_PATH),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn publish_recovery_result(
         &mut self,
         value: &serde_json::Value,
@@ -290,9 +307,7 @@ impl RunStore {
         if self.resume_recovery_result()? {
             return Ok(());
         }
-        let destination = ArtifactDestination::new(Path::new(
-            "results/publications/report.publish/result.json",
-        ))?;
+        let destination = ArtifactDestination::new(Path::new(RECOVERY_RESULT_PATH))?;
         let safe_result: serde_json::Value =
             serde_json::from_str(&self.redactions.redact(&serde_json::to_string(value)?))?;
         let staging = Uuid::new_v4();
@@ -662,9 +677,11 @@ mod tests {
             store.graph_recovery().unwrap().report,
             Some(RecoveryPublication::Complete)
         ));
+        store.verify_completed_recovery_result().unwrap();
 
-        store.record.graph_recovery.as_mut().unwrap().report = None;
         std::fs::write(&path, b"tampered").unwrap();
+        assert!(store.verify_completed_recovery_result().is_err());
+        store.record.graph_recovery.as_mut().unwrap().report = None;
         assert!(store.publish_recovery_result(&result).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"tampered");
     }
