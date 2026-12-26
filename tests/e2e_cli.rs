@@ -182,6 +182,11 @@ fn cli_cleanup_pending_publishes_partial_report_and_blocks_unverified_cleanup() 
 }
 
 #[test]
+fn cli_cleanup_recovers_when_docker_removes_the_container_before_inspect() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-vanished");
+}
+
+#[test]
 fn cli_reexports_first_handoff_after_cleanup_pending() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-first-export");
 }
@@ -821,7 +826,26 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 .assert().code(3);
             assert!(String::from_utf8_lossy(&foreign.get_output().stderr).contains("ownership could not be verified"));
             assert!(marker.exists());
+            let still_unverified: serde_json::Value =
+                serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+            assert_eq!(still_unverified["container_observations"][0]["id"], "");
             fs::write(&marker, owner).unwrap();
+            let vanished_before_inspect = scenario == "cleanup-pending-vanished";
+            if vanished_before_inspect {
+                fs::write(temp.path().join("remove-container-on-inspect"), b"").unwrap();
+                let inspection = Command::new(&binary)
+                    .env("V8_CI_DOCKER", &docker)
+                    .args(["--policy", policy.to_str().unwrap(), "continue", "--context",
+                        context.to_str().unwrap(), "--through", "v8.cleanup"])
+                    .assert().code(3);
+                assert!(String::from_utf8_lossy(&inspection.get_output().stderr)
+                    .contains("ownership could not be verified"));
+                assert!(!marker.exists());
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+                assert_eq!(saved["lifecycle"]["phase"], "cleanup-pending");
+                assert_eq!(saved["container_observations"][0]["id"], id);
+            }
             for _ in 0..2 {
                 Command::new(&binary)
                     .env("V8_CI_DOCKER", &docker)
@@ -834,8 +858,9 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 assert_eq!(state["database_payloads"], serde_json::json!([]));
             }
             let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
-            assert_eq!(trace.lines().filter(|line| line.contains("ps --all")).count(), 9);
-            assert_eq!(trace.lines().filter(|line| line.contains(&format!("rm --force --volumes {id}"))).count(), 1);
+            assert!(trace.lines().any(|line| line.contains(&format!("id={id}"))));
+            assert!(trace.lines().any(|line| line.contains("name=^/owned-test-container$")));
+            assert_eq!(trace.lines().filter(|line| line.contains(&format!("rm --force --volumes {id}"))).count(), usize::from(!vanished_before_inspect));
             assert!(!marker.exists());
             assert!(root.join("results/publications/report.publish/result.json").is_file());
         }
@@ -1154,10 +1179,20 @@ fn main() {{
     if args.starts_with(&["image".into(), "inspect".into()]) {{ println!("sha256:fake"); return; }}
     let recoverable = std::path::Path::new({trace:?}).with_file_name("recoverable-container");
     if args.starts_with(&["ps".into(), "--all".into()]) {{
-        if recoverable.exists() {{ println!("{{}}", "a".repeat(64)); }}
+        if recoverable.exists() {{
+            if args.last().is_some_and(|format| format.contains(".Label")) {{
+                println!("{{}}", std::fs::read_to_string(&recoverable).unwrap());
+            }} else {{
+                println!("{{}}", "a".repeat(64));
+            }}
+        }}
         return;
     }}
     if args.first().is_some_and(|arg| arg == "inspect") && recoverable.exists() {{
+        if recoverable.with_file_name("remove-container-on-inspect").exists() {{
+            std::fs::remove_file(&recoverable).unwrap();
+            std::process::exit(1);
+        }}
         println!("{{}}", std::fs::read_to_string(&recoverable).unwrap());
         return;
     }}

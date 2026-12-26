@@ -1134,20 +1134,22 @@ impl<'a> DockerExecutor<'a> {
             self.verify_endpoint(CancellationToken::new()).await?;
             let filter = format!("name=^/{name}$");
             loop {
-                let listed = self.docker_control(
-                    &["ps", "--all", "--no-trunc", "--filter", &filter, "--format", "{{.ID}}"],
-                    log.clone(),
-                ).await?;
-                if listed.status != ProcessStatus::Exited(0) || listed.stdout.truncated {
-                    return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
-                }
-                let id = listed.stdout.text.trim();
+                let listed = if observe.is_some() {
+                    self.list_owned_test_container(name, step, log.clone()).await?
+                } else {
+                    self.list_container_id(&filter, name, log.clone()).await?
+                };
+                let id = listed.as_str();
                 if id.is_empty() {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 }
                 if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(ExecutorError::CleanupUncertain { name: name.to_owned() });
+                }
+                // Keep proof of creation even if auto-removal wins the race with inspect.
+                if let Some(observe) = observe.as_mut() {
+                    observe(name, id)?;
                 }
                 let inspected = self.docker_control(
                     &["inspect", "--format",
@@ -1166,9 +1168,6 @@ impl<'a> DockerExecutor<'a> {
                 }
                 if inspected.stdout.text.trim() != expected {
                     return Err(ExecutorError::ContainerOwnershipMismatch { name: name.to_owned() });
-                }
-                if let Some(observe) = observe.as_mut() {
-                    observe(name, id)?;
                 }
                 if let Some(workspace) = &self.prepare_workspace {
                     workspace.acknowledge_process()?;
@@ -1198,10 +1197,10 @@ impl<'a> DockerExecutor<'a> {
                         name: entry.name.clone(),
                     });
                 }
-                let discovered;
                 let id = if entry.id.is_empty() {
-                    let filter = format!("name=^/{}$", entry.name);
-                    discovered = self.list_container_id(&filter, &entry.name, None).await?;
+                    let discovered = self
+                        .list_owned_test_container(&entry.name, &entry.step_label, None)
+                        .await?;
                     // This operation has no witnessed container yet. An empty
                     // list cannot distinguish absence from a delayed create.
                     if discovered.is_empty() {
@@ -1209,27 +1208,30 @@ impl<'a> DockerExecutor<'a> {
                             name: entry.name.clone(),
                         });
                     }
-                    &discovered
+                    store
+                        .record_observed_container_id(entry.operation, &entry.name, &discovered)
+                        .map_err(|error| ExecutorError::CleanupObservation(error.to_string()))?;
+                    discovered
                 } else {
-                    &entry.id
+                    entry.id.clone()
                 };
                 if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(ExecutorError::CleanupUncertain {
                         name: entry.name.clone(),
                     });
                 }
-                let mut present = self.container_presence(&entry.name, id, None).await?;
+                let mut present = self.container_presence(&entry.name, &id, None).await?;
                 if matches!(present, (true, false) | (false, true)) {
                     // Auto-removal may complete between the two queries.
-                    present = self.container_presence(&entry.name, id, None).await?;
+                    present = self.container_presence(&entry.name, &id, None).await?;
                 }
                 match present {
-                    (false, false) if !entry.id.is_empty() => {}
+                    (false, false) => {}
                     (true, true) if !entry.step_label.is_empty() => {
                         let output = self.docker_control(&[
                             "inspect", "--format",
                             "{{.Id}}|{{.Name}}|{{ index .Config.Labels \"v8-ci.run\" }}|{{ index .Config.Labels \"v8-ci.step\" }}",
-                            id,
+                            &id,
                         ], None).await?;
                         let expected = format!(
                             "{}|/{}|{}|{}",
@@ -1243,14 +1245,7 @@ impl<'a> DockerExecutor<'a> {
                                 name: entry.name.clone(),
                             });
                         }
-                        if entry.id.is_empty() {
-                            store
-                                .record_observed_container_id(entry.operation, &entry.name, id)
-                                .map_err(|error| {
-                                    ExecutorError::CleanupObservation(error.to_string())
-                                })?;
-                        }
-                        self.remove_verified_container(&entry.name, id, None)
+                        self.remove_verified_container(&entry.name, &id, None)
                             .await?;
                     }
                     _ => {
@@ -1347,6 +1342,42 @@ impl<'a> DockerExecutor<'a> {
         name: &str,
         log: Option<crate::process::ProcessLogContext>,
     ) -> Result<String, ExecutorError> {
+        self.list_container(filter, "{{.ID}}", name, log).await
+    }
+
+    async fn list_owned_test_container(
+        &self,
+        name: &str,
+        step: &str,
+        log: Option<crate::process::ProcessLogContext>,
+    ) -> Result<String, ExecutorError> {
+        let output = self.list_container(
+            &format!("name=^/{name}$"),
+            r#"{{.ID}}|/{{.Names}}|{{.Label "v8-ci.run"}}|{{.Label "v8-ci.step"}}"#,
+            name,
+            log,
+        ).await?;
+        if output.is_empty() {
+            return Ok(output);
+        }
+        let id = output.split('|').next().unwrap_or_default();
+        if step.is_empty()
+            || id.len() != 64
+            || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || output != format!("{id}|/{name}|{}|{step}", self.layout.run_id)
+        {
+            return Err(ExecutorError::ContainerOwnershipMismatch { name: name.into() });
+        }
+        Ok(id.to_owned())
+    }
+
+    async fn list_container(
+        &self,
+        filter: &str,
+        format: &str,
+        name: &str,
+        log: Option<crate::process::ProcessLogContext>,
+    ) -> Result<String, ExecutorError> {
         let output = self
             .docker_control(
                 &[
@@ -1356,7 +1387,7 @@ impl<'a> DockerExecutor<'a> {
                     "--filter",
                     filter,
                     "--format",
-                    "{{.ID}}",
+                    format,
                 ],
                 log,
             )
