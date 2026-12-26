@@ -243,7 +243,10 @@ pub(crate) fn reconcile_allure(
     report_url: Option<&str>,
 ) -> Result<(), AppError> {
     use crate::cli::ReconciliationOutcome::{Applied, Unknown};
-    if AllureMutation::parse(phase).is_none() {
+    if matches!(
+        AllureMutation::parse(phase),
+        None | Some(AllureMutation::DeleteProject)
+    ) {
         return Err(AppError::Config(
             "invalid Allure publication phase".to_owned(),
         ));

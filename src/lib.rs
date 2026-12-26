@@ -248,6 +248,15 @@ async fn run_cli_inner(
             },
         );
     }
+    if let Command::AllureProjectJournal { project, action } = &cli.command {
+        let result = integrations::allure::project_journal(&policy, project, action, &cancellation)
+            .await
+            .map_err(cleanup_recovery::unavailable)?;
+        if let Some(result) = result {
+            emit_plan_json(&result)?;
+        }
+        return Ok(AppExitCode::Success);
+    }
     if let Command::ReconcileAllure {
         run_id,
         operation,
@@ -347,6 +356,7 @@ async fn run_cli_inner(
         | Command::Run { profile, .. } => profile.clone(),
         Command::AllureCheck
         | Command::ReconcileAllure { .. }
+        | Command::AllureProjectJournal { .. }
         | Command::Continue { .. }
         | Command::Cleanup { .. }
         | Command::Clean { .. } => {
@@ -409,6 +419,7 @@ async fn run_cli_inner(
             .or_else(|| raw.default_pipeline().map(str::to_owned)),
         Command::AllureCheck
         | Command::ReconcileAllure { .. }
+        | Command::AllureProjectJournal { .. }
         | Command::Continue { .. }
         | Command::Cleanup { .. }
         | Command::Clean { .. } => {
@@ -639,6 +650,7 @@ async fn run_cli_inner(
         }
         Command::AllureCheck
         | Command::ReconcileAllure { .. }
+        | Command::AllureProjectJournal { .. }
         | Command::Continue { .. }
         | Command::Cleanup { .. }
         | Command::Clean { .. } => {

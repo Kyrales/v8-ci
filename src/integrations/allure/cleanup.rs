@@ -183,12 +183,17 @@ impl AllurePublisher {
                 continue;
             }
             let path = format!("allure-docker-service/projects/{}", urlencoding(id));
-            let removed = async {
+            let removal = async {
                 let mut journal = self.open_project_journal(&lease, id)?;
                 let owner = uuid::Uuid::new_v4();
                 let operation = uuid::Uuid::new_v4();
                 if let Some(journal) = &mut journal {
-                    journal.begin(owner, operation)?;
+                    journal.begin(
+                        owner,
+                        operation,
+                        super::recovery::AllureMutation::DeleteProject,
+                        false,
+                    )?;
                 }
                 let (status, _) = self
                     .client
@@ -206,17 +211,26 @@ impl AllurePublisher {
                 }
                 Ok::<_, IntegrationError>(status.is_success())
             }
-            .await
-            .unwrap_or(false);
+            .await;
             drop(lease);
-            if removed {
-                summary.deleted += 1;
-                self.cleanup_message(format!("Проект Allure {id} удалён."))
+            match removal {
+                Ok(true) => {
+                    summary.deleted += 1;
+                    self.cleanup_message(format!("Проект Allure {id} удалён."))
+                        .await;
+                }
+                Ok(false) => {
+                    summary.errors += 1;
+                    self.cleanup_message(format!("Allure не подтвердил удаление проекта {id}."))
+                        .await;
+                }
+                Err(error) => {
+                    summary.errors += 1;
+                    self.cleanup_message(format!(
+                        "Удаление проекта Allure {id} не завершено. {error}"
+                    ))
                     .await;
-            } else {
-                summary.errors += 1;
-                self.cleanup_message(format!("Allure не подтвердил удаление проекта {id}."))
-                    .await;
+                }
             }
         }
     }

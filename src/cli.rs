@@ -220,6 +220,21 @@ pub enum ReconciliationOutcome {
     Unknown,
 }
 
+#[derive(Subcommand)]
+pub enum AllureProjectJournalCommand {
+    List,
+    Resolve {
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        operation: uuid::Uuid,
+        #[arg(long)]
+        phase: String,
+        #[arg(long)]
+        outcome: ReconciliationOutcome,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub enum SegmentBoundary {
     Through(String),
@@ -352,6 +367,13 @@ pub enum Command {
         context: Option<PathBuf>,
         #[arg(long)]
         ci_context: Option<CiContextSource>,
+    },
+    /// Inspect or reconcile unresolved mutations of a configured Allure project.
+    AllureProjectJournal {
+        #[arg(long)]
+        project: String,
+        #[command(subcommand)]
+        action: AllureProjectJournalCommand,
     },
     Cleanup {
         #[command(flatten)]

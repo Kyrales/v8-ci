@@ -65,17 +65,19 @@ struct MutationLog<'a, 'observer> {
     owner: Uuid,
     journal: Option<ProjectJournal<'a>>,
     observer: Option<&'a mut ReportObserver<'observer>>,
+    budget: recovery::ScanBudget,
 }
 
 impl MutationLog<'_, '_> {
     fn begin(&mut self, phase: AllureMutation) -> Result<Uuid, IntegrationError> {
+        self.budget.check()?;
         let operation = Uuid::new_v4();
         if let Some(observer) = &mut self.observer {
             observer(ReportProgress::Sending(operation, phase))?;
         }
         self.journal
             .as_mut()
-            .map(|journal| journal.begin(self.owner, operation))
+            .map(|journal| journal.begin(self.owner, operation, phase, self.observer.is_some()))
             .transpose()?;
         Ok(operation)
     }
@@ -264,6 +266,7 @@ impl AllurePublisher {
         let lease = self.acquire_project_lock(&cancellation, deadline).await?;
         let mut log = MutationLog {
             owner, journal: self.open_project_journal(&lease, &self.project_id)?, observer,
+            budget: recovery::ScanBudget::new(&cancellation, deadline),
         };
         if let Some(journal) = &mut log.journal {
             if let Some((operation, applied, previous)) =
@@ -271,9 +274,7 @@ impl AllurePublisher {
             {
                 journal.reconcile(owner, operation, applied, previous)?;
             }
-            if recovery_upload.is_some() {
-                journal.require_idle()?;
-            }
+            journal.require_idle()?;
             if saved.is_some_and(|saved| journal.revision() != saved.revision) {
                 return Err(IntegrationError::Allure("Allure project ownership cannot be verified"));
             }
@@ -293,7 +294,12 @@ impl AllurePublisher {
         if recovery_upload.is_some()
             && let Some(source) = source
         {
-            let results = recovery::read_results(&source.projects_root, &self.project_id)?;
+            let root = source.projects_root.clone();
+            let project = self.project_id.clone();
+            let results = recovery::scan(&cancellation, deadline, move |budget| {
+                recovery::read_results(&root, &project, budget)
+            })
+            .await?;
             if results.is_some() != exists
                 || saved.zip(saved_plan).is_some_and(|(saved, plan)| !saved.matches_results(plan, results.clone()))
             {
@@ -356,17 +362,27 @@ impl AllurePublisher {
         let mut recovery_batches = None;
         let mut upload_plan = None;
         if let Some(observer) = &mut log.observer {
-            let bytes = properties.as_ref().expect("recovery always has properties");
+            let bytes = properties
+                .as_ref()
+                .expect("recovery always has properties")
+                .clone();
             let baseline = saved_plan.map_or(observed, |saved| saved.baseline.clone());
-            let (plan, batches) = recovery::prepare_upload(
-                &request.results_root,
-                &files,
-                bytes,
-                scope,
-                owner,
-                source.is_some(),
-                baseline,
-            )?;
+            let root = request.results_root.clone();
+            let upload_files = files.clone();
+            let guarded = source.is_some();
+            let (plan, batches) = recovery::scan(&cancellation, deadline, move |budget| {
+                recovery::prepare_upload(
+                    &root,
+                    &upload_files,
+                    &bytes,
+                    scope,
+                    owner,
+                    guarded,
+                    baseline,
+                    budget,
+                )
+            })
+            .await?;
             if let Some(saved) = saved_plan {
                 if saved != &plan {
                     return Err(IntegrationError::Allure(
@@ -394,7 +410,14 @@ impl AllurePublisher {
                 .await?;
             if let Some(checkpoint) = &mut checkpoint {
                 checkpoint.created = true;
-                session.verify_results(checkpoint, upload_plan.as_ref().expect("recovery has a plan"))?;
+                session
+                    .verify_results(
+                        checkpoint,
+                        upload_plan.as_ref().expect("recovery has a plan"),
+                        &cancellation,
+                        deadline,
+                    )
+                    .await?;
             }
         }
         if !checkpoint
@@ -418,7 +441,14 @@ impl AllurePublisher {
             session.verify_mutation_reply(status, &body, phase)?;
             if let Some(checkpoint) = &mut checkpoint {
                 checkpoint.cleaned = true;
-                session.verify_results(checkpoint, upload_plan.as_ref().expect("recovery has a plan"))?;
+                session
+                    .verify_results(
+                        checkpoint,
+                        upload_plan.as_ref().expect("recovery has a plan"),
+                        &cancellation,
+                        deadline,
+                    )
+                    .await?;
             }
             log.finish(operation, ReportProgress::Confirmed(operation, phase))?;
         }
@@ -453,7 +483,14 @@ impl AllurePublisher {
                     )
                     .await?;
                 checkpoint.batches = index + 1;
-                session.verify_results(checkpoint, upload_plan.as_ref().expect("recovery has a plan"))?;
+                session
+                    .verify_results(
+                        checkpoint,
+                        upload_plan.as_ref().expect("recovery has a plan"),
+                        &cancellation,
+                        deadline,
+                    )
+                    .await?;
                 log.finish(operation, ReportProgress::Confirmed(operation, phase))?;
             }
         } else {
@@ -677,6 +714,11 @@ impl AllurePublisher {
         let Some(source) = &self.recovery_source else {
             return Ok(None);
         };
+        if !provenance::valid_project_id(project) {
+            return Err(IntegrationError::Allure(
+                "invalid Allure project ID for the shared journal",
+            ));
+        }
         if self.lock_mode != LockMode::Shared
             || self.lock_root.canonicalize()? != source.lock_root.canonicalize()?
         {
@@ -743,9 +785,20 @@ impl AllurePublisher {
         Ok(())
     }
 
-    fn verify_results(&self, checkpoint: &PublicationCheckpoint, plan: &PublicationPlan) -> Result<(), IntegrationError> {
+    async fn verify_results(
+        &self,
+        checkpoint: &PublicationCheckpoint,
+        plan: &PublicationPlan,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<(), IntegrationError> {
         if let Some(source) = &self.recovery_source {
-            let results = recovery::read_results(&source.projects_root, &self.project_id)?;
+            let root = source.projects_root.clone();
+            let project = self.project_id.clone();
+            let results = recovery::scan(cancellation, deadline, move |budget| {
+                recovery::read_results(&root, &project, budget)
+            })
+            .await?;
             if !checkpoint.matches_results(plan, results) {
                 return Err(IntegrationError::Allure(
                     "Allure project results do not match the confirmed operation",
@@ -800,6 +853,7 @@ impl AllurePublisher {
             AllureMutation::CleanResults => "Results successfully cleaned",
             AllureMutation::SendBatch(_) => "Results successfully sent",
             AllureMutation::GenerateReport => "Report successfully generated",
+            AllureMutation::DeleteProject => "Project successfully deleted",
         };
         if status != reqwest::StatusCode::OK
             || message != Some(format!("{expected} for project_id '{}'", self.project_id).as_str())
@@ -935,6 +989,56 @@ impl AllurePublisher {
             return Err(auth::status_error(status, self.auth.is_some()));
         }
         Ok(body)
+    }
+}
+
+pub(crate) async fn project_journal(
+    policy: &HostPolicy,
+    project: &str,
+    action: &crate::cli::AllureProjectJournalCommand,
+    cancellation: &CancellationToken,
+) -> Result<Option<serde_json::Value>, IntegrationError> {
+    use crate::cli::AllureProjectJournalCommand;
+    let source = policy
+        .allure_recovery
+        .as_ref()
+        .ok_or(IntegrationError::Allure(
+            "configure allure_recovery in the host policy",
+        ))?;
+    if !provenance::valid_project_id(project) {
+        return Err(IntegrationError::Allure(
+            "invalid Allure project ID for the shared journal",
+        ));
+    }
+    let timeout = Duration::from_secs(30);
+    let publisher = AllurePublisher::new(
+        source.service_url.clone(),
+        project.to_owned(),
+        source.lock_root.clone(),
+        timeout,
+        timeout,
+    )?
+    .with_recovery_source(policy);
+    let lease = publisher
+        .acquire_project_lock(cancellation, Instant::now() + timeout)
+        .await?;
+    let mut journal = publisher
+        .open_project_journal(&lease, project)?
+        .expect("publisher was configured with this recovery source");
+    match action {
+        AllureProjectJournalCommand::List => Ok(Some(journal.pending_requests())),
+        AllureProjectJournalCommand::Resolve {
+            owner,
+            operation,
+            phase,
+            outcome,
+        } => {
+            let phase = AllureMutation::parse(phase).ok_or(IntegrationError::Allure(
+                "invalid Allure project operation phase",
+            ))?;
+            journal.reconcile_project(*owner, *operation, phase, *outcome)?;
+            Ok(None)
+        }
     }
 }
 
@@ -1080,6 +1184,10 @@ mod tests {
             owner,
             journal: Some(ProjectJournal::open(&lease, "scope".into()).unwrap()),
             observer: Some(&mut observer),
+            budget: recovery::ScanBudget::new(
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(30),
+            ),
         };
         let phase = batch_phase(0);
         let denied = log.begin(phase).unwrap();

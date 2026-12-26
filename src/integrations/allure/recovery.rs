@@ -5,14 +5,59 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+use crate::cli::ReconciliationOutcome;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 const BATCH_SIZE: usize = 100;
 const MAX_SNAPSHOT_FILES: usize = 32_768;
 const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub(super) struct ScanBudget {
+    cancellation: CancellationToken,
+    deadline: Instant,
+}
+
+impl ScanBudget {
+    pub(super) fn new(cancellation: &CancellationToken, deadline: Instant) -> Self {
+        Self {
+            cancellation: cancellation.clone(),
+            deadline,
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), IntegrationError> {
+        if self.cancellation.is_cancelled() {
+            return Err(IntegrationError::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(IntegrationError::Deadline);
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn scan<T: Send + 'static>(
+    cancellation: &CancellationToken,
+    deadline: Instant,
+    work: impl FnOnce(&ScanBudget) -> Result<T, IntegrationError> + Send + 'static,
+) -> Result<T, IntegrationError> {
+    let budget = ScanBudget::new(cancellation, deadline);
+    // Keep awaiting the worker so the caller retains the project lease until
+    // an outstanding filesystem operation returns.
+    tokio::task::spawn_blocking(move || {
+        budget.check()?;
+        let result = work(&budget)?;
+        budget.check()?;
+        Ok(result)
+    })
+    .await
+    .map_err(|_| IntegrationError::Allure("Allure file verification worker failed"))?
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AllureMutation {
@@ -20,6 +65,7 @@ pub(crate) enum AllureMutation {
     CleanResults,
     SendBatch(NonZeroUsize),
     GenerateReport,
+    DeleteProject,
 }
 
 impl AllureMutation {
@@ -29,6 +75,7 @@ impl AllureMutation {
             Self::CleanResults => "clean-results".to_owned(),
             Self::SendBatch(index) => format!("send-results/{index}"),
             Self::GenerateReport => "generate-report".to_owned(),
+            Self::DeleteProject => "delete-project".to_owned(),
         }
     }
 
@@ -37,6 +84,7 @@ impl AllureMutation {
             "create-project" => Some(Self::CreateProject),
             "clean-results" => Some(Self::CleanResults),
             "generate-report" => Some(Self::GenerateReport),
+            "delete-project" => Some(Self::DeleteProject),
             _ => phase
                 .strip_prefix("send-results/")?
                 .parse()
@@ -60,10 +108,27 @@ impl ResultFingerprint {
         }
     }
 
-    fn file(path: &Path) -> io::Result<Self> {
+    fn file(path: &Path, budget: &ScanBudget, max_size: u64) -> Result<Self, IntegrationError> {
+        budget.check()?;
         let mut file = File::open(path)?;
         let mut sha256 = Sha256::new();
-        let size = io::copy(&mut file, &mut sha256)?;
+        let mut size = 0;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            budget.check()?;
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            size += count as u64;
+            if size > max_size {
+                return Err(IntegrationError::Allure(
+                    "Allure results inventory exceeds the verification limit",
+                ));
+            }
+            sha256.update(&buffer[..count]);
+        }
+        budget.check()?;
         Ok(Self {
             size,
             sha256: format!("{:x}", sha256.finalize()),
@@ -122,7 +187,37 @@ pub(crate) struct ProjectRevision {
 #[derive(Default, Serialize, Deserialize)]
 struct ProjectMutations {
     last_applied: Option<ProjectRevision>,
-    pending: BTreeMap<Uuid, Uuid>,
+    pending: BTreeMap<Uuid, PendingMutation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum PendingMutation {
+    Typed {
+        owner: Uuid,
+        phase: String,
+        managed: bool,
+    },
+    Legacy(Uuid),
+}
+
+impl PendingMutation {
+    fn belongs_to_managed_run(&self, owner: Uuid) -> bool {
+        match self {
+            Self::Typed {
+                owner: saved,
+                managed,
+                ..
+            } => *managed && *saved == owner,
+            Self::Legacy(saved) => *saved == owner,
+        }
+    }
+
+    fn owner(&self) -> Uuid {
+        match self {
+            Self::Typed { owner, .. } | Self::Legacy(owner) => *owner,
+        }
+    }
 }
 
 pub(super) struct ProjectJournal<'a> {
@@ -154,12 +249,26 @@ impl<'a> ProjectJournal<'a> {
             .and_then(|state| state.last_applied)
     }
 
-    pub(super) fn begin(&mut self, owner: Uuid, operation: Uuid) -> Result<(), IntegrationError> {
+    pub(super) fn begin(
+        &mut self,
+        owner: Uuid,
+        operation: Uuid,
+        phase: AllureMutation,
+        managed: bool,
+    ) -> Result<(), IntegrationError> {
+        self.require_idle()?;
         self.mutations
             .entry(self.scope.clone())
             .or_default()
             .pending
-            .insert(operation, owner);
+            .insert(
+                operation,
+                PendingMutation::Typed {
+                    owner,
+                    phase: phase.phase(),
+                    managed,
+                },
+            );
         self.persist()
     }
 
@@ -185,7 +294,12 @@ impl<'a> ProjectJournal<'a> {
         let state = self
             .mutations
             .get_mut(&self.scope)
-            .filter(|state| state.pending.get(&operation) == Some(&owner))
+            .filter(|state| {
+                state
+                    .pending
+                    .get(&operation)
+                    .is_some_and(|request| request.owner() == owner)
+            })
             .ok_or(IntegrationError::Allure(
                 "Allure project mutation no longer matches the saved request",
             ))?;
@@ -206,7 +320,8 @@ impl<'a> ProjectJournal<'a> {
         if self
             .mutations
             .get(&self.scope)
-            .is_some_and(|state| state.pending.get(&operation) == Some(&owner))
+            .and_then(|state| state.pending.get(&operation))
+            .is_some_and(|request| request.belongs_to_managed_run(owner))
         {
             // A reconciled request from an older publication cannot restore
             // ownership superseded by a newer publication.
@@ -234,12 +349,58 @@ impl<'a> ProjectJournal<'a> {
         if self
             .mutations
             .get(&self.scope)
-            .is_some_and(|state| state.pending.get(&operation) == Some(&owner))
+            .and_then(|state| state.pending.get(&operation))
+            .is_some_and(|request| request.belongs_to_managed_run(owner))
         {
             // The operator confirmed a saved report. Preserve a newer writer's revision.
             return self.finish(owner, operation, self.revision() == previous);
         }
         Ok(())
+    }
+
+    pub(super) fn pending_requests(&self) -> serde_json::Value {
+        self.mutations
+            .get(&self.scope)
+            .into_iter()
+            .flat_map(|state| &state.pending)
+            .map(|(operation, request)| match request {
+                PendingMutation::Typed {
+                    owner,
+                    phase,
+                    managed,
+                } => serde_json::json!({"operation": operation, "owner": owner, "phase": phase,
+                        "kind": if *managed { "managed-run" } else { "project" }}),
+                PendingMutation::Legacy(_) => {
+                    serde_json::json!({"operation": operation, "kind": "legacy"})
+                }
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    pub(super) fn reconcile_project(
+        &mut self,
+        owner: Uuid,
+        operation: Uuid,
+        phase: AllureMutation,
+        outcome: ReconciliationOutcome,
+    ) -> Result<(), IntegrationError> {
+        let request = self
+            .mutations
+            .get(&self.scope)
+            .and_then(|state| state.pending.get(&operation));
+        if !matches!(request, Some(PendingMutation::Typed { owner: saved, phase: saved_phase, managed: false })
+            if *saved == owner && *saved_phase == phase.phase())
+        {
+            return Err(IntegrationError::Allure(
+                "no matching unresolved Allure project operation",
+            ));
+        }
+        match outcome {
+            ReconciliationOutcome::Unknown => Ok(()),
+            ReconciliationOutcome::NoEffect => self.finish(owner, operation, false),
+            ReconciliationOutcome::Applied => self.finish(owner, operation, true),
+        }
     }
 
     fn persist(&self) -> Result<(), IntegrationError> {
@@ -346,6 +507,7 @@ pub(super) fn prepare_upload(
     owner: Uuid,
     guarded: bool,
     baseline: Option<ProjectResults>,
+    budget: &ScanBudget,
 ) -> Result<(PublicationPlan, Vec<Vec<UploadFile>>), IntegrationError> {
     let root = root.canonicalize()?;
     let mut entries = Vec::new();
@@ -353,6 +515,7 @@ pub(super) fn prepare_upload(
     let mut names = BTreeSet::new();
     let properties_path = provenance::properties_name();
     for path in files.iter().filter(|path| !provenance::is_properties(path)) {
+        budget.check()?;
         let relative = path
             .strip_prefix(&root)
             .map_err(|_| IntegrationError::UnsafeResult(path.clone()))?;
@@ -371,7 +534,7 @@ pub(super) fn prepare_upload(
         if !names.insert(name.to_ascii_lowercase()) {
             return Err(IntegrationError::DuplicateResult(name));
         }
-        let fingerprint = ResultFingerprint::file(path)?;
+        let fingerprint = ResultFingerprint::file(path, budget, MAX_SNAPSHOT_BYTES)?;
         upload.push(UploadFile {
             name: name.clone(),
             size: fingerprint.size,
@@ -422,6 +585,7 @@ fn stable_server_name(name: &str) -> bool {
 pub(super) fn read_results(
     root: &Path,
     project: &str,
+    budget: &ScanBudget,
 ) -> Result<Option<ProjectResults>, IntegrationError> {
     if !provenance::valid_project_id(project) || project == "default" {
         return Err(IntegrationError::Allure(
@@ -443,7 +607,9 @@ pub(super) fn read_results(
     let mut bytes = 0;
     let mut pending = vec![results.clone()];
     while let Some(directory) = pending.pop() {
+        budget.check()?;
         for entry in fs::read_dir(&directory)? {
+            budget.check()?;
             let entry = entry?;
             let path = entry.path();
             reject_reparse_chain(root, &path)?;
@@ -460,8 +626,7 @@ pub(super) fn read_results(
                 .join("/");
             let metadata = fs::symlink_metadata(&path)?;
             entries += 1;
-            bytes += metadata.len().min(MAX_SNAPSHOT_BYTES + 1);
-            if entries > MAX_SNAPSHOT_FILES || bytes > MAX_SNAPSHOT_BYTES {
+            if entries > MAX_SNAPSHOT_FILES {
                 return Err(IntegrationError::Allure(
                     "Allure results inventory exceeds the verification limit",
                 ));
@@ -469,12 +634,15 @@ pub(super) fn read_results(
             if metadata.is_dir() && (key == "history" || key.starts_with("history/")) {
                 snapshot.history.insert(key, None);
                 pending.push(path);
-            } else if metadata.is_file() && directory == results {
-                snapshot.files.insert(name, ResultFingerprint::file(&path)?);
             } else if metadata.is_file() {
-                snapshot
-                    .history
-                    .insert(key, Some(ResultFingerprint::file(&path)?));
+                let fingerprint =
+                    ResultFingerprint::file(&path, budget, MAX_SNAPSHOT_BYTES - bytes)?;
+                bytes += fingerprint.size;
+                if directory == results {
+                    snapshot.files.insert(name, fingerprint);
+                } else {
+                    snapshot.history.insert(key, Some(fingerprint));
+                }
             } else {
                 return Err(IntegrationError::Allure(
                     "unexpected object in Allure results",
@@ -482,6 +650,7 @@ pub(super) fn read_results(
             }
         }
     }
+    budget.check()?;
     Ok(Some(snapshot))
 }
 
@@ -490,6 +659,29 @@ mod tests {
     use super::*;
     use crate::infobase::lock::{DatabaseLockKey, LockOwner, acquire};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn filesystem_scan_observes_cancellation_and_deadline() {
+        let cancellation = CancellationToken::new();
+        let past = Instant::now();
+        assert!(matches!(
+            scan(&cancellation, past, |_| panic!("expired scan started")).await as Result<(), _>,
+            Err(IntegrationError::Deadline)
+        ));
+        let cancel_during_work = cancellation.clone();
+        assert!(matches!(
+            scan(
+                &cancellation,
+                Instant::now() + Duration::from_secs(30),
+                move |budget| {
+                    cancel_during_work.cancel();
+                    budget.check()
+                }
+            )
+            .await,
+            Err(IntegrationError::Cancelled)
+        ));
+    }
 
     #[test]
     fn recovery_publication_plan_caps_batches_and_verifies_bytes() {
@@ -504,6 +696,10 @@ mod tests {
             .collect::<Vec<_>>();
         let files = super::super::collect_result_files(&staged, &candidates).unwrap();
         let owner = Uuid::new_v4();
+        let budget = ScanBudget::new(
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(30),
+        );
         let prepare = |files: &[PathBuf]| {
             prepare_upload(
                 &staged,
@@ -513,6 +709,7 @@ mod tests {
                 owner,
                 true,
                 Some(ProjectResults::default()),
+                &budget,
             )
         };
         let (plan, batches) = prepare(&files).unwrap();
@@ -535,7 +732,11 @@ mod tests {
         let results = directory.path().join("ci-test/results");
         fs::create_dir_all(results.join("history")).unwrap();
         fs::write(results.join("history/history.json"), b"previous history").unwrap();
-        let baseline = read_results(directory.path(), "ci-test").unwrap();
+        let budget = ScanBudget::new(
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(30),
+        );
+        let baseline = read_results(directory.path(), "ci-test", &budget).unwrap();
         let plan = PublicationPlan {
             scope: "scope".into(),
             owner: Uuid::new_v4(),
@@ -555,25 +756,29 @@ mod tests {
             touched: true,
             revision: None,
         };
-        assert!(
-            !checkpoint.matches_results(&plan, read_results(directory.path(), "ci-test").unwrap())
-        );
+        assert!(!checkpoint.matches_results(
+            &plan,
+            read_results(directory.path(), "ci-test", &budget).unwrap()
+        ));
         fs::write(results.join("test.json"), b"valid").unwrap();
-        assert!(
-            checkpoint.matches_results(&plan, read_results(directory.path(), "ci-test").unwrap())
-        );
+        assert!(checkpoint.matches_results(
+            &plan,
+            read_results(directory.path(), "ci-test", &budget).unwrap()
+        ));
         fs::write(results.join("test.json"), b"other").unwrap();
-        assert!(
-            !checkpoint.matches_results(&plan, read_results(directory.path(), "ci-test").unwrap())
-        );
+        assert!(!checkpoint.matches_results(
+            &plan,
+            read_results(directory.path(), "ci-test", &budget).unwrap()
+        ));
         fs::write(results.join("test.json"), b"valid").unwrap();
         fs::write(results.join("foreign.json"), b"x").unwrap();
-        assert!(
-            !checkpoint.matches_results(&plan, read_results(directory.path(), "ci-test").unwrap())
-        );
+        assert!(!checkpoint.matches_results(
+            &plan,
+            read_results(directory.path(), "ci-test", &budget).unwrap()
+        ));
         fs::create_dir(results.join("unexpected")).unwrap();
-        assert!(read_results(directory.path(), "ci-test").is_err());
-        assert!(read_results(directory.path(), "..").is_err());
+        assert!(read_results(directory.path(), "ci-test", &budget).is_err());
+        assert!(read_results(directory.path(), "..", &budget).is_err());
         assert!(!checkpoint.confirm(AllureMutation::SendBatch(NonZeroUsize::new(2).unwrap())));
 
         let key = DatabaseLockKey::new("allure", "ci-test").unwrap();
@@ -586,11 +791,21 @@ mod tests {
         let own = checkpoint.plan.owner;
         let foreign = Uuid::new_v4();
         let operation = Uuid::new_v4();
+        let phase = AllureMutation::CleanResults;
+        let delete = AllureMutation::DeleteProject;
         assert!(journal.revision().is_none());
         journal.reconcile(own, operation, false, None).unwrap();
-        journal.begin(own, operation).unwrap();
-        assert!(journal.require_idle().is_err());
-        assert!(journal.finish(foreign, operation, false).is_err());
+        journal.begin(own, operation, phase, true).unwrap();
+        assert!(
+            journal
+                .begin(foreign, Uuid::new_v4(), delete, false)
+                .is_err()
+        );
+        assert!(
+            journal
+                .reconcile_project(own, operation, phase, ReconciliationOutcome::Applied)
+                .is_err()
+        );
         drop(lease);
         let lease = acquire(directory.path(), &key, &owner, Duration::from_secs(1)).unwrap();
         let mut journal = ProjectJournal::open(&lease, "scope".into()).unwrap();
@@ -599,28 +814,47 @@ mod tests {
         let owned_revision = journal.revision();
         assert_eq!(owned_revision.unwrap().owner, own);
         let denied = Uuid::new_v4();
-        journal.begin(foreign, denied).unwrap();
-        journal.finish(foreign, denied, false).unwrap();
-        assert_eq!(journal.revision(), owned_revision);
-        let ambiguous = Uuid::new_v4();
-        journal.begin(foreign, ambiguous).unwrap();
-        journal.begin(own, operation).unwrap();
-        journal.finish(own, operation, true).unwrap();
+        journal.begin(foreign, denied, phase, false).unwrap();
+        assert!(journal.begin(own, Uuid::new_v4(), phase, true).is_err());
+        assert!(journal.begin(own, Uuid::new_v4(), phase, false).is_err());
+        assert_eq!(journal.pending_requests()[0]["kind"], "project");
+        assert!(
+            journal
+                .reconcile_project(foreign, denied, delete, ReconciliationOutcome::NoEffect)
+                .is_err()
+        );
+        assert!(
+            journal
+                .reconcile_project(own, denied, phase, ReconciliationOutcome::NoEffect)
+                .is_err()
+        );
+        journal
+            .reconcile_project(foreign, denied, phase, ReconciliationOutcome::Unknown)
+            .unwrap();
         assert!(journal.require_idle().is_err());
-        journal.finish(foreign, ambiguous, true).unwrap();
-        assert_ne!(journal.revision(), owned_revision);
-        let previous = journal.revision();
-        let interrupted = Uuid::new_v4();
-        let replacement = Uuid::new_v4();
-        journal.begin(own, interrupted).unwrap();
-        journal.begin(foreign, replacement).unwrap();
-        journal.finish(foreign, replacement, true).unwrap();
-        journal.reconcile(own, interrupted, true, previous).unwrap();
+        journal
+            .reconcile_project(foreign, denied, phase, ReconciliationOutcome::NoEffect)
+            .unwrap();
+        assert_eq!(journal.revision(), owned_revision);
+        let deleted = Uuid::new_v4();
+        journal.begin(foreign, deleted, delete, false).unwrap();
+        journal
+            .reconcile_project(foreign, deleted, delete, ReconciliationOutcome::Applied)
+            .unwrap();
         assert!(journal.require_idle().is_ok());
-        assert_eq!(journal.revision().unwrap().operation, replacement);
+        assert_eq!(journal.revision().unwrap().operation, deleted);
         assert!(
             journal
                 .reconcile(own, operation, false, owned_revision)
+                .is_err()
+        );
+        let legacy = serde_json::json!({"scope":{"last_applied":null,"pending":{deleted.to_string():foreign}}});
+        lease.mark_dirty(&legacy.to_string()).unwrap();
+        let mut journal = ProjectJournal::open(&lease, "scope".into()).unwrap();
+        assert_eq!(journal.pending_requests()[0]["kind"], "legacy");
+        assert!(
+            journal
+                .reconcile_project(foreign, deleted, delete, ReconciliationOutcome::Applied)
                 .is_err()
         );
         lease.clear_dirty().unwrap();

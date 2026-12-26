@@ -10,6 +10,7 @@ fn exposes_public_commands() {
         "cleanup",
         "clean",
         "reconcile-allure",
+        "allure-project-journal",
     ] {
         Command::cargo_bin("v8-ci")
             .unwrap()
@@ -18,6 +19,89 @@ fn exposes_public_commands() {
             .assert()
             .success();
     }
+}
+
+#[test]
+fn operator_reconciles_only_the_exact_allure_project_request() {
+    use std::{fs, time::Duration};
+    use uuid::Uuid;
+    use v8_ci::infobase::lock::{DatabaseLockKey, LockOwner, acquire};
+
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o2770)).unwrap();
+    }
+    let policy = temp.path().join("policy.yaml");
+    let root = temp.path().to_string_lossy().replace('\\', "/");
+    let endpoint = "http://127.0.0.1:9/";
+    fs::write(&policy, format!("allure_recovery:\n  service_url: '{endpoint}'\n  projects_root: '{root}'\n  lock_root: '{root}'\n")).unwrap();
+    let key = DatabaseLockKey::new("allure", "ci-project").unwrap();
+    let owner = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let lease = acquire(
+        temp.path(),
+        &key,
+        &LockOwner {
+            run_id: "test".into(),
+            host: "test".into(),
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    use sha2::{Digest, Sha256};
+    let scope = format!("{:x}", Sha256::digest(format!("{endpoint}\nci-project")));
+    let entry = serde_json::json!({scope: {"last_applied":null,"pending":{
+        operation.to_string(): {"owner": owner, "phase":"delete-project","managed":false}
+    }}});
+    lease.mark_dirty(&entry.to_string()).unwrap();
+    drop(lease);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["lock", "owner.json", "dirty"] {
+            fs::set_permissions(
+                temp.path().join(format!("{}.{suffix}", key.file_name())),
+                fs::Permissions::from_mode(0o660),
+            )
+            .unwrap();
+        }
+    }
+    let command = || {
+        let mut command = Command::cargo_bin("v8-ci").unwrap();
+        command.arg("--policy").arg(&policy).args([
+            "allure-project-journal",
+            "--project",
+            "ci-project",
+        ]);
+        command
+    };
+    let list = || {
+        let output = command().arg("list").assert().success();
+        serde_json::from_slice::<serde_json::Value>(&output.get_output().stdout).unwrap()
+    };
+    let resolve = |phase: &str, outcome: &str| {
+        command()
+            .args([
+                "resolve",
+                "--owner",
+                &owner.to_string(),
+                "--operation",
+                &operation.to_string(),
+                "--phase",
+                phase,
+                "--outcome",
+                outcome,
+            ])
+            .assert()
+    };
+    assert_eq!(list()[0]["operation"], operation.to_string());
+    resolve("clean-results", "applied").failure();
+    resolve("delete-project", "unknown").success();
+    assert_eq!(list()[0]["kind"], "project");
+    resolve("delete-project", "applied").success();
+    assert_eq!(list(), serde_json::json!([]));
 }
 
 #[test]
