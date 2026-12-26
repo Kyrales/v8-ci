@@ -1593,6 +1593,7 @@ async fn continue_pipeline(
     }
     let graph_recovery = store.graph_recovery().is_some();
     let recovering_cleanup = graph_recovery
+        && handoff_out.is_none()
         && plan
             .node(&target)
             .and_then(|node| node.payload().built_in_kind())

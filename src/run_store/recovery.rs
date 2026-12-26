@@ -420,7 +420,11 @@ impl RunStore {
             return Err(RunStoreError::GraphRecoveryRequired);
         }
         self.record.container_observations.push(observation);
-        self.persist()
+        if let Err(error) = self.persist() {
+            self.record.container_observations.pop();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn confirm_test_container(&mut self, operation: Uuid) -> Result<(), RunStoreError> {
@@ -865,7 +869,7 @@ mod tests {
         let stage = StepId::new("v8.test.va.3");
         store.record.states.insert(stage.as_str().into(), StepState::Running);
         let operation = Uuid::new_v4();
-        store.observe_test_container(ContainerObservation {
+        let observation = ContainerObservation {
             stage: stage.clone(),
             attempt: 1,
             operation,
@@ -875,9 +879,17 @@ mod tests {
             step_label: String::new(),
             confirmed: false,
             confirmation_write_failed: false,
-        }).unwrap();
+        };
         let record = store.root().join(RUN_FILE);
         let backup = store.root().join("run-backup.json");
+        std::fs::rename(&record, &backup).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        assert!(store.observe_test_container(observation.clone()).is_err());
+        assert!(store.record.container_observations.is_empty());
+        assert!(!store.graph_cleanup_was_interrupted());
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::rename(&backup, &record).unwrap();
+        store.observe_test_container(observation).unwrap();
         std::fs::rename(&record, &backup).unwrap();
         std::fs::create_dir(&record).unwrap();
         assert!(store.confirm_test_container(operation).is_err());

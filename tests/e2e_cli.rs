@@ -187,6 +187,11 @@ fn cli_reexports_first_handoff_after_cleanup_pending() {
 }
 
 #[test]
+fn cli_exports_interrupted_cleanup_segment_without_running_cleanup() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-cleanup-export");
+}
+
+#[test]
 fn cli_partial_report_allows_tests_outside_the_completed_segment() {
     graph_segment_then_report("--through", "v8.test.yaxunit", "cleanup-pending-unstarted");
 }
@@ -365,6 +370,76 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 serde_json::json!(format!("{:x}", Sha256::digest(result)));
         }
         first_state["cumulative_exit"] = "infra".into();
+        if scenario == "cleanup-pending-cleanup-export" {
+            for step in first_state["states"].as_object_mut().unwrap().values_mut() {
+                if step["state"] == "pending" {
+                    *step = serde_json::json!({"state": "succeeded"});
+                }
+            }
+            let root = first_run.parent().unwrap();
+            let path = root.join("generation.json");
+            let mut generation: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let number = generation["generation"].as_u64().unwrap();
+            first_state["handoff_targets"] = serde_json::json!({number.to_string(): "v8.cleanup"});
+            generation["state"] = "executing".into();
+            generation["attempt_id"] = uuid::Uuid::new_v4().to_string().into();
+            generation["lease_deadline_unix_ms"] = 0.into();
+            fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
+            fs::write(&first_run, serde_json::to_vec_pretty(&first_state).unwrap()).unwrap();
+            let output = temp.path().join("exports/cleanup-segment");
+            let export = Command::new(&binary)
+                .args([
+                    "--policy", policy.to_str().unwrap(), "continue",
+                    "--handoff", first.to_str().unwrap(), "--context", context.to_str().unwrap(),
+                    "--through", "v8.cleanup", "--handoff-out", output.to_str().unwrap(),
+                ])
+                .assert()
+                .code(3);
+            let stderr = String::from_utf8_lossy(&export.get_output().stderr);
+            assert!(output.join("handoff.json").exists(), "{stderr}");
+            let package: serde_json::Value =
+                serde_json::from_slice(&fs::read(output.join("handoff.json")).unwrap()).unwrap();
+            let run: serde_json::Value =
+                serde_json::from_slice(&fs::read(&first_run).unwrap()).unwrap();
+            assert_eq!(run["lifecycle"]["phase"], "cleanup-pending");
+            assert!(run["graph_recovery"]["cleanup"].is_null());
+            #[derive(serde::Serialize)]
+            struct Checkpoint<'a> {
+                exit: &'a serde_json::Value,
+                report: &'a serde_json::Value,
+                cleanup: &'a serde_json::Value,
+                #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+                result_sha256: &'a serde_json::Value,
+            }
+            let checkpoint = &run["graph_recovery"];
+            let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&(
+                &package["frontier"],
+                Checkpoint {
+                    exit: &checkpoint["exit"], report: &checkpoint["report"],
+                    cleanup: &checkpoint["cleanup"], result_sha256: &checkpoint["result_sha256"],
+                },
+                serde_json::from_value::<Vec<v8_ci::continuation::HandoffArtifact>>(
+                    package["artifacts"].clone(),
+                ).unwrap(),
+            )).unwrap()));
+            generation["state"] = "handoff-pending".into();
+            generation["pending_export_sha256"] = digest.into();
+            generation["pending_next_nonce"] = package["nonce"].clone();
+            fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
+            let replay = Command::new(&binary)
+                .args([
+                    "--policy", policy.to_str().unwrap(), "continue",
+                    "--handoff", first.to_str().unwrap(), "--context", context.to_str().unwrap(),
+                    "--through", "v8.cleanup", "--handoff-out", output.to_str().unwrap(),
+                ])
+                .assert()
+                .code(3);
+            let generation = GenerationStore::open(root).unwrap().record().unwrap();
+            assert_eq!(generation.generation, number + 1, "{:?}", replay.get_output());
+            assert_eq!(fs::read_to_string(temp.path().join("runner-calls.log")).unwrap(), calls);
+            return;
+        }
         if first_export {
             let run_path = first.join("run.json");
             let mut diagnostic: serde_json::Value =
