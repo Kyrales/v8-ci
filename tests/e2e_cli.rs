@@ -182,6 +182,11 @@ fn cli_cleanup_pending_publishes_partial_report_and_blocks_unverified_cleanup() 
 }
 
 #[test]
+fn cli_partial_report_allows_tests_outside_the_completed_segment() {
+    graph_segment_then_report("--through", "v8.test.yaxunit", "cleanup-pending-unstarted");
+}
+
+#[test]
 fn cli_partial_report_uploads_the_incomplete_marker_to_allure() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-live");
 }
@@ -198,6 +203,7 @@ fn cli_partial_report_can_retry_after_allure_denies_the_first_mutation() {
 
 fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str) {
     let recover = scenario.starts_with("cleanup-pending");
+    let unstarted = scenario == "cleanup-pending-unstarted";
     let ambiguous = scenario == "cleanup-pending-ambiguous";
     let denied = scenario == "cleanup-pending-denied";
     let live = scenario == "cleanup-pending-live" || ambiguous || denied;
@@ -312,7 +318,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         first_state["graph_recovery"] =
             serde_json::json!({"exit": "infra", "report": null, "cleanup": null});
         first_state["cumulative_exit"] = "infra".into();
-        if !live {
+        if !live && !unstarted {
             let path = find_file_option(first_run.parent().unwrap(), "generation.json").unwrap();
             let mut generation: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             let number = generation["generation"].as_u64().unwrap();
@@ -324,6 +330,27 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
         }
         fs::write(&first_run, serde_json::to_vec_pretty(&first_state).unwrap()).unwrap();
+        if unstarted {
+            assert_eq!(first_state["states"]["v8.test.va"]["state"], "pending");
+            for state in ["running", "ready", "pending"] {
+                let mut interrupted = first_state.clone();
+                interrupted["states"]["v8.test.va"] = serde_json::json!({"state": state});
+                if state == "pending" {
+                    interrupted["attempt_history"]["v8.test.va"] = serde_json::json!([
+                        {"attempt": 1, "outcome": "infra-failed", "duration_ms": 1}
+                    ]);
+                }
+                fs::write(&first_run, serde_json::to_vec_pretty(&interrupted).unwrap()).unwrap();
+                let rejected = Command::new(&binary)
+                    .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
+                        "--context", context.to_str().unwrap(), "--through", "report.publish",
+                        "--handoff-out", temp.path().join("exports/interrupted").to_str().unwrap()])
+                    .assert().code(3);
+                assert!(String::from_utf8_lossy(&rejected.get_output().stderr)
+                    .contains("partial report requires a closed test frontier"), "state={state}");
+            }
+            fs::write(&first_run, serde_json::to_vec_pretty(&first_state).unwrap()).unwrap();
+        }
         let cleanup = Command::new(&binary)
             .args([
                 "--policy",
@@ -442,7 +469,9 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 .lines()
                 .filter(|line| line.split_whitespace().any(|token| token == command))
                 .count(),
-            if command == "va" && boundary_option == "--before" {
+            if unstarted && matches!(command, "va" | "syntax") {
+                0
+            } else if command == "va" && boundary_option == "--before" {
                 2
             } else {
                 1
@@ -475,6 +504,10 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         assert_eq!(diagnostic["lifecycle"]["phase"], "cleanup-pending");
         assert!(diagnostic.get("graph_recovery").is_none());
         assert_eq!(diagnostic["states"]["report.publish"]["state"], "pending");
+        if unstarted {
+            assert_eq!(diagnostic["states"]["v8.test.va"]["state"], "pending");
+            return;
+        }
         if !live {
             use sha2::{Digest, Sha256};
             #[derive(serde::Serialize)]

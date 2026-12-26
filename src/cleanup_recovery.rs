@@ -35,7 +35,13 @@ pub(crate) fn validate_target(
             if prefix.nodes.iter().any(|entry| {
                 entry.id() != prefix.target
                     && !matches!(entry.payload(), StepPayload::VaBarrier)
-                    && !states.get(entry.id()).is_some_and(StepState::is_terminal)
+                    && !states.get(entry.id()).is_some_and(|state| {
+                        state.is_terminal()
+                            || (*state == StepState::Pending
+                                && store
+                                    .latest_completed_attempt(entry.id().as_str())
+                                    .is_none())
+                    })
             }) {
                 return Err(unavailable(
                     "partial report requires a closed test frontier",
