@@ -83,6 +83,35 @@ impl HandoffExporter {
         transferable: &[PathBuf],
         redactions: &RedactionSet,
     ) -> Result<HandoffManifestV1, HandoffError> {
+        Self::export_before_publish(
+            policy,
+            source_root,
+            output,
+            identity,
+            generation,
+            nonce,
+            frontier,
+            outcomes,
+            transferable,
+            redactions,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn export_before_publish(
+        policy: &ContinuationPolicy,
+        source_root: &Path,
+        output: &Path,
+        identity: &RunIdentity,
+        generation: u64,
+        nonce: String,
+        frontier: StepId,
+        outcomes: BTreeMap<StepId, StepState>,
+        transferable: &[PathBuf],
+        redactions: &RedactionSet,
+        before_publish: impl FnOnce(&HandoffManifestV1) -> Result<(), HandoffError>,
+    ) -> Result<HandoffManifestV1, HandoffError> {
         policy.validate().map_err(|_| HandoffError::InvalidPolicy)?;
         validate_output(policy, output)?;
         reject_reparse_chain(source_root)?;
@@ -165,6 +194,7 @@ impl HandoffExporter {
             }
             write_new_file(&temporary.join(MANIFEST_FILE), &manifest_bytes)?;
             sync_directory(&temporary)?;
+            before_publish(&manifest)?;
             fs::rename(&temporary, output)?;
             sync_directory(parent)?;
             Ok(manifest)
@@ -203,6 +233,67 @@ fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
         artifacts.retain(|path, _| validate_whitelisted_path(Path::new(path)).is_ok());
     }
     Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_receipt_does_not_publish_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let exports = temp.path().join("exports");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&exports).unwrap();
+    for path in FIXED_FILES {
+        fs::write(source.join(path), b"{}").unwrap();
+    }
+    let policy = ContinuationPolicy {
+        managed_state_roots: BTreeMap::from([("default".into(), source.clone())]),
+        ci_export_roots: vec![exports.clone()],
+        durable_lock_root: temp.path().to_path_buf(),
+        runner_instance_id: "tests".into(),
+        process_lease: std::time::Duration::from_secs(30),
+        max_handoff_bytes: 4096,
+        max_handoff_files: 8,
+        max_handoff_file_bytes: 2048,
+        trusted_tool_roots: vec![temp.path().to_path_buf()],
+    };
+    let identity = RunIdentity {
+        project: crate::ci_context::ProjectIdentity::new("https://example.org", "ci", "tests")
+            .unwrap(),
+        pipeline_id: "test".into(),
+        commit_sha: "a".repeat(40),
+        runner_instance_id: "tests".into(),
+        run_id: Uuid::new_v4().to_string(),
+        ci_context_sha256: "b".repeat(64),
+        config_fingerprint: "c".repeat(64),
+        plan_sha256: "d".repeat(64),
+        binary: crate::continuation::TrustedBinaryIdentity {
+            product: "v8-ci".into(),
+            version: semver::Version::new(0, 2, 2),
+            sha256: "e".repeat(64),
+            canonical_path: std::env::current_exe().unwrap(),
+        },
+    };
+    let output = exports.join("handoff");
+    let result = HandoffExporter::export_before_publish(
+        &policy,
+        &source,
+        &output,
+        &identity,
+        1,
+        Uuid::new_v4().to_string(),
+        StepId::new("v8.test.yaxunit"),
+        BTreeMap::new(),
+        &[],
+        &RedactionSet::default(),
+        |manifest| {
+            assert!(!output.exists());
+            assert_eq!(manifest.artifacts.len(), FIXED_FILES.len());
+            Err(HandoffError::GenerationClaim)
+        },
+    );
+    assert!(matches!(result, Err(HandoffError::GenerationClaim)));
+    assert!(fs::read_dir(exports).unwrap().next().is_none());
 }
 
 #[cfg(test)]

@@ -202,6 +202,11 @@ fn cli_partial_report_can_retry_after_allure_denies_the_first_mutation() {
 }
 
 #[test]
+fn cli_partial_report_can_finish_staged_result_without_allure_configuration() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-staged");
+}
+
+#[test]
 fn cli_partial_report_can_retry_after_allure_denies_cleanup_of_new_project() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-denied-clean");
 }
@@ -209,6 +214,8 @@ fn cli_partial_report_can_retry_after_allure_denies_cleanup_of_new_project() {
 fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str) {
     let recover = scenario.starts_with("cleanup-pending");
     let unstarted = scenario == "cleanup-pending-unstarted";
+    let staged_result = (scenario == "cleanup-pending-staged")
+        .then_some(br#"{"partial":true,"publication":{"outcome":"dry-run"}}"#);
     let ambiguous = scenario == "cleanup-pending-ambiguous";
     let denied = match scenario {
         "cleanup-pending-denied" => Some("POST /allure-docker-service/projects"),
@@ -326,6 +333,15 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         first_state["lifecycle"] = serde_json::json!({"phase": "cleanup-pending"});
         first_state["graph_recovery"] =
             serde_json::json!({"exit": "infra", "report": null, "cleanup": null});
+        if let Some(result) = staged_result {
+            let staging = uuid::Uuid::new_v4();
+            let path = first_run.parent().unwrap().join("staging").join(staging.to_string());
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("report.json"), result).unwrap();
+            first_state["graph_recovery"]["result_staging"] = serde_json::json!(staging);
+            first_state["graph_recovery"]["result_sha256"] =
+                serde_json::json!(format!("{:x}", Sha256::digest(result)));
+        }
         first_state["cumulative_exit"] = "infra".into();
         if !live && !unstarted {
             let path = find_file_option(first_run.parent().unwrap(), "generation.json").unwrap();
@@ -396,14 +412,19 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     fs::remove_file(workspace.join("v8project.yaml")).unwrap();
     let second = temp.path().join("exports/second");
     let mut allure = live.then(|| fake_allure_server_with_marker(true, ambiguous, denied, false));
-    let report_attempt = Command::new(&binary)
-        .env("V8_CI_RUNNER", &runner)
-        .env(
+    let mut report_command = Command::new(&binary);
+    report_command.env("V8_CI_RUNNER", &runner);
+    if staged_result.is_some() {
+        report_command.env_remove("LATER_REPORT_URL");
+    } else {
+        report_command.env(
             "LATER_REPORT_URL",
             allure
                 .as_ref()
                 .map_or("https://reports.example.org", |(url, _)| url.as_str()),
-        )
+        );
+    }
+    let report_attempt = report_command
         .args([
             "--policy",
             policy.to_str().unwrap(),
@@ -496,10 +517,12 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         "original-known-message\n"
     );
     if recover {
-        let report: serde_json::Value = serde_json::from_slice(
-            &fs::read(second.join("results/publications/report.publish/result.json")).unwrap(),
-        )
-        .unwrap();
+        let report_bytes =
+            fs::read(second.join("results/publications/report.publish/result.json")).unwrap();
+        if let Some(expected) = staged_result {
+            assert_eq!(report_bytes, expected);
+        }
+        let report: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
         assert_eq!(report["partial"], true);
         assert_eq!(
             report["publication"]["outcome"],

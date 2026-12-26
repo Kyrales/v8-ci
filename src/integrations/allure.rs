@@ -41,6 +41,7 @@ pub struct AllurePublisher {
 
 pub(crate) enum ReportProgress<'a> {
     Sending(&'a str),
+    ProjectCreated,
     RejectedWithoutMutation,
     Generated(&'a ReportPublication),
 }
@@ -489,6 +490,9 @@ impl AllurePublisher {
         if !status.is_success() {
             note_denied_mutation(status, observer)?;
             return Err(auth::status_error(status, self.auth.is_some()));
+        }
+        if let Some(observer) = observer.as_mut() {
+            observer(ReportProgress::ProjectCreated)?;
         }
         Ok(projects.is_some() && status == reqwest::StatusCode::CREATED)
     }

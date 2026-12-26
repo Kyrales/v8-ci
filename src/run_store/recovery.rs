@@ -224,10 +224,7 @@ impl RunStore {
         Ok(exit)
     }
 
-    pub(crate) fn publish_recovery_result(
-        &mut self,
-        value: &serde_json::Value,
-    ) -> Result<(), RunStoreError> {
+    pub(crate) fn resume_recovery_result(&mut self) -> Result<bool, RunStoreError> {
         if !matches!(self.record.lifecycle, RunLifecycle::CleanupPending)
             || self.record.graph_recovery.is_none()
         {
@@ -245,7 +242,8 @@ impl RunStore {
                 .is_some_and(|entry| &entry.sha256 == expected)
                 && self.registered_artifact_path(destination_path)?.is_some()
             {
-                return self.recovery_report(RecoveryPublication::Complete);
+                self.recovery_report(RecoveryPublication::Complete)?;
+                return Ok(true);
             }
             let staging = recovery
                 .result_staging
@@ -257,8 +255,22 @@ impl RunStore {
                 &destination,
                 Some(&expected),
             )?;
-            return self.recovery_report(RecoveryPublication::Complete);
+            self.recovery_report(RecoveryPublication::Complete)?;
+            return Ok(true);
         }
+        Ok(false)
+    }
+
+    pub(crate) fn publish_recovery_result(
+        &mut self,
+        value: &serde_json::Value,
+    ) -> Result<(), RunStoreError> {
+        if self.resume_recovery_result()? {
+            return Ok(());
+        }
+        let destination = ArtifactDestination::new(Path::new(
+            "results/publications/report.publish/result.json",
+        ))?;
         let safe_result: serde_json::Value =
             serde_json::from_str(&self.redactions.redact(&serde_json::to_string(value)?))?;
         let staging = Uuid::new_v4();
@@ -524,6 +536,26 @@ impl RunStore {
         self.persist()
     }
 
+    pub(crate) fn confirm_recovery_project_creation(
+        &mut self,
+        operation: Uuid,
+    ) -> Result<(), RunStoreError> {
+        let report = &self
+            .record
+            .graph_recovery
+            .as_ref()
+            .ok_or(RunStoreError::GraphRecoveryRequired)?
+            .report;
+        if !matches!(
+            report,
+            Some(RecoveryPublication::Sending { operation: current, phase, .. })
+                if *current == operation && phase == "create-project"
+        ) {
+            return Err(RunStoreError::InvalidExternalPublication);
+        }
+        self.clear_rejected_recovery_publication()
+    }
+
     pub(crate) fn recovery_attempt_is_usable(&self, step: &str, attempt: u32) -> bool {
         self.latest_completed_attempt(step) == Some(attempt)
             && !self
@@ -639,6 +671,29 @@ mod tests {
             std::fs::read(store.root.join("results/publications/report.publish/result.json")).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn recovery_confirms_only_the_current_create_project_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        store.defer_graph_cleanup(AppExitCode::Infra).unwrap();
+        let operation = Uuid::new_v4();
+        for phase in ["clean-results", "create-project"] {
+            store.recovery_report(RecoveryPublication::Sending {
+                operation,
+                project: "tests".into(),
+                phase: phase.into(),
+                unix_ms: 0,
+            }).unwrap();
+            assert!(store.confirm_recovery_project_creation(Uuid::new_v4()).is_err());
+            if phase == "create-project" {
+                store.confirm_recovery_project_creation(operation).unwrap();
+                assert!(store.graph_recovery().unwrap().report.is_none());
+            } else {
+                assert!(store.confirm_recovery_project_creation(operation).is_err());
+            }
+        }
     }
 
     #[test]

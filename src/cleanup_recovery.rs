@@ -137,32 +137,36 @@ pub(crate) async fn report(
         .ok_or_else(|| unavailable("missing graph recovery record"))?;
     let exit = recovery.exit;
     match &recovery.report {
-        Some(RecoveryPublication::Complete) => return Ok(exit),
-        Some(RecoveryPublication::Generated(publication)) => {
-            let mut publication = publication.clone();
-            if let ReportPublication::Published { emailable, .. } = &mut publication {
-                let path = "results/publications/report.publish/report.html";
-                if store
-                    .registered_artifact_path(path)
-                    .map_err(unavailable)?
-                    .is_some()
-                {
-                    *emailable = crate::integrations::EmailableReport::Available {
-                        bytes: Vec::new(),
-                        artifact: Some(path.to_owned()),
-                    };
-                }
-            }
-            let result = serde_json::json!({"partial": true, "publication": publication});
-            store
-                .publish_recovery_result(&result)
-                .map_err(unavailable)?;
-            return Ok(exit);
-        }
         Some(RecoveryPublication::Sending { .. }) => {
             return Err(uncertain_publication(store).expect("pending publication"));
         }
-        None => {}
+        Some(RecoveryPublication::Complete) => return Ok(exit),
+        _ => {}
+    }
+    if store.resume_recovery_result().map_err(unavailable)? {
+        return Ok(exit);
+    }
+    let recovery = store.graph_recovery().expect("graph recovery record");
+    if let Some(RecoveryPublication::Generated(publication)) = &recovery.report {
+        let mut publication = publication.clone();
+        if let ReportPublication::Published { emailable, .. } = &mut publication {
+            let path = "results/publications/report.publish/report.html";
+            if store
+                .registered_artifact_path(path)
+                .map_err(unavailable)?
+                .is_some()
+            {
+                *emailable = crate::integrations::EmailableReport::Available {
+                    bytes: Vec::new(),
+                    artifact: Some(path.to_owned()),
+                };
+            }
+        }
+        let result = serde_json::json!({"partial": true, "publication": publication});
+        store
+            .publish_recovery_result(&result)
+            .map_err(unavailable)?;
+        return Ok(exit);
     }
     let raw = snapshot
         .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
@@ -269,6 +273,9 @@ pub(crate) async fn report(
                         }
                         ReportProgress::Generated(result) => {
                             store.recovery_report(RecoveryPublication::Generated(result.clone()))
+                        }
+                        ReportProgress::ProjectCreated => {
+                            store.confirm_recovery_project_creation(operation)
                         }
                         ReportProgress::RejectedWithoutMutation => {
                             store.clear_rejected_recovery_publication()

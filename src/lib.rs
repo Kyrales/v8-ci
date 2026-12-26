@@ -1132,22 +1132,26 @@ async fn run_initial_segment_from_cli(
             )
         })
         .collect();
-    let manifest = continuation::HandoffExporter::export(
+    let source_root = store.root().to_path_buf();
+    let transferable = store.portable_artifact_paths();
+    continuation::HandoffExporter::export_before_publish(
         policy.continuation(),
-        store.root(),
+        &source_root,
         handoff_out,
         &identity,
         generation.generation,
         generation.nonce,
         target,
         outcomes,
-        &store.portable_artifact_paths(),
+        &transferable,
         &config.redactions,
+        |manifest| {
+            store
+                .remember_handoff(manifest)
+                .map_err(|error| std::io::Error::other(error).into())
+        },
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    store
-        .remember_handoff(&manifest)
-        .map_err(cleanup_recovery::unavailable)?;
     Ok(adapt_segment_exit(
         context_source,
         boundary.target(),
