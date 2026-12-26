@@ -39,6 +39,15 @@ pub struct AllurePublisher {
     cleanup_log: Option<crate::stage_log::StageLogHandle>,
 }
 
+pub(crate) enum ReportProgress<'a> {
+    Sending(&'a str),
+    ProjectCreated,
+    RejectedWithoutMutation,
+    Generated(&'a ReportPublication),
+}
+
+type ReportObserver<'a> = dyn FnMut(ReportProgress<'_>) -> Result<(), IntegrationError> + Send + 'a;
+
 impl AllurePublisher {
     pub fn new(
         endpoint: Url,
@@ -116,6 +125,20 @@ impl ReportPublisher for AllurePublisher {
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<ReportPublication, IntegrationError> {
+        self.publish_report(request, mode, cancellation, deadline, None)
+            .await
+    }
+}
+
+impl AllurePublisher {
+    pub(crate) async fn publish_report(
+        &self,
+        request: ReportRequest,
+        mode: PublishMode,
+        cancellation: CancellationToken,
+        deadline: Instant,
+        mut observer: Option<&mut ReportObserver<'_>>,
+    ) -> Result<ReportPublication, IntegrationError> {
         let files = collect_result_files(&request.results_root, &request.results)?;
         match mode {
             PublishMode::Disabled => return Ok(ReportPublication::Disabled),
@@ -175,8 +198,11 @@ impl ReportPublisher for AllurePublisher {
         if let Some(auth) = &self.auth {
             auth::login(&mut session.client, auth, &cancellation, deadline).await?;
         }
-        let created = session.ensure_project(&cancellation, deadline).await?;
+        let created = session
+            .ensure_project(&cancellation, deadline, &mut observer)
+            .await?;
         let project = urlencoding(&self.project_id);
+        let path = files.iter().find(|path| provenance::is_properties(path));
         let properties = if let Some((source, branch)) = &self.provenance {
             let metadata_deadline = deadline.min(Instant::now() + Duration::from_secs(3));
             let mut evidence = None;
@@ -197,20 +223,42 @@ impl ReportPublisher for AllurePublisher {
                     evidence = Some(expected);
                 }
             }
-            let path = files.iter().find(|path| provenance::is_properties(path));
             provenance::attach(path.map(PathBuf::as_path), evidence.as_ref()).await
         } else {
             None
         };
-        session
-            .expect_success(
+        let properties = if observer.is_some() {
+            let mut bytes = match properties {
+                Some(bytes) => bytes,
+                None => provenance::attach(path.map(PathBuf::as_path), None)
+                    .await
+                    .ok_or(IntegrationError::InvalidResponse(
+                        "invalid partial report properties",
+                    ))?,
+            };
+            bytes.extend_from_slice(b"\n\nv8ci.run.partial=true\n");
+            Some(bytes)
+        } else {
+            properties
+        };
+        if let Some(observer) = observer.as_mut() {
+            observer(ReportProgress::Sending("clean-results"))?;
+        }
+        let (status, _) = session
+            .client
+            .request(
                 Method::GET,
                 &format!("allure-docker-service/clean-results?project_id={project}"),
                 None,
-                &cancellation,
+                None,
+                cancellation.clone(),
                 deadline,
             )
             .await?;
+        if !status.is_success() {
+            note_denied_mutation(status, &mut observer)?;
+            return Err(auth::status_error(status, self.auth.is_some()));
+        }
         let mut properties = properties;
         let existing_properties = files.iter().any(|path| provenance::is_properties(path));
         let append_properties = properties.is_some() && !existing_properties;
@@ -243,6 +291,12 @@ impl ReportPublisher for AllurePublisher {
                     Part::bytes(bytes).file_name(provenance::properties_name()),
                 );
             }
+            if let Some(observer) = observer.as_mut() {
+                observer(ReportProgress::Sending(&format!(
+                    "send-results/{}",
+                    batch_index + 1
+                )))?;
+            }
             session.expect_multipart_success(
                 &format!(
                     "allure-docker-service/send-results?project_id={project}&force_project_creation=true"
@@ -252,6 +306,9 @@ impl ReportPublisher for AllurePublisher {
                 deadline,
             )
             .await?;
+        }
+        if let Some(observer) = observer.as_mut() {
+            observer(ReportProgress::Sending("generate-report"))?;
         }
         let body = session
             .expect_success(
@@ -280,11 +337,21 @@ impl ReportPublisher for AllurePublisher {
                     .map(str::to_owned)
             })
             .ok_or(IntegrationError::InvalidResponse("missing data.report_url"))?;
+        if let Some(observer) = observer.as_mut() {
+            observer(ReportProgress::Generated(&ReportPublication::Published {
+                project_id: self.project_id.clone(),
+                report_url: report_url.clone(),
+                files: file_names(&files),
+                emailable: EmailableReport::Unavailable {
+                    reason: EmailableUnavailableReason::Cancelled,
+                },
+            }))?;
+        }
         let emailable = session
             .fetch_emailable(&project, &cancellation, deadline)
             .await;
         drop(lease);
-        if self.cleanup_enabled {
+        if self.cleanup_enabled && observer.is_none() {
             session.cleanup(&cancellation).await;
         }
         Ok(ReportPublication::Published {
@@ -385,6 +452,7 @@ impl AllurePublisher {
         &self,
         cancellation: &CancellationToken,
         deadline: Instant,
+        observer: &mut Option<&mut ReportObserver<'_>>,
     ) -> Result<bool, IntegrationError> {
         let body = self
             .expect_success(
@@ -406,6 +474,9 @@ impl AllurePublisher {
             return Ok(false);
         }
         let payload = serde_json::to_vec(&serde_json::json!({ "id": self.project_id }))?;
+        if let Some(observer) = observer.as_mut() {
+            observer(ReportProgress::Sending("create-project"))?;
+        }
         let (status, _) = self
             .client
             .request_json(
@@ -417,7 +488,11 @@ impl AllurePublisher {
             )
             .await?;
         if !status.is_success() {
+            note_denied_mutation(status, observer)?;
             return Err(auth::status_error(status, self.auth.is_some()));
+        }
+        if let Some(observer) = observer.as_mut() {
+            observer(ReportProgress::ProjectCreated)?;
         }
         Ok(projects.is_some() && status == reqwest::StatusCode::CREATED)
     }
@@ -458,6 +533,20 @@ impl AllurePublisher {
     }
 }
 
+fn note_denied_mutation(
+    status: reqwest::StatusCode,
+    observer: &mut Option<&mut ReportObserver<'_>>,
+) -> Result<(), IntegrationError> {
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) && let Some(observer) = observer.as_mut()
+    {
+        observer(ReportProgress::RejectedWithoutMutation)?;
+    }
+    Ok(())
+}
+
 pub fn collect_result_files(
     root: &Path,
     candidates: &[PathBuf],
@@ -487,7 +576,7 @@ pub fn collect_result_files(
     Ok(result)
 }
 
-fn file_names(files: &[PathBuf]) -> Vec<String> {
+pub(crate) fn file_names(files: &[PathBuf]) -> Vec<String> {
     files.iter().map(|path| result_file_name(path)).collect()
 }
 

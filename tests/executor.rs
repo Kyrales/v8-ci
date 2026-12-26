@@ -493,6 +493,127 @@ async fn cleanup_inspect_or_removal_failure_never_claims_success() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn cleanup_waits_for_docker_auto_removal_and_preserves_timeout() {
+    let harness = Harness::new();
+    let id = "a".repeat(64);
+    let mut conflict = ProcessOutput::exited(1);
+    conflict.stderr.text =
+        format!("Error response from daemon: removal of container {id} is already in progress\r\n");
+    let port = RecordingPort::new([
+        output("sha256:image"),
+        Err(ProcessError::Timeout),
+        output(&id),
+        output(&format!("{id}|run-42|runner-probe")),
+        Ok(conflict),
+        output(&id),
+        output(""),
+        output(""),
+        output(""),
+    ]);
+    let result = DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(ExecutorError::Process(ProcessError::Timeout))
+    ));
+    let requests = port.requests();
+    let removals = requests
+        .iter()
+        .filter(|request| request.args.iter().any(|arg| arg == "rm"))
+        .collect::<Vec<_>>();
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].args.last().unwrap(), std::ffi::OsStr::new(&id));
+    assert_eq!(requests.len(), 9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_conflict_does_not_accept_other_ids_errors_or_truncated_output() {
+    let harness = Harness::new();
+    let id = "a".repeat(64);
+    let foreign = "b".repeat(64);
+    let message =
+        format!("Error response from daemon: removal of container {id} is already in progress");
+    for (stderr, truncated, expected_checks) in [
+        (message.clone(), false, 2),
+        (message.clone(), true, 0),
+        (
+            format!("{message}\nError response from daemon: access denied"),
+            false,
+            0,
+        ),
+        (message.replace(&id, &foreign), false, 0),
+    ] {
+        let mut conflict = ProcessOutput::exited(1);
+        conflict.stderr = CapturedOutput {
+            text: stderr,
+            truncated,
+        };
+        let port = RecordingPort::new([
+            output("sha256:image"),
+            Err(ProcessError::Timeout),
+            output(&id),
+            output(&format!("{id}|run-42|runner-probe")),
+            Ok(conflict),
+            output(&id),
+            output(&foreign),
+        ]);
+        let result = DockerExecutor::prepare(
+            docker_config(),
+            harness.policy(),
+            harness.layout(),
+            &port,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ExecutorError::CleanupAfterFailure { primary, .. })
+            if matches!(*primary, ExecutorError::Process(ProcessError::Timeout)))
+        );
+        assert_eq!(port.requests().len(), 5 + expected_checks);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_conflict_respects_the_original_deadline() {
+    let harness = Harness::new();
+    let id = "a".repeat(64);
+    let mut conflict = ProcessOutput::exited(1);
+    conflict.stderr.text =
+        format!("Error response from daemon: removal of container {id} is already in progress");
+    let port = RecordingPort::new(
+        [
+            output("sha256:image"),
+            Err(ProcessError::Timeout),
+            output(&id),
+            output(&format!("{id}|run-42|runner-probe")),
+            Ok(conflict),
+        ]
+        .into_iter()
+        .chain((0..490).map(|_| output(&id))),
+    );
+    let started = tokio::time::Instant::now();
+    let result = DockerExecutor::prepare(
+        docker_config(),
+        harness.policy(),
+        harness.layout(),
+        &port,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(ExecutorError::CleanupAfterFailure { cleanup, .. })
+        if matches!(*cleanup, ExecutorError::CleanupUncertain { .. }))
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(60));
+}
+
 struct UnfinishedCreatePort {
     list_hangs: bool,
 }

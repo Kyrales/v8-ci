@@ -87,6 +87,7 @@ pub struct TestStepExecutor<'provider, 'executor, 'context> {
     redactions: RedactionSet,
     timeout: Duration,
     log: Option<crate::process::ProcessLogContext>,
+    consumer_stage: Option<crate::domain::StepId>,
 }
 
 impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'context> {
@@ -101,6 +102,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             redactions,
             timeout: Duration::from_secs(300),
             log: None,
+            consumer_stage: None,
         }
     }
 
@@ -111,6 +113,11 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
 
     pub fn with_log(mut self, log: crate::process::ProcessLogContext) -> Self {
         self.log = Some(log);
+        self
+    }
+
+    pub(crate) fn with_consumer_stage(mut self, stage: crate::domain::StepId) -> Self {
+        self.consumer_stage = Some(stage);
         self
     }
 
@@ -278,6 +285,9 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 self.redactions.clone(),
             )
             .with_timeout(self.timeout);
+            if let Some(stage) = &self.consumer_stage {
+                runner = runner.with_test_attempt(stage.clone(), request.attempt);
+            }
             if let Some(log) = self.log.clone() {
                 runner = runner.with_log(log);
             }

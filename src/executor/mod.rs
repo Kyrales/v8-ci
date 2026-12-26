@@ -399,6 +399,8 @@ fn config_probe_error(error: ExecutorError) -> ConfigError {
 
 #[derive(Debug, Error)]
 pub enum ExecutorError {
+    #[error("could not record Docker container ownership for cleanup: {0}")]
+    CleanupObservation(String),
     #[error("Docker prepare workspace: {0}")]
     PrepareWorkspace(String),
     #[error("staged Docker continuation requires its original immutable image identity")]

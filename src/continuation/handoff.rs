@@ -13,7 +13,7 @@ use uuid::Uuid;
 const MANIFEST_FILE: &str = "handoff.json";
 const FIXED_FILES: [&str; 3] = ["run.json", "plan.json", "ci-context.json"];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HandoffManifestV1 {
     pub version: u8,
@@ -39,6 +39,50 @@ pub struct HandoffArtifact {
 pub struct HandoffExporter;
 
 impl HandoffExporter {
+    pub(crate) fn source_artifacts(
+        policy: &ContinuationPolicy,
+        source_root: &Path,
+        transferable: &[PathBuf],
+    ) -> Result<Vec<HandoffArtifact>, HandoffError> {
+        Self::source_artifacts_with_diagnostic(policy, source_root, transferable, None)
+    }
+
+    pub(crate) fn source_artifacts_with_diagnostic(
+        policy: &ContinuationPolicy,
+        source_root: &Path,
+        transferable: &[PathBuf],
+        projected_run: Option<&[u8]>,
+    ) -> Result<Vec<HandoffArtifact>, HandoffError> {
+        let paths = FIXED_FILES
+            .into_iter()
+            .map(PathBuf::from)
+            .chain(transferable.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>();
+        reject_reparse_chain(source_root)?;
+        let root = source_root.canonicalize()?;
+        paths
+            .into_iter()
+            .map(|path| {
+                validate_whitelisted_path(&path)?;
+                let bytes = if path == Path::new("run.json") {
+                    let bytes = if let Some(projected_run) = projected_run {
+                        projected_run.to_vec()
+                    } else {
+                        read_source_file(&root, &path, policy.max_handoff_file_bytes)?
+                    };
+                    sanitized_run_diagnostic(bytes)?
+                } else {
+                    read_source_file(&root, &path, policy.max_handoff_file_bytes)?
+                };
+                Ok(HandoffArtifact {
+                    path,
+                    size: bytes.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(&bytes)),
+                })
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn export(
         policy: &ContinuationPolicy,
@@ -51,6 +95,37 @@ impl HandoffExporter {
         outcomes: BTreeMap<StepId, StepState>,
         transferable: &[PathBuf],
         redactions: &RedactionSet,
+    ) -> Result<HandoffManifestV1, HandoffError> {
+        Self::export_before_publish(
+            policy,
+            source_root,
+            output,
+            identity,
+            generation,
+            nonce,
+            frontier,
+            outcomes,
+            transferable,
+            redactions,
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn export_before_publish(
+        policy: &ContinuationPolicy,
+        source_root: &Path,
+        output: &Path,
+        identity: &RunIdentity,
+        generation: u64,
+        nonce: String,
+        frontier: StepId,
+        outcomes: BTreeMap<StepId, StepState>,
+        transferable: &[PathBuf],
+        redactions: &RedactionSet,
+        recorded_artifacts: Option<&[HandoffArtifact]>,
+        before_publish: impl FnOnce(&HandoffManifestV1) -> Result<(), HandoffError>,
     ) -> Result<HandoffManifestV1, HandoffError> {
         policy.validate().map_err(|_| HandoffError::InvalidPolicy)?;
         validate_output(policy, output)?;
@@ -67,12 +142,15 @@ impl HandoffExporter {
             paths.extend(transferable.iter().cloned());
             paths.sort();
             paths.dedup();
+            if recorded_artifacts.is_some_and(|expected| expected.len() != paths.len()) {
+                return Err(HandoffError::IntegrityMismatch);
+            }
             if paths.len() as u32 + 1 > policy.max_handoff_files {
                 return Err(HandoffError::LimitExceeded);
             }
             let mut artifacts = Vec::with_capacity(paths.len());
             let mut total = 0_u64;
-            for relative in paths {
+            for (index, relative) in paths.into_iter().enumerate() {
                 validate_whitelisted_path(&relative)?;
                 let bytes = if relative == Path::new("run.json") {
                     sanitized_run_diagnostic(read_source_file(
@@ -83,7 +161,7 @@ impl HandoffExporter {
                 } else {
                     read_source_file(&source_root, &relative, policy.max_handoff_file_bytes)?
                 };
-                if redactions.contains_secret_bytes(&bytes) {
+                if handoff_contains_secret(&relative, &bytes, redactions)? {
                     return Err(HandoffError::SecretDetected);
                 }
                 total = total
@@ -92,16 +170,20 @@ impl HandoffExporter {
                 if total > policy.max_handoff_bytes {
                     return Err(HandoffError::LimitExceeded);
                 }
+                let artifact = HandoffArtifact {
+                    path: relative.clone(),
+                    size: bytes.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(&bytes)),
+                };
+                if recorded_artifacts.is_some_and(|expected| expected.get(index) != Some(&artifact)) {
+                    return Err(HandoffError::IntegrityMismatch);
+                }
                 let destination = temporary.join(&relative);
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 write_new_file(&destination, &bytes)?;
-                artifacts.push(HandoffArtifact {
-                    path: relative,
-                    size: bytes.len() as u64,
-                    sha256: format!("{:x}", Sha256::digest(&bytes)),
-                });
+                artifacts.push(artifact);
             }
             if Uuid::parse_str(&nonce).is_err() {
                 return Err(HandoffError::InvalidManifest);
@@ -134,6 +216,7 @@ impl HandoffExporter {
             }
             write_new_file(&temporary.join(MANIFEST_FILE), &manifest_bytes)?;
             sync_directory(&temporary)?;
+            before_publish(&manifest)?;
             fs::rename(&temporary, output)?;
             sync_directory(parent)?;
             Ok(manifest)
@@ -145,15 +228,116 @@ impl HandoffExporter {
     }
 }
 
+fn handoff_contains_secret(
+    relative: &Path,
+    bytes: &[u8],
+    redactions: &RedactionSet,
+) -> Result<bool, HandoffError> {
+    use crate::integrations::{EmailableReport, ReportPublication};
+    use crate::run_store::{RECOVERY_HTML_PATH, RECOVERY_RESULT_PATH};
+    use serde_json::{Value, json};
+
+    if relative == Path::new(RECOVERY_RESULT_PATH)
+        && let Ok(result) = serde_json::from_slice::<Value>(bytes)
+        // Accept structural exceptions only for the canonical bytes written by RunStore.
+        && serde_json::to_vec_pretty(&result)? == bytes
+    {
+        if result == json!({"partial": true, "status": "no-results"}) {
+            return Ok(false);
+        }
+        if let Some(fields) = result.get("publication")
+            && let Ok(publication) = serde_json::from_value::<ReportPublication>(fields.clone())
+            && (result == json!({"partial": true, "publication": &publication})
+                || (matches!(&publication, ReportPublication::Published { report_url, .. } if report_url.is_empty())
+                    && result == json!({"partial": true, "publication": &publication, "report_url_omitted": true})))
+        {
+            let contains = |value: &str| redactions.contains_secret_bytes(value.as_bytes());
+            return Ok(match publication {
+                ReportPublication::Published { project_id, report_url, files, emailable } => {
+                    contains(&project_id)
+                        || contains(&report_url)
+                        || files.iter().any(|file| contains(file))
+                        || matches!(emailable, EmailableReport::Available { artifact: Some(path), .. }
+                            if path != RECOVERY_HTML_PATH && contains(&path))
+                }
+                ReportPublication::DryRun { evidence } => {
+                    evidence.file_name != "allure-dry-run.json" && contains(&evidence.file_name)
+                }
+                ReportPublication::Disabled => false,
+            });
+        }
+    }
+
+    if relative == Path::new("run.json") && redactions.contains_secret_bytes(bytes) {
+        let mut diagnostic: Value = serde_json::from_slice(bytes)?;
+        if let Some(artifacts) = diagnostic.get_mut("artifacts").and_then(Value::as_object_mut) {
+            for path in [RECOVERY_RESULT_PATH, RECOVERY_HTML_PATH] {
+                if let Some(mut artifact) = artifacts.remove(path) {
+                    if artifact.get("relative_path").and_then(Value::as_str) == Some(path) {
+                        artifact.as_object_mut().expect("artifact metadata").remove("relative_path");
+                        if redactions.contains_secret_bytes(&serde_json::to_vec(&artifact)?) {
+                            return Ok(true);
+                        }
+                    } else {
+                        artifacts.insert(path.into(), artifact);
+                    }
+                }
+            }
+        }
+        return Ok(redactions.contains_secret_bytes(&serde_json::to_vec(&diagnostic)?));
+    }
+    Ok(redactions.contains_secret_bytes(bytes))
+}
+
+#[cfg(test)]
+#[test]
+fn handoff_secret_check_distinguishes_report_structure_from_external_values() {
+    use crate::config::SecretString;
+    use crate::run_store::{RECOVERY_HTML_PATH, RECOVERY_RESULT_PATH};
+    use serde_json::json;
+
+    let redactions = RedactionSet::from_secrets(["publication", "published"].map(SecretString::new));
+    let mut result = json!({"partial": true, "publication": {
+        "outcome": "published", "project_id": "ci", "report_url": "https://reports.invalid/42",
+        "files": ["test.json"], "emailable": {"state": "available", "artifact": RECOVERY_HTML_PATH}
+    }});
+    let path = Path::new(RECOVERY_RESULT_PATH);
+    let clean = serde_json::to_vec_pretty(&result).unwrap();
+    assert!(!handoff_contains_secret(path, &clean, &redactions).unwrap());
+    assert!(handoff_contains_secret(Path::new("plan.json"), &clean, &redactions).unwrap());
+    result["publication"]["files"][0] = json!("published.json");
+    assert!(handoff_contains_secret(path, &serde_json::to_vec_pretty(&result).unwrap(), &redactions).unwrap());
+    let diagnostic = json!({"artifacts": {(RECOVERY_RESULT_PATH): {
+        "relative_path": RECOVERY_RESULT_PATH, "size": 20, "sha256": "abc"
+    }}});
+    let diagnostic_path = Path::new("run.json");
+    assert!(!handoff_contains_secret(
+        diagnostic_path, &serde_json::to_vec_pretty(&diagnostic).unwrap(), &redactions
+    ).unwrap());
+    let mut diagnostic = diagnostic;
+    diagnostic["other"] = json!("publication");
+    assert!(handoff_contains_secret(
+        diagnostic_path, &serde_json::to_vec_pretty(&diagnostic).unwrap(), &redactions
+    ).unwrap());
+}
+
 fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
     let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
     let object = value.as_object_mut().ok_or(HandoffError::InvalidManifest)?;
+    // Saving the export receipt advances this revision without changing the exported run data.
     for private in [
+        "version",
         "database_payloads",
         "publication",
         "publication_failure",
         "prepared_release_project",
         "runner_identity",
+        "graph_recovery",
+        "cleanup_blockers",
+        "container_observations",
+        "handoff_manifests",
+        "handoff_targets",
+        "final_segment_without_export",
     ] {
         object.remove(private);
     }
@@ -164,6 +348,80 @@ fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
         artifacts.retain(|path, _| validate_whitelisted_path(Path::new(path)).is_ok());
     }
     Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_receipt_does_not_publish_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let exports = temp.path().join("exports");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&exports).unwrap();
+    for path in FIXED_FILES {
+        fs::write(source.join(path), b"{}").unwrap();
+    }
+    let policy = ContinuationPolicy {
+        managed_state_roots: BTreeMap::from([("default".into(), source.clone())]),
+        ci_export_roots: vec![exports.clone()],
+        durable_lock_root: temp.path().to_path_buf(),
+        runner_instance_id: "tests".into(),
+        process_lease: std::time::Duration::from_secs(30),
+        max_handoff_bytes: 4096,
+        max_handoff_files: 8,
+        max_handoff_file_bytes: 2048,
+        trusted_tool_roots: vec![temp.path().to_path_buf()],
+    };
+    let identity = RunIdentity {
+        project: crate::ci_context::ProjectIdentity::new("https://example.org", "ci", "tests")
+            .unwrap(),
+        pipeline_id: "test".into(),
+        commit_sha: "a".repeat(40),
+        runner_instance_id: "tests".into(),
+        run_id: Uuid::new_v4().to_string(),
+        ci_context_sha256: "b".repeat(64),
+        config_fingerprint: "c".repeat(64),
+        plan_sha256: "d".repeat(64),
+        binary: crate::continuation::TrustedBinaryIdentity {
+            product: "v8-ci".into(),
+            version: semver::Version::new(0, 2, 2),
+            sha256: "e".repeat(64),
+            canonical_path: std::env::current_exe().unwrap(),
+        },
+    };
+    let output = exports.join("handoff");
+    let result = HandoffExporter::export_before_publish(
+        &policy,
+        &source,
+        &output,
+        &identity,
+        1,
+        Uuid::new_v4().to_string(),
+        StepId::new("v8.test.yaxunit"),
+        BTreeMap::new(),
+        &[],
+        &RedactionSet::default(),
+        None,
+        |manifest| {
+            assert!(!output.exists());
+            assert_eq!(manifest.artifacts.len(), FIXED_FILES.len());
+            Err(HandoffError::GenerationClaim)
+        },
+    );
+    assert!(matches!(result, Err(HandoffError::GenerationClaim)));
+    assert!(fs::read_dir(exports).unwrap().next().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_export_receipt_does_not_change_diagnostic_bytes() {
+    let before = br#"{"version":13,"graph_recovery":{"exit":"infra"},"states":{}}"#;
+    let after = br#"{"version":14,"graph_recovery":{"exit":"infra"},"states":{},"handoff_manifests":{"1":"receipt"}}"#;
+    let initial = sanitized_run_diagnostic(before.to_vec()).unwrap();
+    assert_eq!(initial, sanitized_run_diagnostic(after.to_vec()).unwrap());
+    assert_ne!(initial, sanitized_run_diagnostic(
+        br#"{"version":15,"graph_recovery":{"exit":"infra"},"states":{"test":{"state":"cancelled"}}}"#.to_vec()
+    ).unwrap());
 }
 
 pub struct HandoffImporter;
