@@ -82,6 +82,7 @@ pub struct RunnerClient<'executor, 'context, 'store> {
     syntax_report: Option<SyntaxReport>,
     failure_message: Option<String>,
     log: Option<crate::process::ProcessLogContext>,
+    test_attempt: Option<(crate::domain::StepId, u32)>,
 }
 
 impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
@@ -109,6 +110,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             syntax_report: None,
             failure_message: None,
             log: None,
+            test_attempt: None,
         }
     }
 
@@ -139,6 +141,11 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub(crate) fn with_test_attempt(mut self, stage: crate::domain::StepId, attempt: u32) -> Self {
+        self.test_attempt = Some((stage, attempt));
         self
     }
 
@@ -369,26 +376,28 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             .parent()
             .ok_or(RunnerClientError::InvalidEffectiveConfig)?
             .to_path_buf();
-        let result = self
-            .executor
-            .run(
-                ExecutorCommand {
-                    executable,
-                    args,
-                    cwd: cwd.clone(),
-                    env: BTreeMap::new(),
-                    timeout: self.timeout,
-                    sensitivity: ProcessSensitivity::normal(self.redactions.clone()),
-                    id: execution_id,
-                    log: self.log.clone().map(|mut log| {
-                        log.process_id = format!("v8-runner:{step}");
-                        log.command = diagnostic_argv.join(" ");
-                        log
-                    }),
-                },
-                cancellation,
-            )
-            .await;
+        let request = ExecutorCommand {
+            executable,
+            args,
+            cwd: cwd.clone(),
+            env: BTreeMap::new(),
+            timeout: self.timeout,
+            sensitivity: ProcessSensitivity::normal(self.redactions.clone()),
+            id: execution_id,
+            log: self.log.clone().map(|mut log| {
+                log.process_id = format!("v8-runner:{step}");
+                log.command = diagnostic_argv.join(" ");
+                log
+            }),
+        };
+        let result = match (self.executor, &self.test_attempt) {
+            (ExecutorContext::Docker(docker), Some((stage, attempt))) => {
+                docker
+                    .run_test(request, stage, *attempt, &mut self.store, cancellation)
+                    .await
+            }
+            _ => self.executor.run(request, cancellation).await,
+        };
         if matches!(
             &result,
             Err(ExecutorError::CleanupAfterFailure { .. }

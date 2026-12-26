@@ -48,6 +48,7 @@ pub enum EmailableReport {
 pub enum EmailableUnavailableReason {
     HttpStatus,
     ContentType,
+    SensitiveContent,
     Empty,
     Oversized,
     Cancelled,

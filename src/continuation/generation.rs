@@ -272,6 +272,32 @@ impl GenerationStore {
         })
     }
 
+    // Called with the authoritative run lease held. This final segment wrote
+    // no output handoff, so its original input remains the recovery frontier.
+    pub(crate) fn reopen_failed_final_segment(
+        &self,
+        generation: u64,
+    ) -> Result<(), GenerationError> {
+        self.with_locked(|existing| {
+            let mut record = existing.cloned().ok_or(GenerationError::Missing)?;
+            if record.generation != generation {
+                return Err(GenerationError::InvalidTransition);
+            }
+            match record.state {
+                GenerationState::Ready => Ok((record, false)),
+                GenerationState::Executing => {
+                    record.state = GenerationState::Ready;
+                    record.attempt_id = None;
+                    record.lease_deadline_unix_ms = 0;
+                    record.journal_cursor = 0;
+                    Ok((record, true))
+                }
+                _ => Err(GenerationError::InvalidTransition),
+            }
+        })?;
+        Ok(())
+    }
+
     pub fn recover_expired_attempt(
         &self,
         attempt_id: AttemptId,

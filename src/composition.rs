@@ -803,6 +803,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         )
         .with_timeout(timeout)
         .with_log(log.clone())
+        .with_consumer_stage(StepId::new(&log.stage_id))
         .execute_with_store_access(
             store,
             TestRequest {
@@ -2129,7 +2130,7 @@ fn restored_test_artifacts(artifacts: Vec<ArtifactMetadata>) -> Vec<ArtifactMeta
         .collect()
 }
 
-fn test_artifact_attempt(artifact: &ArtifactMetadata) -> Option<(String, u32)> {
+pub(crate) fn test_artifact_attempt(artifact: &ArtifactMetadata) -> Option<(String, u32)> {
     let parts = artifact.relative_path.split('/').collect::<Vec<_>>();
     if parts.first() != Some(&"results") || parts.get(1) != Some(&"tests") {
         return None;

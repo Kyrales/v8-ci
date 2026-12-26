@@ -1126,19 +1126,13 @@ fn local_allure_branch(source_dir: &Path) -> Option<String> {
     None
 }
 
-fn resolve_allure(
-    raw: &RawAllureConfig,
-    source_dir: &Path,
+fn resolve_allure_auth(
+    auth: Option<&RawAllureAuth>,
     env: &dyn EnvSource,
     policy: &HostPolicy,
     redactions: &mut RedactionSet,
-) -> Result<AllureConfig, ConfigError> {
-    let service_url = parse_url(
-        &interpolate(&raw.service_url, env, policy)?,
-        "allure.service_url",
-    )?;
-    validate_publication("allure", &service_url)?;
-    let auth = if let Some(auth) = raw.auth.as_ref().filter(|auth| auth.enabled) {
+) -> Result<Option<AllureAuth>, ConfigError> {
+    Ok(if let Some(auth) = auth.filter(|auth| auth.enabled) {
         let mut credential = |value: &Option<String>, field: &str| {
             let missing = || ConfigError::InvalidIntegrationEndpoint {
                 integration: "allure".into(),
@@ -1162,7 +1156,35 @@ fn resolve_allure(
         })
     } else {
         None
-    };
+    })
+}
+
+pub(crate) fn resolve_report_export_redactions(
+    raw: RawConfig,
+    selection: Selection,
+    policy: &HostPolicy,
+) -> Result<RedactionSet, ConfigError> {
+    let normalized = raw.clone().into_normalized();
+    let mut redactions = resolve_config_for_segment(raw, selection, &[], policy)?.redactions;
+    if let Some(allure) = &normalized.allure {
+        resolve_allure_auth(allure.auth.as_ref(), normalized.env.as_ref(), policy, &mut redactions)?;
+    }
+    Ok(redactions)
+}
+
+fn resolve_allure(
+    raw: &RawAllureConfig,
+    source_dir: &Path,
+    env: &dyn EnvSource,
+    policy: &HostPolicy,
+    redactions: &mut RedactionSet,
+) -> Result<AllureConfig, ConfigError> {
+    let service_url = parse_url(
+        &interpolate(&raw.service_url, env, policy)?,
+        "allure.service_url",
+    )?;
+    validate_publication("allure", &service_url)?;
+    let auth = resolve_allure_auth(raw.auth.as_ref(), env, policy, redactions)?;
     let placeholder = raw.project_id == "${ALLURE_PROJECT_ID}";
     let mut branch_context = None;
     let supplied_context = env.allure_branch_context();

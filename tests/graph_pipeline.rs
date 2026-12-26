@@ -554,6 +554,15 @@ async fn unsafe_prepare_finishes_attempt_before_marking_cleanup_pending() {
     .unwrap();
     let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
     let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+    let database = store.root().join("prepared/1Cv8.1CD");
+    store
+        .allocate_file_infobase(
+            v8_ci::run_store::DatabasePayloadKind::PreparedOneCd,
+            &database,
+        )
+        .unwrap();
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    fs::write(&database, b"still owned").unwrap();
     let mut serial = Serial {
         prepared: PreparedInfobase::File(FileInfobase::new(
             temp.path().join("unused.1CD"),
@@ -580,8 +589,10 @@ async fn unsafe_prepare_finishes_attempt_before_marking_cleanup_pending() {
         Some(StepExecutionOutcome::InfraFailedWithReason { .. })
     ));
     assert_eq!(store.lifecycle_name(), "cleanup-pending");
+    assert!(database.exists());
     let record: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(store.root().join("run.json")).unwrap()).unwrap();
+    assert!(record.get("graph_recovery").is_none());
     assert_eq!(
         record["attempt_history"]["v8.prepare"]
             .as_array()

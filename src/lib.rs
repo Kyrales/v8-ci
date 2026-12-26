@@ -1,5 +1,6 @@
 pub mod ci_context;
 pub mod clean_report;
+mod cleanup_recovery;
 pub mod cli;
 mod composition;
 pub mod config;
@@ -1131,17 +1132,25 @@ async fn run_initial_segment_from_cli(
             )
         })
         .collect();
-    continuation::HandoffExporter::export(
+    let source_root = store.root().to_path_buf();
+    let transferable = store.portable_artifact_paths();
+    continuation::HandoffExporter::export_before_publish(
         policy.continuation(),
-        store.root(),
+        &source_root,
         handoff_out,
         &identity,
         generation.generation,
         generation.nonce,
         target,
         outcomes,
-        &store.portable_artifact_paths(),
+        &transferable,
         &config.redactions,
+        None,
+        |manifest| {
+            store
+                .remember_initial_handoff(manifest, boundary.target())
+                .map_err(|error| std::io::Error::other(error).into())
+        },
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     Ok(adapt_segment_exit(
@@ -1353,19 +1362,24 @@ async fn continue_pipeline(
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<AppExitCode, AppError> {
     let progress = ProgressReporter::stderr(config::RedactionSet::default());
-    if handoff.is_none() && through != config::StepKind::Cleanup.identity() {
+    if handoff.is_none() && handoff_out.is_none() && through != config::StepKind::Cleanup.identity() {
         return Err(AppError::Config(
-            "--handoff may be omitted only for v8.cleanup".to_owned(),
+            "without --handoff, specify --handoff-out to re-export the first handoff or use v8.cleanup".to_owned(),
         ));
     }
     if handoff.is_none() {
         progress.emit(
             ProgressLevel::Info,
-            "Cleanup continuation started: locating managed run",
+            "Continuation started: locating managed run",
         );
         let candidate = RunStore::locate_cleanup_candidate(policy.continuation(), &context)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
         if let run_store::CleanupCandidate::Provisional { locator, identity } = candidate {
+            if handoff_out.is_some() {
+                return Err(cleanup_recovery::unavailable(
+                    "a provisional run has no first handoff to re-export",
+                ));
+            }
             progress.emit(ProgressLevel::Info, "Cleanup: provisional run located");
             verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
             let mut store = RunStore::open_provisional(
@@ -1400,7 +1414,7 @@ async fn continue_pipeline(
         let run_store::CleanupCandidate::Bound { locator, identity } = candidate else {
             unreachable!("provisional candidate returned above")
         };
-        progress.emit(ProgressLevel::Info, "Cleanup: managed run located");
+        progress.emit(ProgressLevel::Info, "Continuation: managed run located");
         verify_current_continuation_binary(policy.continuation(), &identity.binary)?;
         let (mut store, plan, snapshot) = RunStore::open_managed(
             policy.continuation(),
@@ -1410,6 +1424,32 @@ async fn continue_pipeline(
             config::RedactionSet::default(),
         )
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        emit_selection_banner(
+            snapshot.selected_profile.as_deref(),
+            Some(&snapshot.selected_pipeline),
+        );
+        gui_protocol::notify_run_started(store.root())
+            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        if store.graph_cleanup_was_interrupted() {
+            return Err(cleanup_recovery::unavailable(
+                run_store::RunStoreError::GraphCleanupInterrupted,
+            ));
+        }
+        if let Some(output) = handoff_out {
+            if cancellation.is_cancelled() {
+                return Err(AppError::Cancelled(
+                    "invocation cancellation requested".into(),
+                ));
+            }
+            let exit = cleanup_recovery::reexport_initial_handoff(
+                &store,
+                policy.continuation(),
+                &identity,
+                through,
+                output,
+            )?;
+            return Ok(adapt_segment_exit(context_source, through, exit));
+        }
         let cleanup = plan
             .nodes()
             .iter()
@@ -1417,12 +1457,24 @@ async fn continue_pipeline(
             .ok_or_else(|| AppError::Config("В сохранённом плане отсутствует этап очистки".into()))?
             .id()
             .clone();
-        emit_selection_banner(
-            snapshot.selected_profile.as_deref(),
-            Some(&snapshot.selected_pipeline),
-        );
-        gui_protocol::notify_run_started(store.root())
-            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+        if store.graph_recovery().is_some() {
+            let generations = continuation::GenerationStore::open(store.root())
+                .map_err(cleanup_recovery::unavailable)?;
+            store.reopen_failed_final_segment(&generations).map_err(cleanup_recovery::unavailable)?;
+            cleanup_recovery::check_indexed_cleanup(&store)?;
+            let exit = Box::pin(cleanup_recovery::finish(
+                &mut store,
+                &plan,
+                &snapshot,
+                policy,
+                &context,
+                docker_options,
+                &cleanup,
+                cancellation,
+            ))
+            .await?;
+            return Ok(adapt_segment_exit(context_source, through, exit));
+        }
         reconcile_cleanup_external_state(
             &mut store,
             &plan,
@@ -1513,22 +1565,67 @@ async fn continue_pipeline(
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let generations = continuation::GenerationStore::open(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    if store.graph_cleanup_was_interrupted() {
+        return Err(cleanup_recovery::unavailable(
+            run_store::RunStoreError::GraphCleanupInterrupted,
+        ));
+    }
     let imported =
         continuation::HandoffImporter::import(policy.continuation(), handoff, &identity, &plan)
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
     validate_imported_handoff(&store, &imported, &snapshot)?;
-    let sonar_target = domain::StepId::new(through);
-    let sonar_prefix = plan
-        .prefix_through(&sonar_target)
+    store
+        .verify_handoff(imported.manifest())
+        .map_err(cleanup_recovery::unavailable)?;
+    store.reopen_failed_final_segment(&generations).map_err(cleanup_recovery::unavailable)?;
+    let prefix = plan
+        .prefix_through(&domain::StepId::new(through))
         .map_err(|error| AppError::Config(error.to_string()))?;
-    let terminal_frontier = sonar_prefix.nodes.len() == plan.nodes().len();
-    if !terminal_frontier && handoff_out.is_none() {
+    let target = prefix.target.clone();
+    let terminal_frontier = prefix.nodes.len() == plan.nodes().len();
+    if store
+        .handoff_target(imported.manifest().generation)
+        .is_some_and(|expected| expected != &target)
+    {
+        return Err(cleanup_recovery::unavailable(
+            "handoff generation is bound to another continuation target",
+        ));
+    }
+    let graph_recovery = store.graph_recovery().is_some();
+    let recovering_cleanup = graph_recovery
+        && handoff_out.is_none()
+        && plan
+            .node(&target)
+            .and_then(|node| node.payload().built_in_kind())
+            == Some(config::StepKind::Cleanup);
+    if !terminal_frontier && handoff_out.is_none() && !recovering_cleanup {
         return Err(AppError::Config(
             "--handoff-out is required before the final pipeline frontier".to_owned(),
         ));
     }
-    steps::sonar::validate_continuation_checkout(&sonar_prefix, &store.state_snapshot())
-        .map_err(|error| AppError::Config(error.to_string()))?;
+    if graph_recovery {
+        cleanup_recovery::validate_target(
+            &store,
+            &plan,
+            &prefix,
+            imported.manifest(),
+            handoff_out,
+        )?;
+        if let Some(output) = handoff_out {
+            let generation = generations.record().map_err(cleanup_recovery::unavailable)?;
+            if generation.state != continuation::GenerationState::HandoffPending || !output.exists() {
+                continuation::validate_handoff_output(policy.continuation(), output)
+                    .map_err(cleanup_recovery::unavailable)?;
+            }
+        }
+    } else {
+        steps::sonar::validate_continuation_checkout(&prefix, &store.state_snapshot())
+            .map_err(|error| AppError::Config(error.to_string()))?;
+        plan.validate_continuation_delta(
+            &prefix,
+            &continuation_completions(&plan, &store.state_snapshot()),
+        ).map_err(|error| AppError::Config(error.to_string()))?;
+    }
     // Reject a conflicting immutable image expectation before claiming the
     // generation, including export-only recovery. A rejected request must not
     // consume the handoff lease or delay a corrected invocation.
@@ -1541,6 +1638,29 @@ async fn continue_pipeline(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
+    if recovering_cleanup {
+        let current = generations
+            .record()
+            .map_err(cleanup_recovery::unavailable)?;
+        if current.generation != imported.manifest().generation
+            || current.nonce != imported.manifest().nonce
+        {
+            return Err(cleanup_recovery::unavailable("stale recovery handoff"));
+        }
+        cleanup_recovery::check_indexed_cleanup(&store)?;
+        let exit = Box::pin(cleanup_recovery::finish(
+            &mut store,
+            &plan,
+            &snapshot,
+            policy,
+            &context,
+            docker_options,
+            &target,
+            cancellation,
+        ))
+        .await?;
+        return Ok(adapt_segment_exit(context_source, through, exit));
+    }
     let claim = generations
         .claim_or_recover(
             imported.manifest().generation,
@@ -1550,29 +1670,16 @@ async fn continue_pipeline(
         )
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let lease = claim.lease;
-
-    let target = domain::StepId::new(through);
-    let prefix = plan
-        .prefix_through(&target)
-        .map_err(|error| AppError::Config(error.to_string()))?;
-    let target = prefix.target.clone();
     store
-        .reconcile_stage_logs()
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    if matches!(
-        claim.action,
-        continuation::RecoveryAction::ResumeJournal { .. }
-    ) {
-        store
-            .recover_interrupted_steps()
-            .map_err(|error| AppError::Unavailable(error.to_string()))?;
-    }
+        .remember_handoff_target(lease.generation, &target)
+        .map_err(cleanup_recovery::unavailable)?;
     if let continuation::RecoveryAction::ExportOnly {
         pending_export_sha256,
         ..
     } = claim.action
     {
-        let actual = continuation_export_digest(&store, &target)?;
+        let expected_artifacts = recovery_export_artifacts(&store, policy.continuation())?;
+        let actual = continuation_export_digest(&store, &target, expected_artifacts.as_deref())?;
         if actual != pending_export_sha256 {
             return Err(AppError::Unavailable(
                 "pending handoff export differs from durable journal".to_owned(),
@@ -1599,8 +1706,16 @@ async fn continue_pipeline(
             profile: snapshot.selected_profile.clone(),
             pipeline: Some(snapshot.selected_pipeline.clone()),
         };
-        let config = config::resolve_config_for_segment(raw, selection, &[], policy)
-            .map_err(config_error)?;
+        let redactions = if store.graph_recovery().is_some()
+            && plan.node(&target).and_then(|node| node.payload().built_in_kind())
+                == Some(config::StepKind::ReportPublish)
+        {
+            config::resolve_report_export_redactions(raw, selection, policy).map_err(config_error)?
+        } else {
+            config::resolve_config_for_segment(raw, selection, &[], policy)
+                .map_err(config_error)?
+                .redactions
+        };
         let outcomes = store
             .state_snapshot()
             .into_iter()
@@ -1623,20 +1738,57 @@ async fn continue_pipeline(
                     "existing recovered handoff differs from pending export".to_owned(),
                 ));
             }
+            if store.has_handoff_manifest(next_generation) {
+                store
+                    .verify_handoff(exported.manifest())
+                    .map_err(cleanup_recovery::unavailable)?;
+            } else if store.graph_recovery().is_some() {
+                return Err(cleanup_recovery::unavailable(
+                    "existing recovery handoff has no recorded receipt",
+                ));
+            } else {
+                let expected = match expected_artifacts {
+                    Some(artifacts) => artifacts,
+                    None => continuation::HandoffExporter::source_artifacts(
+                        policy.continuation(),
+                        store.root(),
+                        &store.portable_artifact_paths(),
+                    )
+                    .map_err(cleanup_recovery::unavailable)?,
+                };
+                if exported.manifest().outcomes != outcomes
+                    || exported.manifest().artifacts != expected
+                {
+                    return Err(cleanup_recovery::unavailable(
+                        "existing handoff differs from its export source",
+                    ));
+                }
+            }
+            store
+                .remember_handoff(exported.manifest())
+                .map_err(cleanup_recovery::unavailable)?;
         } else {
-            continuation::HandoffExporter::export(
+            let source_root = store.root().to_path_buf();
+            let transferable = store.portable_artifact_paths();
+            continuation::HandoffExporter::export_before_publish(
                 policy.continuation(),
-                store.root(),
+                &source_root,
                 output,
                 &identity,
                 next_generation,
                 next_nonce.clone(),
                 target,
                 outcomes,
-                &store.portable_artifact_paths(),
-                &config.redactions,
+                &transferable,
+                &redactions,
+                expected_artifacts.as_deref(),
+                |manifest| {
+                    store
+                        .remember_handoff(manifest)
+                        .map_err(|error| std::io::Error::other(error).into())
+                },
             )
-            .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            .map_err(cleanup_recovery::unavailable)?;
         }
         generations
             .complete_export(&lease)
@@ -1648,9 +1800,20 @@ async fn continue_pipeline(
         ));
     }
 
+    if !graph_recovery {
+        store
+            .reconcile_stage_logs()
+            .map_err(cleanup_recovery::unavailable)?;
+        if matches!(
+            claim.action,
+            continuation::RecoveryAction::ResumeJournal { .. }
+        ) {
+            store
+                .recover_interrupted_steps()
+                .map_err(cleanup_recovery::unavailable)?;
+        }
+    }
     let states = store.state_snapshot();
-    plan.validate_continuation_delta(&prefix, &continuation_completions(&plan, &states))
-        .map_err(|error| AppError::Config(error.to_string()))?;
     if matches!(
         claim.action,
         continuation::RecoveryAction::None | continuation::RecoveryAction::ResumeClaim { .. }
@@ -1681,78 +1844,106 @@ async fn continue_pipeline(
         profile: snapshot.selected_profile.clone(),
         pipeline: Some(snapshot.selected_pipeline.clone()),
     };
-    let mut config = config::resolve_config_for_segment(raw, selection, &segment_scope, policy)
-        .map_err(config_error)?;
-    let pinned_options = if matches!(&config.executor, config::ExecutorConfig::Docker(_)) {
-        Some(
-            docker_options
-                .pin_continuation(snapshot.docker_identity.as_ref())
-                .map_err(executor_bootstrap_error)?,
-        )
+    if graph_recovery
+        && plan
+            .node(&target)
+            .and_then(|node| node.payload().built_in_kind())
+            == Some(config::StepKind::ReportPublish)
+    {
+        Box::pin(cleanup_recovery::with_heartbeat(
+            &generations,
+            &lease,
+            policy,
+            &cancellation,
+            |token| {
+                Box::pin(cleanup_recovery::report(
+                    &mut store, &plan, &target, &snapshot, policy, &context, token,
+                ))
+            },
+        ))
+        .await?;
+    }
+    let cumulative = if graph_recovery {
+        store.cumulative_outcome()
     } else {
-        docker_options
-            .is_requested()
-            .then(|| docker_options.clone())
-    };
-    config.project = store.root().join("v8project.yaml");
-    store.set_redactions(config.redactions.clone());
-    let heartbeat_period = std::cmp::max(
-        policy.continuation().process_lease / 3,
-        std::time::Duration::from_secs(1),
-    );
-    let summary = {
-        let execution_cancellation = cancellation.child_token();
-        let execution = execute_managed_prefix(
-            &mut store,
-            &config,
-            &plan,
-            &prefix,
-            true,
-            pinned_options,
-            None,
-            execution_cancellation.clone(),
+        let mut config = config::resolve_config_for_segment(raw, selection, &segment_scope, policy)
+            .map_err(config_error)?;
+        let pinned_options = if matches!(&config.executor, config::ExecutorConfig::Docker(_)) {
+            Some(
+                docker_options
+                    .pin_continuation(snapshot.docker_identity.as_ref())
+                    .map_err(executor_bootstrap_error)?,
+            )
+        } else {
+            docker_options
+                .is_requested()
+                .then(|| docker_options.clone())
+        };
+        config.project = store.root().join("v8project.yaml");
+        store.set_redactions(config.redactions.clone());
+        let heartbeat_period = std::cmp::max(
+            policy.continuation().process_lease / 3,
+            std::time::Duration::from_secs(1),
         );
-        tokio::pin!(execution);
-        let mut heartbeat = tokio::time::interval_at(
-            tokio::time::Instant::now() + heartbeat_period,
-            heartbeat_period,
-        );
-        loop {
-            tokio::select! {
-                result = &mut execution => break result?,
-                _ = heartbeat.tick() => {
-                    if let Err(error) = generations.renew(
-                        &lease,
-                        policy.continuation().process_lease,
-                    ) {
-                        execution_cancellation.cancel();
-                        // Drain the active operation before dropping its process owner.
-                        // A server restore may still be completing a critical write.
-                        let _ = execution.await;
-                        return Err(AppError::Unavailable(format!(
-                            "cannot renew generation process lease: {error}"
-                        )));
+        if terminal_frontier && handoff_out.is_none() {
+            store.mark_final_segment_without_export(lease.generation).map_err(cleanup_recovery::unavailable)?;
+        }
+        let summary = {
+            let execution_cancellation = cancellation.child_token();
+            let mut execution = Box::pin(execute_managed_prefix(
+                &mut store,
+                &config,
+                &plan,
+                &prefix,
+                true,
+                pinned_options,
+                None,
+                execution_cancellation.clone(),
+            ));
+            let mut heartbeat = tokio::time::interval_at(
+                tokio::time::Instant::now() + heartbeat_period,
+                heartbeat_period,
+            );
+            loop {
+                tokio::select! {
+                    result = &mut execution => break result?,
+                    _ = heartbeat.tick() => {
+                        if let Err(error) = generations.renew(
+                            &lease,
+                            policy.continuation().process_lease,
+                        ) {
+                            execution_cancellation.cancel();
+                            // Drain the active operation before dropping its process owner.
+                            // A server restore may still be completing a critical write.
+                            let _ = execution.await;
+                            return Err(AppError::Unavailable(format!(
+                                "cannot renew generation process lease: {error}"
+                            )));
+                        }
                     }
                 }
             }
-        }
-    };
-    let cumulative = store
-        .record_cumulative_outcome(summary.exit_code())
-        .map_err(|error| AppError::Unavailable(error.to_string()))?;
-
-    if terminal_frontier && handoff_out.is_none() {
-        let exit = store
-            .finish_with_retention(cumulative, !config.cleanup.enabled)
+        };
+        let cumulative = store
+            .record_cumulative_outcome(summary.exit_code())
             .map_err(|error| AppError::Unavailable(error.to_string()))?;
-        drop(store);
-        clean_stale_managed_runs(policy);
-        return Ok(adapt_segment_exit(context_source, through, exit));
-    }
+
+        if terminal_frontier && handoff_out.is_none() {
+            store.reopen_failed_final_segment(&generations).map_err(cleanup_recovery::unavailable)?;
+            let exit = store
+                .finish_with_retention(cumulative, !config.cleanup.enabled)
+                .map_err(|error| AppError::Unavailable(error.to_string()))?;
+            drop(store);
+            clean_stale_managed_runs(policy);
+            return Ok(adapt_segment_exit(context_source, through, exit));
+        }
+        cumulative
+    };
     let output = handoff_out.ok_or_else(|| {
         AppError::Config("--handoff-out is required before the final pipeline frontier".to_owned())
     })?;
-    let pending_digest = continuation_export_digest(&store, &target)?;
+    let expected_artifacts = recovery_export_artifacts(&store, policy.continuation())?;
+    let pending_digest = continuation_export_digest(&store, &target, expected_artifacts.as_deref())?;
     let pending = generations
         .mark_handoff_pending(&lease, pending_digest)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -1769,17 +1960,26 @@ async fn continue_pipeline(
         .into_iter()
         .filter(|(_, state)| state.is_terminal())
         .collect();
-    continuation::HandoffExporter::export(
+    let source_root = store.root().to_path_buf();
+    let transferable = store.portable_artifact_paths();
+    let redactions = store.redactions();
+    continuation::HandoffExporter::export_before_publish(
         policy.continuation(),
-        store.root(),
+        &source_root,
         output,
         &identity,
         next_generation,
         next_nonce.clone(),
         target,
         outcomes,
-        &store.portable_artifact_paths(),
-        &config.redactions,
+        &transferable,
+        &redactions,
+        expected_artifacts.as_deref(),
+        |manifest| {
+            store
+                .remember_handoff(manifest)
+                .map_err(|error| std::io::Error::other(error).into())
+        },
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
     let next = generations
@@ -1897,10 +2097,36 @@ fn validate_handoff_state(
     Ok(())
 }
 
+fn recovery_export_artifacts(
+    store: &RunStore,
+    policy: &config::ContinuationPolicy,
+) -> Result<Option<Vec<continuation::HandoffArtifact>>, AppError> {
+    store
+        .graph_recovery()
+        .map(|_| {
+            continuation::HandoffExporter::source_artifacts(
+                policy,
+                store.root(),
+                &store.portable_artifact_paths(),
+            )
+            .map_err(cleanup_recovery::unavailable)
+        })
+        .transpose()
+}
+
 fn continuation_export_digest(
     store: &RunStore,
     frontier: &domain::StepId,
+    artifacts: Option<&[continuation::HandoffArtifact]>,
 ) -> Result<String, AppError> {
+    if let Some(recovery) = store.graph_recovery() {
+        use sha2::{Digest, Sha256};
+        let artifacts = artifacts
+            .ok_or_else(|| cleanup_recovery::unavailable("missing recovery export artifacts"))?;
+        let bytes = serde_json::to_vec(&(frontier, recovery, artifacts))
+            .map_err(cleanup_recovery::unavailable)?;
+        return Ok(format!("{:x}", Sha256::digest(bytes)));
+    }
     continuation_state_digest(&store.state_snapshot(), frontier)
 }
 
@@ -2141,6 +2367,16 @@ async fn cleanup_managed_run(
         config::RedactionSet::default(),
     )
     .map_err(|error| AppError::Unavailable(error.to_string()))?;
+    if store.graph_cleanup_was_interrupted() {
+        return Err(cleanup_recovery::unavailable(
+            run_store::RunStoreError::GraphCleanupInterrupted,
+        ));
+    }
+    if store.graph_recovery().is_some() {
+        return Err(cleanup_recovery::unavailable(
+            run_store::RunStoreError::GraphRecoveryRequired,
+        ));
+    }
     gui_protocol::notify_run_started(store.root())
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
     reconcile_sonar_cleanup(&store).await?;
