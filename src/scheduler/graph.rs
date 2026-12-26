@@ -170,7 +170,11 @@ impl Scheduler<'_> {
         // Drain workers and persist their terminal states before closing the running lifecycle.
         let exit_code = aggregate_exit(self.cancellation.is_cancelled(), &states);
         if unsafe_resources {
-            self.store.defer_graph_cleanup(exit_code)?;
+            if self.store.identity().is_some() {
+                self.store.defer_graph_cleanup(exit_code)?;
+            } else {
+                self.store.mark_cleanup_pending("graph.cleanup-uncertain", "worker resources require reconciliation")?;
+            }
         }
         Ok(RunSummary {
             exit_code,
@@ -466,14 +470,16 @@ async fn run_epoch(
                         None => kind.identity().to_owned(),
                     })
                 });
-                store.record_cleanup_blocker(
+                if store.identity().is_some() {
+                    store.record_cleanup_blocker(
                     &finished.id,
                     finished.attempt,
                     consumer.as_deref(),
                     matches!(&result.outcome, StepExecutionOutcome::InfraFailedWithReason { reason }
                             if reason.code == "test.cleanup-uncertain"),
                     node.and_then(|node| node.payload().built_in_kind()) == Some(crate::config::StepKind::Prepare),
-                )?;
+                    )?;
+                }
                 if let Some(consumer) = consumer {
                     store.mark_consumer_unsafe(&consumer)
                 } else {

@@ -546,12 +546,18 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             }]);
             state["container_observations"] = serde_json::json!([{
                 "stage": "v8.test.va.2", "attempt": 1, "operation": uuid::Uuid::new_v4(),
-                "id": "a".repeat(64), "name": "owned-test-container", "docker": docker,
+                "id": "", "name": "owned-test-container", "docker": docker,
                 "step_label": "v8-test-va-2-attempt-1",
             }]);
             fs::write(&run, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
             let docker = fake_docker(&temp);
             let marker = temp.path().join("recoverable-container");
+            let absent = Command::new(&binary)
+                .env("V8_CI_DOCKER", &docker)
+                .args(["--policy", policy.to_str().unwrap(), "continue", "--context",
+                    context.to_str().unwrap(), "--through", "v8.cleanup"])
+                .assert().code(3);
+            assert!(String::from_utf8_lossy(&absent.get_output().stderr).contains("cleanup is uncertain"));
             let id = "a".repeat(64);
             let owner = format!("{id}|/owned-test-container|{}|v8-test-va-2-attempt-1", root.file_name().unwrap().to_string_lossy());
             fs::write(&marker, format!("{id}|/owned-test-container|foreign-run|v8-test-va-2-attempt-1")).unwrap();
@@ -575,7 +581,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 assert_eq!(state["database_payloads"], serde_json::json!([]));
             }
             let trace = fs::read_to_string(temp.path().join("docker-calls.log")).unwrap();
-            assert_eq!(trace.lines().filter(|line| line.contains("ps --all")).count(), 6);
+            assert_eq!(trace.lines().filter(|line| line.contains("ps --all")).count(), 9);
             assert_eq!(trace.lines().filter(|line| line.contains(&format!("rm --force --volumes {id}"))).count(), 1);
             assert!(!marker.exists());
             assert!(root.join("results/publications/report.publish/result.json").is_file());

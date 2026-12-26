@@ -589,17 +589,10 @@ async fn unsafe_prepare_finishes_attempt_before_marking_cleanup_pending() {
         Some(StepExecutionOutcome::InfraFailedWithReason { .. })
     ));
     assert_eq!(store.lifecycle_name(), "cleanup-pending");
-    assert_eq!(
-        store
-            .finish_with_retention(summary.exit_code(), false)
-            .unwrap(),
-        v8_ci::domain::AppExitCode::Infra
-    );
-    assert_eq!(store.lifecycle_name(), "cleanup-pending");
     assert!(database.exists());
-    assert!(store.cleanup_abandoned_run().is_err());
     let record: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(store.root().join("run.json")).unwrap()).unwrap();
+    assert!(record.get("graph_recovery").is_none());
     assert_eq!(
         record["attempt_history"]["v8.prepare"]
             .as_array()

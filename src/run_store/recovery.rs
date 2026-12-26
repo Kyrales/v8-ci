@@ -431,10 +431,7 @@ impl RunStore {
                 let first = observed
                     .next()
                     .ok_or(RunStoreError::GraphRecoveryRequired)?;
-                if observed.next().is_some()
-                    || first.id.is_empty()
-                    || self.docker_identity() != Some(&first.docker)
-                {
+                if observed.next().is_some() || self.docker_identity() != Some(&first.docker) {
                     return Err(RunStoreError::GraphRecoveryRequired);
                 }
                 Ok(first.clone())

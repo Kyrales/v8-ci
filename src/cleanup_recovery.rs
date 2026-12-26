@@ -351,7 +351,7 @@ pub(crate) async fn finish(
         .await
         .map_err(crate::executor_bootstrap_error)?;
         executor
-            .reconcile_test_containers(&observations, cancellation.clone())
+            .reconcile_test_containers(&observations, store, cancellation.clone())
             .await
             .map_err(unavailable)?;
     }
