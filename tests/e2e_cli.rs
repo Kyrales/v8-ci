@@ -3297,41 +3297,49 @@ fn five_processes_continue_one_managed_run_without_checkout_or_repeating_steps()
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(states, &make)).unwrap())
     );
-    fs::write(
-        &generation_path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 1,
-            "generation": second_manifest["generation"],
-            "nonce": second_manifest["nonce"],
-            "state": "handoff-pending",
-            "attempt_id": uuid::Uuid::new_v4(),
-            "lease_deadline_unix_ms": 0,
-            "journal_cursor": 3,
-            "pending_export_sha256": pending_digest,
-            "pending_next_nonce": third_manifest["nonce"]
-        }))
-        .unwrap(),
-    )
+    let pending_generation = serde_json::to_vec_pretty(&serde_json::json!({
+        "version": 1,
+        "generation": second_manifest["generation"],
+        "nonce": second_manifest["nonce"],
+        "state": "handoff-pending",
+        "attempt_id": uuid::Uuid::new_v4(),
+        "lease_deadline_unix_ms": 0,
+        "journal_cursor": 3,
+        "pending_export_sha256": pending_digest,
+        "pending_next_nonce": third_manifest["nonce"]
+    }))
     .unwrap();
-    Command::new(&binary)
-        .env("V8_CI_RUNNER", &runner)
-        .env("V8_CI_DESIGNER", &runner)
-        .env("V8_CI_IBCMD", &runner)
-        .args([
-            "--policy",
-            policy.to_str().unwrap(),
-            "continue",
-            "--handoff",
-            second.to_str().unwrap(),
-            "--context",
-            context.to_str().unwrap(),
-            "--through",
-            "v8.make.cf",
-            "--handoff-out",
-            third.to_str().unwrap(),
-        ])
-        .assert()
-        .success();
+    let original_manifest = fs::read(third.join("handoff.json")).unwrap();
+    let continue_export = || {
+        fs::write(&generation_path, &pending_generation).unwrap();
+        Command::new(&binary)
+            .env("V8_CI_RUNNER", &runner)
+            .env("V8_CI_DESIGNER", &runner)
+            .env("V8_CI_IBCMD", &runner)
+            .args([
+                "--policy",
+                policy.to_str().unwrap(),
+                "continue",
+                "--handoff",
+                second.to_str().unwrap(),
+                "--context",
+                context.to_str().unwrap(),
+                "--through",
+                "v8.make.cf",
+                "--handoff-out",
+                third.to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(third.join("handoff.json")).unwrap(),
+            original_manifest
+        );
+    };
+    continue_export();
+    // A replacement job can have the receipt but no copy of the output directory.
+    fs::rename(&third, temp.path().join("original-third")).unwrap();
+    continue_export();
     Command::new(&binary)
         .env("V8_CI_RUNNER", &runner)
         .env("V8_CI_DESIGNER", &runner)

@@ -179,12 +179,9 @@ impl HandoffExporter {
 fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
     let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
     let object = value.as_object_mut().ok_or(HandoffError::InvalidManifest)?;
-    if object.contains_key("graph_recovery") {
-        // The export receipt itself advances the private RunStore revision.
-        // It must not change previously exported bytes during ExportOnly.
-        object.remove("version");
-    }
+    // Saving the export receipt advances this revision without changing the exported run data.
     for private in [
+        "version",
         "database_payloads",
         "publication",
         "publication_failure",
