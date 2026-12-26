@@ -9,6 +9,10 @@ pub(crate) struct GraphRecovery {
     pub(crate) cleanup: Option<StepId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) result_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) result_staging: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) reconciled_containers: BTreeSet<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,6 +50,12 @@ pub(crate) struct ContainerObservation {
     pub(crate) step_label: String,
     #[serde(default)]
     pub(crate) confirmed: bool,
+}
+
+fn recovery_result_staging_path(staging: Uuid) -> PathBuf {
+    Path::new("staging")
+        .join(staging.to_string())
+        .join("report.json")
 }
 
 impl RunRecord {
@@ -225,28 +235,42 @@ impl RunStore {
         }
         self.recover_publication()?;
         let destination_path = "results/publications/report.publish/result.json";
-        if let Some(expected) = &self.record.graph_recovery.as_ref().unwrap().result_sha256
-            && self
+        let recovery = self.record.graph_recovery.as_ref().unwrap();
+        let destination = ArtifactDestination::new(Path::new(destination_path))?;
+        if let Some(expected) = &recovery.result_sha256 {
+            if self
                 .record
                 .artifacts
                 .get(destination_path)
                 .is_some_and(|entry| &entry.sha256 == expected)
-            && self.registered_artifact_path(destination_path)?.is_some()
-        {
+                && self.registered_artifact_path(destination_path)?.is_some()
+            {
+                return self.recovery_report(RecoveryPublication::Complete);
+            }
+            let staging = recovery
+                .result_staging
+                .ok_or(RunStoreError::GraphRecoveryRequired)?;
+            let relative = recovery_result_staging_path(staging);
+            let expected = expected.clone();
+            self.publish_artifact_unchecked(
+                &self.root.join(relative),
+                &destination,
+                Some(&expected),
+            )?;
             return self.recovery_report(RecoveryPublication::Complete);
         }
         let safe_result: serde_json::Value =
             serde_json::from_str(&self.redactions.redact(&serde_json::to_string(value)?))?;
-        let relative = Path::new("staging")
-            .join(Uuid::new_v4().to_string())
-            .join("report.json");
+        let staging = Uuid::new_v4();
+        let relative = recovery_result_staging_path(staging);
         ensure_parent_dirs(&self.dir, &self.root, &relative)?;
         atomic_json(&self.dir, &self.root, &relative, &safe_result)?;
         let digest = hash_file(&self.dir, &relative)?;
-        self.record.graph_recovery.as_mut().unwrap().result_sha256 = Some(digest);
+        let recovery = self.record.graph_recovery.as_mut().unwrap();
+        recovery.result_sha256 = Some(digest.clone());
+        recovery.result_staging = Some(staging);
         self.persist()?;
-        let destination = ArtifactDestination::new(Path::new(destination_path))?;
-        self.publish_artifact_unchecked(&self.root.join(relative), &destination)?;
+        self.publish_artifact_unchecked(&self.root.join(relative), &destination, Some(&digest))?;
         self.recovery_report(RecoveryPublication::Complete)
     }
 
@@ -276,7 +300,8 @@ impl RunStore {
         drop(file);
         let destination =
             ArtifactDestination::new(Path::new("results/publications/report.publish/report.html"))?;
-        let metadata = self.publish_artifact_unchecked(&self.root.join(relative), &destination)?;
+        let metadata =
+            self.publish_artifact_unchecked(&self.root.join(relative), &destination, None)?;
         Ok(metadata.relative_path)
     }
 
@@ -419,7 +444,7 @@ impl RunStore {
         {
             return Err(RunStoreError::GraphRecoveryRequired);
         }
-        blockers
+        let observed = blockers
             .iter()
             .filter(|blocker| blocker.docker_test)
             .map(|blocker| {
@@ -436,7 +461,28 @@ impl RunStore {
                 }
                 Ok(first.clone())
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(observed
+            .into_iter()
+            .filter(|entry| {
+                !self.graph_recovery().is_some_and(|recovery| {
+                    recovery.reconciled_containers.contains(&entry.operation)
+                })
+            })
+            .collect())
+    }
+
+    pub(crate) fn record_reconciled_container(
+        &mut self,
+        operation: Uuid,
+    ) -> Result<(), RunStoreError> {
+        let recovery = self
+            .record
+            .graph_recovery
+            .as_mut()
+            .ok_or(RunStoreError::GraphRecoveryRequired)?;
+        recovery.reconciled_containers.insert(operation);
+        self.persist()
     }
 
     fn matches_prepare_workspace(&self, blocker: &CleanupBlocker) -> bool {
@@ -570,6 +616,32 @@ mod tests {
     }
 
     #[test]
+    fn recovery_publishes_only_the_staged_result_after_interrupt() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        store.defer_graph_cleanup(AppExitCode::Infra).unwrap();
+        let staged = Uuid::new_v4();
+        let relative = recovery_result_staging_path(staged);
+        ensure_parent_dirs(&store.dir, &store.root, &relative).unwrap();
+        let expected = br#"{"partial":true,"emailable":"oversized"}"#;
+        let path = store.root.join(&relative);
+        let recovery = store.record.graph_recovery.as_mut().unwrap();
+        recovery.result_staging = Some(staged);
+        recovery.result_sha256 = Some(format!("{:x}", Sha256::digest(expected)));
+        store.persist().unwrap();
+        let replacement = serde_json::json!({"partial": true, "emailable": "cancelled"});
+        assert!(store.publish_recovery_result(&replacement).is_err());
+        std::fs::write(&path, b"tampered").unwrap();
+        assert!(store.publish_recovery_result(&replacement).is_err());
+        std::fs::write(path, expected).unwrap();
+        store.publish_recovery_result(&replacement).unwrap();
+        assert_eq!(
+            std::fs::read(store.root.join("results/publications/report.publish/result.json")).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn pending_remote_publication_survives_reopen() {
         let value = RecoveryPublication::Sending {
             operation: Uuid::new_v4(),
@@ -629,10 +701,16 @@ mod tests {
         assert!(store.recovery_containers().is_err());
         store.confirm_test_container(earlier_operation).unwrap();
         store.observe_test_container(observer(&second, 2)).unwrap();
-        assert_eq!(store.recovery_containers().unwrap().len(), 2);
-        store
-            .record_cleanup_blocker(&second, 2, None, false, false)
-            .unwrap();
+        let observations = store.recovery_containers().unwrap();
+        assert_eq!(observations.len(), 2);
+        store.defer_graph_cleanup(AppExitCode::Infra).unwrap();
+        store.record_reconciled_container(observations[0].operation).unwrap();
+        let pending = store.recovery_containers().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].operation, observations[1].operation);
+        store.record_reconciled_container(observations[1].operation).unwrap();
+        assert!(store.recovery_containers().unwrap().is_empty());
+        store.record.container_observations.retain(|entry| entry.operation != observations[0].operation);
         assert!(store.recovery_containers().is_err());
     }
 

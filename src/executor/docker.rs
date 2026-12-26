@@ -1258,6 +1258,9 @@ impl<'a> DockerExecutor<'a> {
                         });
                     }
                 }
+                store.record_reconciled_container(entry.operation).map_err(|error| {
+                    ExecutorError::CleanupObservation(error.to_string())
+                })?;
             }
             Ok(())
         };

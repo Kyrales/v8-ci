@@ -2711,13 +2711,14 @@ impl RunStore {
         destination: &ArtifactDestination,
     ) -> Result<ArtifactMetadata, RunStoreError> {
         self.ensure_running("publish artifact")?;
-        self.publish_artifact_unchecked(staged, destination)
+        self.publish_artifact_unchecked(staged, destination, None)
     }
 
     fn publish_artifact_unchecked(
         &mut self,
         staged: &Path,
         destination: &ArtifactDestination,
+        expected_sha256: Option<&str>,
     ) -> Result<ArtifactMetadata, RunStoreError> {
         let staged_relative =
             staged
@@ -2736,7 +2737,7 @@ impl RunStore {
             .map_err(|source| io_error("stabilize staged artifact", &staged_relative, source))?;
         reject_reparse_chain(&self.dir, &staged_relative)?;
         let (metadata, sha256) = sync_and_hash(&self.dir, &staged_relative)?;
-        if !metadata.is_file() {
+        if !metadata.is_file() || expected_sha256.is_some_and(|expected| sha256 != expected) {
             return Err(RunStoreError::InvalidArtifactSource {
                 path: staged_relative,
             });
@@ -3313,6 +3314,8 @@ impl RunStore {
             report: None,
             cleanup: None,
             result_sha256: None,
+            result_staging: None,
+            reconciled_containers: BTreeSet::new(),
         }));
         self.record.cumulative_exit = Some(exit);
         self.mark_cleanup_pending(

@@ -516,6 +516,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
                 report: &'a serde_json::Value,
                 cleanup: &'a serde_json::Value,
                 result_sha256: &'a serde_json::Value,
+                result_staging: &'a serde_json::Value,
             }
             let manifest = |folder: &std::path::Path| -> v8_ci::continuation::HandoffManifestV1 {
                 serde_json::from_slice(&fs::read(folder.join("handoff.json")).unwrap()).unwrap()
@@ -526,7 +527,13 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             let checkpoint = &state["graph_recovery"];
             let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&(
                 &outgoing.frontier,
-                RecoveryCheckpoint { exit: &checkpoint["exit"], report: &checkpoint["report"], cleanup: &checkpoint["cleanup"], result_sha256: &checkpoint["result_sha256"] },
+                RecoveryCheckpoint {
+                    exit: &checkpoint["exit"],
+                    report: &checkpoint["report"],
+                    cleanup: &checkpoint["cleanup"],
+                    result_sha256: &checkpoint["result_sha256"],
+                    result_staging: &checkpoint["result_staging"],
+                },
                 &outgoing.artifacts,
             )).unwrap()));
             let path = find_file_option(root, "generation.json").unwrap();
@@ -1800,13 +1807,38 @@ fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
 
 fn fake_allure_server_with_marker(partial: bool, disconnect: bool, deny_creation: bool) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Allure listener");
+    listener.set_nonblocking(true).expect("Allure listener mode");
     let service_url = format!(
         "http://{}/",
         listener.local_addr().expect("listener address")
     );
     let server = std::thread::spawn(move || {
-        for _ in 0..6 {
-            let (mut stream, _) = listener.accept().expect("Allure request");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        for received in 0..6 {
+            let mut stream = loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Allure received {received} requests before timeout"
+                );
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => {
+                        panic!("Allure received {received} requests before accept failed: {error}")
+                    }
+                }
+            };
+            stream.set_nonblocking(false).expect("Allure stream mode");
+            let remaining = (deadline - std::time::Instant::now())
+                .max(std::time::Duration::from_millis(1));
+            stream
+                .set_read_timeout(Some(remaining))
+                .expect("Allure read timeout");
+            stream
+                .set_write_timeout(Some(remaining))
+                .expect("Allure write timeout");
             let request = read_e2e_http_request(&mut stream);
             let line = String::from_utf8_lossy(&request);
             if deny_creation && line.starts_with("POST /allure-docker-service/projects") {
