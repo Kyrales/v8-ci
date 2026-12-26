@@ -60,6 +60,8 @@ pub(crate) struct ContainerObservation {
     pub(crate) step_label: String,
     #[serde(default)]
     pub(crate) confirmed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) confirmation_write_failed: bool,
 }
 
 fn recovery_result_staging_path(staging: Uuid) -> PathBuf {
@@ -77,7 +79,7 @@ impl RunRecord {
                     || self
                         .container_observations
                         .iter()
-                        .any(|entry| !entry.confirmed)
+                        .any(|entry| !entry.confirmed || entry.confirmation_write_failed)
             }
         }
     }
@@ -422,16 +424,21 @@ impl RunStore {
     }
 
     pub(crate) fn confirm_test_container(&mut self, operation: Uuid) -> Result<(), RunStoreError> {
-        let Some(entry) = self
+        let Some(index) = self
             .record
             .container_observations
-            .iter_mut()
-            .find(|entry| entry.operation == operation)
+            .iter()
+            .position(|entry| entry.operation == operation)
         else {
             return Ok(());
         };
-        entry.confirmed = true;
-        self.persist()
+        self.record.container_observations[index].confirmed = true;
+        if let Err(error) = self.persist() {
+            // A later scheduler write can save this proof together with the blocker.
+            self.record.container_observations[index].confirmation_write_failed = true;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn record_observed_container_id(
@@ -462,7 +469,7 @@ impl RunStore {
                 .iter()
                 .any(|blocker| !blocker.docker_test && !self.matches_prepare_workspace(blocker))
             || self.record.container_observations.iter().any(|entry| {
-                !entry.confirmed
+                (!entry.confirmed || entry.confirmation_write_failed)
                     && !blockers.iter().any(|blocker| {
                         blocker.step == entry.stage && blocker.attempt == entry.attempt
                     })
@@ -500,7 +507,7 @@ impl RunStore {
                 let mut observed = self.record.container_observations.iter().filter(|entry| {
                     entry.stage == blocker.step
                         && entry.attempt == blocker.attempt
-                        && !entry.confirmed
+                        && (!entry.confirmed || entry.confirmation_write_failed)
                 });
                 let first = observed
                     .next()
@@ -514,7 +521,7 @@ impl RunStore {
         Ok(observed
             .into_iter()
             .filter(|entry| {
-                !self.graph_recovery().is_some_and(|recovery| {
+                !entry.confirmed && !self.graph_recovery().is_some_and(|recovery| {
                     recovery.reconciled_containers.contains(&entry.operation)
                 })
             })
@@ -787,6 +794,7 @@ mod tests {
             docker: docker.clone(),
             step_label: String::new(),
             confirmed: false,
+            confirmation_write_failed: false,
         };
         store.observe_test_container(observer(&first, 2)).unwrap();
         let earlier = observer(&second, 1);
@@ -845,6 +853,46 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_write_preserves_docker_confirmation_without_a_container_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let docker = DockerIdentity {
+            context: "ci".into(),
+            endpoint: "unix:///var/run/docker.sock".into(),
+            image_id: "sha256:image".into(),
+        };
+        store.record.docker_identity = Some(docker.clone());
+        let stage = StepId::new("v8.test.va.3");
+        store.record.states.insert(stage.as_str().into(), StepState::Running);
+        let operation = Uuid::new_v4();
+        store.observe_test_container(ContainerObservation {
+            stage: stage.clone(),
+            attempt: 1,
+            operation,
+            id: String::new(),
+            name: "test-container".into(),
+            docker,
+            step_label: String::new(),
+            confirmed: false,
+            confirmation_write_failed: false,
+        }).unwrap();
+        let record = store.root().join(RUN_FILE);
+        let backup = store.root().join("run-backup.json");
+        std::fs::rename(&record, &backup).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        assert!(store.confirm_test_container(operation).is_err());
+        assert!(store.graph_cleanup_was_interrupted());
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::rename(backup, &record).unwrap();
+        store.record_cleanup_blocker(&stage, 1, None, true, false).unwrap();
+        store.defer_graph_cleanup(AppExitCode::Infra).unwrap();
+        store.record = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+        assert!(store.recovery_containers().unwrap().is_empty());
+        store.record.container_observations[0].confirmation_write_failed = false;
+        assert!(store.recovery_containers().is_err());
+    }
+
+    #[test]
     fn interrupted_container_operation_protects_resources_before_worker_finishes() {
         let temp = tempfile::tempdir().unwrap();
         let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
@@ -870,6 +918,7 @@ mod tests {
                 docker,
                 step_label: String::new(),
                 confirmed: false,
+                confirmation_write_failed: false,
             })
             .unwrap();
         assert!(store.graph_cleanup_was_interrupted());

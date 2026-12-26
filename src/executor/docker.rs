@@ -926,6 +926,7 @@ impl<'a> DockerExecutor<'a> {
                         docker: docker.clone(),
                         step_label: command.id.step().to_owned(),
                         confirmed: false,
+                        confirmation_write_failed: false,
                     })
                 })
                 .map_err(|error| ExecutorError::CleanupObservation(error.to_string()))?;
