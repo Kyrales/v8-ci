@@ -340,6 +340,10 @@ impl RunStore {
         }
     }
 
+    pub(crate) fn save_full_recovery_report(&self, report: &serde_json::Value) -> Result<(), RunStoreError> {
+        atomic_json(&self.dir, &self.root, Path::new("recovery-report.full.json"), report)
+    }
+
     pub(crate) fn projected_recovery_export(
         &self,
         html_size: Option<u64>,

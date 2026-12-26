@@ -232,6 +232,16 @@ fn cli_partial_report_can_finish_staged_result_without_allure_configuration() {
 }
 
 #[test]
+fn cli_partial_report_checks_secrets_when_resuming_a_completed_report() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-resumed-secret");
+}
+
+#[test]
+fn cli_partial_report_exports_compact_result_when_allure_returns_a_long_url() {
+    graph_segment_then_report("--before", "report.publish", "cleanup-pending-long-url");
+}
+
+#[test]
 fn cli_partial_report_can_retry_after_allure_denies_cleanup_of_new_project() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-denied-clean");
 }
@@ -240,6 +250,8 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     let recover = scenario.starts_with("cleanup-pending");
     let first_export = scenario == "cleanup-pending-first-export";
     let unstarted = scenario == "cleanup-pending-unstarted";
+    let resumed_secret = scenario == "cleanup-pending-resumed-secret";
+    let long_url = scenario == "cleanup-pending-long-url";
     let staged_result = (scenario == "cleanup-pending-staged")
         .then_some(br#"{"partial":true,"publication":{"outcome":"dry-run"}}"#);
     let ambiguous = scenario == "cleanup-pending-ambiguous";
@@ -251,7 +263,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     let oversized_html = scenario == "cleanup-pending-oversized-html";
     let report_budget = scenario == "cleanup-pending-report-budget";
     let live = scenario == "cleanup-pending-live" || ambiguous || denied.is_some()
-        || oversized_html || report_budget;
+        || oversized_html || report_budget || long_url;
     let temp = tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     for directory in ["workspace", "state", "exports", "locks", "tools"] {
@@ -282,11 +294,17 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         if live {
             yaml = yaml.replace("publish_mode: dry-run", "publish_mode: live");
         }
+        if resumed_secret {
+            yaml = yaml.replace(
+                "      publish_mode: dry-run",
+                "      auth: {enabled: true, username: ci, password: '${RECOVERY_TEST_SECRET}'}\n      publish_mode: dry-run",
+            );
+        }
         fs::write(&config, yaml).unwrap();
     }
     let policy = temp.path().join("policy.yaml");
     fs::write(&policy, format!("continuation:\n  managed_state_roots: {{ default: '{}' }}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: graph-test\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n", slash(&temp.path().join("state")), slash(&temp.path().join("exports")), slash(&temp.path().join("locks")), slash(binary.parent().unwrap()))).unwrap();
-    if oversized_html {
+    if oversized_html || long_url {
         let text = fs::read_to_string(&policy).unwrap()
             .replace("max_handoff_bytes: 1048576", "max_handoff_bytes: 102400")
             .replace("max_handoff_file_bytes: 524288", "max_handoff_file_bytes: 102400");
@@ -295,7 +313,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     let policy_yaml = fs::read_to_string(&policy).unwrap();
     fs::write(
         &policy,
-        format!("allowed_env: [LATER_REPORT_URL]\n{policy_yaml}"),
+        format!("allowed_env: [LATER_REPORT_URL, RECOVERY_TEST_SECRET]\n{policy_yaml}"),
     )
     .unwrap();
     let context = temp.path().join("context.json");
@@ -384,6 +402,23 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         first_state["lifecycle"] = serde_json::json!({"phase": "cleanup-pending"});
         first_state["graph_recovery"] =
             serde_json::json!({"exit": "infra", "report": null, "cleanup": null});
+        if resumed_secret {
+            let result_path = "results/publications/report.publish/result.json";
+            let result = br#"{"partial":true,"publication":{"outcome":"disabled"}}"#;
+            let root = first_run.parent().unwrap();
+            let destination = root.join(result_path);
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            fs::write(destination, result).unwrap();
+            let digest = format!("{:x}", Sha256::digest(result));
+            first_state["artifacts"][result_path] = serde_json::json!({
+                "relative_path": result_path, "size": result.len(), "sha256": digest,
+            });
+            first_state["graph_recovery"]["result_sha256"] = digest.into();
+            first_state["graph_recovery"]["report"] = serde_json::json!({"state": "complete"});
+            let secret_path = first_state["artifacts"].as_object().unwrap().keys()
+                .find(|path| path.starts_with("results/tests/")).unwrap();
+            fs::write(root.join(secret_path), b"recovery-secret-canary").unwrap();
+        }
         if let Some(result) = staged_result {
             let staging = uuid::Uuid::new_v4();
             let path = first_run.parent().unwrap().join("staging").join(staging.to_string());
@@ -525,7 +560,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             assert_eq!(generation.generation, 1);
             assert_eq!(generation.state, v8_ci::continuation::GenerationState::Ready);
         }
-        if !live && !unstarted && !first_export {
+        if !live && !unstarted && !first_export && !resumed_secret {
             let path = find_file_option(first_run.parent().unwrap(), "generation.json").unwrap();
             let mut generation: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             let number = generation["generation"].as_u64().unwrap();
@@ -558,6 +593,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             }
             fs::write(&first_run, serde_json::to_vec_pretty(&first_state).unwrap()).unwrap();
         }
+        if !resumed_secret {
         let cleanup = Command::new(&binary)
             .args([
                 "--policy",
@@ -574,6 +610,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             String::from_utf8_lossy(&cleanup.get_output().stderr)
                 .contains("publish the partial report before cleanup")
         );
+        }
         if !live {
             let manifest = first.join("handoff.json");
             let original = fs::read(&manifest).unwrap();
@@ -604,11 +641,13 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         fs::write(&policy, policy_yaml).unwrap();
     }
     let mut allure = (live && !report_budget)
-        .then(|| fake_allure_server_with_marker(true, ambiguous, denied, false, oversized_html));
+        .then(|| fake_allure_server_with_marker(true, ambiguous, denied, false, oversized_html, long_url));
     let mut report_command = Command::new(&binary);
     report_command.env("V8_CI_RUNNER", &runner);
     if let Some(listener) = &no_requests {
         report_command.env("LATER_REPORT_URL", format!("http://{}/", listener.local_addr().unwrap()));
+    } else if resumed_secret {
+        report_command.env_remove("LATER_REPORT_URL").env("RECOVERY_TEST_SECRET", "recovery-secret-canary");
     } else if staged_result.is_some() {
         report_command.env_remove("LATER_REPORT_URL");
     } else {
@@ -641,6 +680,12 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         } else {
             0
         });
+    if resumed_secret {
+        let stderr = String::from_utf8_lossy(&report_attempt.get_output().stderr);
+        assert!(stderr.contains("handoff contains a configured secret value"), "{stderr}");
+        assert!(!second.exists());
+        return;
+    }
     if let Some(listener) = no_requests {
         let stderr = String::from_utf8_lossy(&report_attempt.get_output().stderr);
         assert!(stderr.contains("partial report result exceeds the handoff budget"), "{stderr}");
@@ -663,7 +708,7 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         generation["lease_deadline_unix_ms"] = 0.into();
         fs::write(&path, serde_json::to_vec_pretty(&generation).unwrap()).unwrap();
         let project_exists = scenario == "cleanup-pending-denied-clean";
-        let (url, server) = fake_allure_server_with_marker(true, false, None, project_exists, false);
+        let (url, server) = fake_allure_server_with_marker(true, false, None, project_exists, false, false);
         Command::new(&binary).env("LATER_REPORT_URL", url)
             .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
                 "--context", context.to_str().unwrap(), "--through", "report.publish",
@@ -733,7 +778,15 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
             report["publication"]["outcome"],
             if live { "published" } else { "dry-run" }
         );
-        if oversized_html {
+        if long_url {
+            assert_eq!(report["report_url_omitted"], true);
+            assert_eq!(report["publication"]["report_url"], "");
+            let local: serde_json::Value = serde_json::from_slice(
+                &fs::read(root.join("recovery-report.full.json")).unwrap(),
+            ).unwrap();
+            assert_eq!(local["publication"]["report_url"].as_str().unwrap(), long_allure_report_url());
+            assert!(!second.join("recovery-report.full.json").exists());
+        } else if oversized_html {
             assert_eq!(report["publication"]["report_url"], "https://reports.invalid/e2e");
             assert_eq!(report["publication"]["emailable"]["reason"], "oversized");
             assert!(!second.join("results/publications/report.publish/report.html").exists());
@@ -2080,7 +2133,11 @@ fn windows_ci_runtime_does_not_resolve_or_send_telegram() {
 }
 
 fn fake_allure_server() -> (String, std::thread::JoinHandle<()>) {
-    fake_allure_server_with_marker(false, false, None, false, false)
+    fake_allure_server_with_marker(false, false, None, false, false, false)
+}
+
+fn long_allure_report_url() -> String {
+    format!("https://reports.invalid/{}", "a".repeat(110_000))
 }
 
 fn fake_allure_server_with_marker(
@@ -2089,6 +2146,7 @@ fn fake_allure_server_with_marker(
     denied: Option<&'static str>,
     project_exists: bool,
     oversized_html: bool,
+    long_url: bool,
 ) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("Allure listener");
     listener.set_nonblocking(true).expect("Allure listener mode");
@@ -2098,6 +2156,9 @@ fn fake_allure_server_with_marker(
     );
     let server = std::thread::spawn(move || {
         let mut html = b"<html>exact e2e report</html>".to_vec();
+        let report_response = serde_json::to_vec(&serde_json::json!({"data": {"report_url":
+            if long_url { long_allure_report_url() } else { "https://reports.invalid/e2e".into() }
+        }})).unwrap();
         if oversized_html {
             html.resize(102_400, b' ');
         }
@@ -2156,7 +2217,7 @@ fn fake_allure_server_with_marker(
                 } else if line.starts_with("GET /allure-docker-service/generate-report") {
                     (
                         "application/json",
-                        b"{\"data\":{\"report_url\":\"https://reports.invalid/e2e\"}}",
+                        &report_response,
                     )
                 } else if line.starts_with("GET /allure-docker-service/emailable-report/export") {
                     ("text/html; charset=utf-8", &html)

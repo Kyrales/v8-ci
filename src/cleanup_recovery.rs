@@ -5,7 +5,7 @@ use crate::config::{
 };
 use crate::continuation::{
     GenerationLease, GenerationState, GenerationStore, HandoffArtifact, HandoffError,
-    HandoffExporter, HandoffManifestV1, RunIdentity, sanitized_run_diagnostic,
+    HandoffExporter, HandoffManifestV1, RunIdentity,
 };
 use crate::domain::{AppExitCode, Plan, PlanPrefix, StepId, StepPayload, StepState};
 use crate::executor::{DockerExecutionOptions, DockerExecutor, ExecutorLayout};
@@ -23,6 +23,25 @@ use uuid::Uuid;
 
 pub(crate) fn unavailable(error: impl std::fmt::Display) -> AppError {
     AppError::Unavailable(error.to_string())
+}
+
+pub(crate) fn report_export_redactions(
+    snapshot: &CanonicalConfigSnapshot,
+    policy: &HostPolicy,
+    context: &CiContext,
+) -> Result<RedactionSet, AppError> {
+    let raw = snapshot
+        .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    crate::config::resolve_report_export_redactions(
+        raw,
+        Selection {
+            profile: snapshot.selected_profile.clone(),
+            pipeline: Some(snapshot.selected_pipeline.clone()),
+        },
+        policy,
+    )
+    .map_err(crate::config_error)
 }
 
 pub(crate) fn reexport_initial_handoff(
@@ -200,6 +219,12 @@ pub(crate) async fn report(
         .graph_recovery()
         .ok_or_else(|| unavailable("missing graph recovery record"))?;
     let exit = recovery.exit;
+    if !matches!(recovery.report, Some(RecoveryPublication::Sending { .. }))
+        && (recovery.report.is_some() || recovery.result_sha256.is_some())
+    {
+        store.set_redactions(report_export_redactions(snapshot, policy, context)?);
+    }
+    let recovery = store.graph_recovery().expect("graph recovery record");
     match &recovery.report {
         Some(RecoveryPublication::Sending { .. }) => {
             return Err(uncertain_publication(store).expect("pending publication"));
@@ -303,13 +328,14 @@ pub(crate) async fn report(
                         report_url: String::new(),
                         files: crate::integrations::allure::file_names(&files),
                         emailable: EmailableReport::Unavailable {
-                            reason: EmailableUnavailableReason::Empty,
+                                reason: EmailableUnavailableReason::SensitiveContent,
                         },
                     };
                     store.redact_recovery_publication(&mut minimum);
                     let minimum = serde_json::json!({
                         "partial": true,
                         "publication": minimum,
+                        "report_url_omitted": true,
                     });
                     ensure_recovery_report_fits(store, policy.continuation(), target, &minimum)?;
                 }
@@ -401,8 +427,20 @@ fn complete_recovery_report(
     frontier: &StepId,
     result: &serde_json::Value,
 ) -> Result<(), AppError> {
-    ensure_recovery_report_fits(store, policy, frontier, result)?;
-    store.publish_recovery_result(result).map_err(unavailable)
+    if report_fits_handoff(store, policy, frontier, None, result)? {
+        return store.publish_recovery_result(result).map_err(unavailable);
+    }
+    if result["publication"]["outcome"] == "published"
+        && result["publication"]["report_url"].as_str().is_some_and(|url| !url.is_empty())
+    {
+        let mut compact = result.clone();
+        compact["publication"]["report_url"] = "".into();
+        compact["report_url_omitted"] = true.into();
+        ensure_recovery_report_fits(store, policy, frontier, &compact)?;
+        store.save_full_recovery_report(result).map_err(unavailable)?;
+        return store.publish_recovery_result(&compact).map_err(unavailable);
+    }
+    Err(unavailable("partial report result exceeds the handoff budget"))
 }
 
 fn ensure_recovery_report_fits(
@@ -461,27 +499,22 @@ fn report_fits_handoff(
     if html_size.is_some_and(|size| size > policy.max_handoff_file_bytes) {
         return Ok(false);
     }
-    let mut artifacts = match HandoffExporter::source_artifacts(
-        policy,
-        store.root(),
-        &store.portable_artifact_paths(),
-    ) {
-        Ok(artifacts) => artifacts,
-        Err(HandoffError::LimitExceeded) => return Ok(false),
-        Err(error) => return Err(unavailable(error)),
-    };
     let (outputs, projected_run) = store
         .projected_recovery_export(html_size, result)
         .map_err(unavailable)?;
     if projected_run.len() as u64 > policy.max_handoff_file_bytes {
         return Ok(false);
     }
-    let diagnostic = sanitized_run_diagnostic(projected_run).map_err(unavailable)?;
-    let run = artifacts
-        .iter_mut()
-        .find(|artifact| artifact.path == Path::new("run.json"))
-        .ok_or_else(|| unavailable("missing run diagnostic"))?;
-    run.size = diagnostic.len() as u64;
+    let mut artifacts = match HandoffExporter::source_artifacts_with_diagnostic(
+        policy,
+        store.root(),
+        &store.portable_artifact_paths(),
+        Some(&projected_run),
+    ) {
+        Ok(artifacts) => artifacts,
+        Err(HandoffError::LimitExceeded) => return Ok(false),
+        Err(error) => return Err(unavailable(error)),
+    };
     for output in outputs {
         if output.size > policy.max_handoff_file_bytes {
             return Ok(false);

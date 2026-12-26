@@ -44,6 +44,15 @@ impl HandoffExporter {
         source_root: &Path,
         transferable: &[PathBuf],
     ) -> Result<Vec<HandoffArtifact>, HandoffError> {
+        Self::source_artifacts_with_diagnostic(policy, source_root, transferable, None)
+    }
+
+    pub(crate) fn source_artifacts_with_diagnostic(
+        policy: &ContinuationPolicy,
+        source_root: &Path,
+        transferable: &[PathBuf],
+        projected_run: Option<&[u8]>,
+    ) -> Result<Vec<HandoffArtifact>, HandoffError> {
         let paths = FIXED_FILES
             .into_iter()
             .map(PathBuf::from)
@@ -55,11 +64,15 @@ impl HandoffExporter {
             .into_iter()
             .map(|path| {
                 validate_whitelisted_path(&path)?;
-                let bytes = read_source_file(&root, &path, policy.max_handoff_file_bytes)?;
                 let bytes = if path == Path::new("run.json") {
+                    let bytes = if let Some(projected_run) = projected_run {
+                        projected_run.to_vec()
+                    } else {
+                        read_source_file(&root, &path, policy.max_handoff_file_bytes)?
+                    };
                     sanitized_run_diagnostic(bytes)?
                 } else {
-                    bytes
+                    read_source_file(&root, &path, policy.max_handoff_file_bytes)?
                 };
                 Ok(HandoffArtifact {
                     path,
@@ -234,7 +247,9 @@ fn handoff_contains_secret(
         }
         if let Some(fields) = result.get("publication")
             && let Ok(publication) = serde_json::from_value::<ReportPublication>(fields.clone())
-            && result == json!({"partial": true, "publication": &publication})
+            && (result == json!({"partial": true, "publication": &publication})
+                || (matches!(&publication, ReportPublication::Published { report_url, .. } if report_url.is_empty())
+                    && result == json!({"partial": true, "publication": &publication, "report_url_omitted": true})))
         {
             let contains = |value: &str| redactions.contains_secret_bytes(value.as_bytes());
             return Ok(match publication {
@@ -306,7 +321,7 @@ fn handoff_secret_check_distinguishes_report_structure_from_external_values() {
     ).unwrap());
 }
 
-pub(crate) fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
+fn sanitized_run_diagnostic(bytes: Vec<u8>) -> Result<Vec<u8>, HandoffError> {
     let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
     let object = value.as_object_mut().ok_or(HandoffError::InvalidManifest)?;
     // Saving the export receipt advances this revision without changing the exported run data.

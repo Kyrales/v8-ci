@@ -1706,8 +1706,16 @@ async fn continue_pipeline(
             profile: snapshot.selected_profile.clone(),
             pipeline: Some(snapshot.selected_pipeline.clone()),
         };
-        let config = config::resolve_config_for_segment(raw, selection, &[], policy)
-            .map_err(config_error)?;
+        let redactions = if store.graph_recovery().is_some()
+            && plan.node(&target).and_then(|node| node.payload().built_in_kind())
+                == Some(config::StepKind::ReportPublish)
+        {
+            config::resolve_report_export_redactions(raw, selection, policy).map_err(config_error)?
+        } else {
+            config::resolve_config_for_segment(raw, selection, &[], policy)
+                .map_err(config_error)?
+                .redactions
+        };
         let outcomes = store
             .state_snapshot()
             .into_iter()
@@ -1734,6 +1742,10 @@ async fn continue_pipeline(
                 store
                     .verify_handoff(exported.manifest())
                     .map_err(cleanup_recovery::unavailable)?;
+            } else if store.graph_recovery().is_some() {
+                return Err(cleanup_recovery::unavailable(
+                    "existing recovery handoff has no recorded receipt",
+                ));
             } else {
                 let expected = match expected_artifacts {
                     Some(artifacts) => artifacts,
@@ -1768,7 +1780,7 @@ async fn continue_pipeline(
                 target,
                 outcomes,
                 &transferable,
-                &config.redactions,
+                &redactions,
                 expected_artifacts.as_deref(),
                 |manifest| {
                     store
