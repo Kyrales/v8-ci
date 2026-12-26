@@ -129,6 +129,9 @@ impl HandoffExporter {
             paths.extend(transferable.iter().cloned());
             paths.sort();
             paths.dedup();
+            if recorded_artifacts.is_some_and(|expected| expected.len() != paths.len()) {
+                return Err(HandoffError::IntegrityMismatch);
+            }
             if paths.len() as u32 + 1 > policy.max_handoff_files {
                 return Err(HandoffError::LimitExceeded);
             }

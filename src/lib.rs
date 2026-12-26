@@ -1677,7 +1677,8 @@ async fn continue_pipeline(
         ..
     } = claim.action
     {
-        let actual = continuation_export_digest(&store, &target, policy.continuation())?;
+        let expected_artifacts = recovery_export_artifacts(&store, policy.continuation())?;
+        let actual = continuation_export_digest(&store, &target, expected_artifacts.as_deref())?;
         if actual != pending_export_sha256 {
             return Err(AppError::Unavailable(
                 "pending handoff export differs from durable journal".to_owned(),
@@ -1732,18 +1733,23 @@ async fn continue_pipeline(
                 store
                     .verify_handoff(exported.manifest())
                     .map_err(cleanup_recovery::unavailable)?;
-            } else if exported.manifest().outcomes != outcomes
-                || exported.manifest().artifacts
-                    != continuation::HandoffExporter::source_artifacts(
+            } else {
+                let expected = match expected_artifacts {
+                    Some(artifacts) => artifacts,
+                    None => continuation::HandoffExporter::source_artifacts(
                         policy.continuation(),
                         store.root(),
                         &store.portable_artifact_paths(),
                     )
-                    .map_err(cleanup_recovery::unavailable)?
-            {
-                return Err(cleanup_recovery::unavailable(
-                    "existing handoff differs from its export source",
-                ));
+                    .map_err(cleanup_recovery::unavailable)?,
+                };
+                if exported.manifest().outcomes != outcomes
+                    || exported.manifest().artifacts != expected
+                {
+                    return Err(cleanup_recovery::unavailable(
+                        "existing handoff differs from its export source",
+                    ));
+                }
             }
             store
                 .remember_handoff(exported.manifest())
@@ -1762,7 +1768,7 @@ async fn continue_pipeline(
                 outcomes,
                 &transferable,
                 &config.redactions,
-                None,
+                expected_artifacts.as_deref(),
                 |manifest| {
                     store
                         .remember_handoff(manifest)
@@ -1923,7 +1929,8 @@ async fn continue_pipeline(
     let output = handoff_out.ok_or_else(|| {
         AppError::Config("--handoff-out is required before the final pipeline frontier".to_owned())
     })?;
-    let pending_digest = continuation_export_digest(&store, &target, policy.continuation())?;
+    let expected_artifacts = recovery_export_artifacts(&store, policy.continuation())?;
+    let pending_digest = continuation_export_digest(&store, &target, expected_artifacts.as_deref())?;
     let pending = generations
         .mark_handoff_pending(&lease, pending_digest)
         .map_err(|error| AppError::Unavailable(error.to_string()))?;
@@ -1954,7 +1961,7 @@ async fn continue_pipeline(
         outcomes,
         &transferable,
         &redactions,
-        None,
+        expected_artifacts.as_deref(),
         |manifest| {
             store
                 .remember_handoff(manifest)
@@ -2077,19 +2084,32 @@ fn validate_handoff_state(
     Ok(())
 }
 
+fn recovery_export_artifacts(
+    store: &RunStore,
+    policy: &config::ContinuationPolicy,
+) -> Result<Option<Vec<continuation::HandoffArtifact>>, AppError> {
+    store
+        .graph_recovery()
+        .map(|_| {
+            continuation::HandoffExporter::source_artifacts(
+                policy,
+                store.root(),
+                &store.portable_artifact_paths(),
+            )
+            .map_err(cleanup_recovery::unavailable)
+        })
+        .transpose()
+}
+
 fn continuation_export_digest(
     store: &RunStore,
     frontier: &domain::StepId,
-    policy: &config::ContinuationPolicy,
+    artifacts: Option<&[continuation::HandoffArtifact]>,
 ) -> Result<String, AppError> {
     if let Some(recovery) = store.graph_recovery() {
         use sha2::{Digest, Sha256};
-        let artifacts = continuation::HandoffExporter::source_artifacts(
-            policy,
-            store.root(),
-            &store.portable_artifact_paths(),
-        )
-        .map_err(cleanup_recovery::unavailable)?;
+        let artifacts = artifacts
+            .ok_or_else(|| cleanup_recovery::unavailable("missing recovery export artifacts"))?;
         let bytes = serde_json::to_vec(&(frontier, recovery, artifacts))
             .map_err(cleanup_recovery::unavailable)?;
         return Ok(format!("{:x}", Sha256::digest(bytes)));
