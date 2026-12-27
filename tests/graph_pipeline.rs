@@ -846,3 +846,27 @@ pipelines:
         }
     }
 }
+
+#[test]
+fn gateway_end_to_end_never_adds_cleanup() {
+    for footer in ["", "      - {id: cleanup, step: v8.cleanup}\n"] {
+        let yaml = format!(r#"
+version: 2
+default_pipeline: ci
+infobase: {{type: file}}
+cleanup: {{enabled: false}}
+pipelines:
+  ci:
+    steps:
+      - {{id: prep, step: v8.prepare}}
+      - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}
+      - {{id: gate, step: gateway, phase: result, needs: [unit], then: [build]}}
+      - {{id: build, step: v8.make.cf}}
+{footer}"#);
+        let raw = serde_yaml::from_str(&yaml).unwrap();
+        let config = v8_ci::config::resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+        assert!(!config.cleanup.enabled);
+        let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
+        assert_eq!(plan.node(&StepId::new("cleanup")).is_some(), !footer.is_empty());
+    }
+}
