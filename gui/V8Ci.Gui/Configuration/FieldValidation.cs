@@ -165,6 +165,17 @@ public static class FieldValidation
                         string StepPointer(string field) => Pointer(expanded
                             ? ["pipelines", pipeline.Name, "steps", index.ToString(CultureInfo.InvariantCulture), field]
                             : ["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), field]);
+                        if (expanded && kindName == "gateway")
+                        {
+                            foreach (var property in step.EnumerateObject())
+                                if (property.Name is not ("id" or "step" or "phase" or "name" or "needs" or "success_of" or "then" or "else"))
+                                    errors.Add(new(file, StepPointer(property.Name), "неизвестное поле шлюза."));
+                            if (step.TryGetProperty("success_of", out var checkedInputs) &&
+                                (checkedInputs.ValueKind != JsonValueKind.Array || checkedInputs.GetArrayLength() == 0))
+                                errors.Add(new(file, StepPointer("success_of"), "отметьте хотя бы один вход шлюза."));
+                            index++;
+                            continue;
+                        }
                         foreach (var property in step.EnumerateObject())
                             if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "extensions" or  "command" or "args" or "cwd" or "env") &&
                                 !(expanded && property.Name is "id" or "block" or "database" or "legacy_va_index" or "databases_by_profile"))

@@ -118,7 +118,12 @@ internal sealed class RemoteRunSource(IServerSsh ssh, string stateRoot, string p
             foreach (var stage in s.GetProperty("states").EnumerateObject())
             {
                 if (states.Count >= 4096 || !planned.ContainsKey(stage.Name) || !ManagedHistoryIdentity.SafeComponent(stage.Name)) return null;
-                states.Add(new(stage.Name,stage.Value.GetProperty("state").GetString() ?? "",[],null));
+                var status = stage.Value.GetProperty("state").GetString() ?? "";
+                var decision = GatewayResult.Read(s, stage.Name, status);
+                var gateway = displayPlan.First(item => item.Id == stage.Name).Gateway;
+                if (decision is not null) decision.Validate(gateway ?? throw new JsonException());
+                else if (gateway is not null && status == "succeeded") throw new JsonException();
+                states.Add(new(stage.Name,status,[],null) { GatewayDecision = decision, SkipReason = ObservedStage.ReadSkipReason(stage.Value) });
             }
             var logs = new Dictionary<string,string>(StringComparer.Ordinal);
             var filenames = new HashSet<string>(StringComparer.Ordinal);

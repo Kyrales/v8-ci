@@ -161,7 +161,7 @@ public sealed partial class RunViewModel
                 var attempt = original.Attempt; var duration = original.DurationMs;
                 if (original.State is "running" or "interrupted" && RunLog.AttemptFor(original.SourceId) is { } timing)
                 { attempt = timing.Number; duration = Math.Max(0, (long)((timing.EndedAt ?? original.FinishedAt ?? DateTimeOffset.UtcNow) - timing.StartedAt).TotalMilliseconds); }
-                var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies), original.StartedAt, original.FinishedAt) { SourceId = original.SourceId };
+                var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies), original.StartedAt, original.FinishedAt) { SourceId = original.SourceId, Gateway = original.Gateway, GatewayDecision = original.GatewayDecision, SkipReason = original.SkipReason is { } reason ? Mask(reason) : null };
                 stage.SetGroupDetails(Mask(original.SourceId == GitLabReportFailure.Stage && reportFailure is not null
                     ? reportFailure : original.GroupDetails));
                 var existing = Stages.FirstOrDefault(card => card.SourceId == stage.SourceId);

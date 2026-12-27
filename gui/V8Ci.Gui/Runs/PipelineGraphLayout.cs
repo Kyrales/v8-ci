@@ -3,7 +3,7 @@ using V8Ci.Gui.Execution;
 namespace V8Ci.Gui.Runs;
 
 public sealed record PipelineGraphNode(string Id, string Name, IReadOnlyList<string> SourceIds, int Layer, int Row);
-public sealed record PipelineGraphEdge(string SourceId, string TargetId);
+public sealed record PipelineGraphEdge(string SourceId, string TargetId, string? Branch = null);
 public sealed record PipelineGraphModel(IReadOnlyList<PipelineGraphNode> Nodes, IReadOnlyList<PipelineGraphEdge> Edges);
 
 public static class PipelineGraphLayout
@@ -40,7 +40,10 @@ public static class PipelineGraphLayout
                     barrier.PredecessorIds.All(stage.PredecessorIds.Contains));
                 predecessors = predecessors.Concat(collectedBlocks.Select(barrier => barrier.Id));
             }
-            return predecessors.Select(parent => new PipelineGraphEdge(Map(parent), Map(stage.Id)));
+            var incoming = predecessors.Where(parent => parent != stage.Route?.Controller)
+                .Select(parent => new PipelineGraphEdge(Map(parent), Map(stage.Id)));
+            return stage.Route is { } route
+                ? incoming.Append(new PipelineGraphEdge(Map(route.Controller), Map(stage.Id), route.Branch)) : incoming;
         })
             .Where(e => e.SourceId != e.TargetId && ids.Contains(e.SourceId) && ids.Contains(e.TargetId)).Distinct().ToList();
         var incoming = ids.ToDictionary(id => id, id => edges.Where(e => e.TargetId == id).Select(e => e.SourceId).ToArray());
@@ -55,7 +58,8 @@ public static class PipelineGraphLayout
         bool AlternatePath(PipelineGraphEdge edge)
         {
             var visited = new HashSet<string>(StringComparer.Ordinal);
-            var pending = new Stack<string>(edges.Where(e => e.SourceId == edge.SourceId && e != edge).Select(e => e.TargetId));
+            var pending = new Stack<string>(edges.Where(e => e.SourceId == edge.SourceId && e != edge &&
+                (edge.Branch is null || edge.Branch == e.Branch)).Select(e => e.TargetId));
             while (pending.TryPop(out var id))
             {
                 if (id == edge.TargetId) return true;
@@ -63,7 +67,19 @@ public static class PipelineGraphLayout
             }
             return false;
         }
-        var visibleEdges = edges.Where(e => !AlternatePath(e)).ToArray();
+        var visibleEdges = edges.Where(e => !AlternatePath(e)).ToList();
+        var dependencies = incoming.ToDictionary(item => item.Key, item => (IReadOnlyList<string>)item.Value, StringComparer.Ordinal);
+        var controlled = stages.Where(stage => stage.Route is not null).Select(stage => Map(stage.Id)).ToHashSet(StringComparer.Ordinal);
+        foreach (var stage in stages.Where(stage => stage.Gateway is not null))
+        {
+            var gate = stage.Gateway!;
+            if (gate.Yes.Count > 0 && gate.No.Count > 0) continue;
+            var yes = gate.Yes.Count == 0;
+            var target = GatewayContinuationDrawing.Find(stage.Id, (yes ? gate.No : gate.Yes).Select(Map).ToArray(),
+                source.Select(node => node.Id), dependencies, id => !controlled.Contains(id));
+            if (target is not null && layers[target] > layers[stage.Id])
+                visibleEdges.Add(new(stage.Id, target, yes ? "yes" : "no"));
+        }
         var nodes = new List<PipelineGraphNode>();
         foreach (var column in source.GroupBy(s => layers[s.Id]).OrderBy(g => g.Key))
         {

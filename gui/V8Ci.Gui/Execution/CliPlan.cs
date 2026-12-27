@@ -9,6 +9,8 @@ public sealed record PlannedStage(string Id, int Order, string Name, string Depe
     public IReadOnlyList<string> IncludeTags { get; init; } = [];
     public IReadOnlyList<string> ExcludeTags { get; init; } = [];
     public string? Database { get; init; }
+    public GatewayInfo? Gateway { get; init; }
+    public GatewayRoute? Route { get; init; }
     public bool IsVaBarrier { get; init; }
     public string? Kind { get; init; }
     public IReadOnlyList<string> RequiredIds { get; init; } = [];
@@ -42,7 +44,10 @@ public static class CliPlan
             var id = node.GetProperty("id").GetString(); var ordinal = node.GetProperty("ordinal").GetInt32();
             if (string.IsNullOrWhiteSpace(id) || id.Length > 256 || id.Any(char.IsControl) || !ids.Add(id) || ordinal < 0 || ordinal == int.MaxValue || !ordinals.Add(ordinal)) throw new JsonException();
             var step = node.GetProperty("step"); var type = step.GetProperty("type").GetString();
-            var name = type switch { "exec" => "Команда", "va-barrier" => "Завершение Vanessa", "built-in" => step.GetProperty("kind").GetString()!, _ => "Неизвестный этап" };
+            var gate = type == "gateway" ? GatewayInfo.Read(step) : null;
+            if (gate?.Name is { } title) gate = gate with { Name = Mask(title) };
+            GatewayRoute? route = null;
+            var name = type switch { "gateway" => gate!.Name ?? id, "exec" => "Команда", "va-barrier" => "Завершение Vanessa", "built-in" => step.GetProperty("kind").GetString()!, _ => "Неизвестный этап" };
             name = name switch { "v8.prepare" => "Подготовка", "v8.syntax" => "Синтаксическая проверка", "v8.test.yaxunit" => "YAxUnit", "v8.test.va" => "Vanessa", "sonar.scan" => "SonarQube", "report.publish" => "Отчеты Allure", "v8.make.cf" => "Сборка CF", "v8.make.cfe" => "Сборка CFE", "release.publish" => "Публикация", "notify.send" => "Уведомление", "v8.cleanup" => "Очистка", _ => name };
             int? groupIndex = null; string? database = null;
             IReadOnlyList<string> tags = [], excluded = [];
@@ -68,6 +73,13 @@ public static class CliPlan
             var predecessors = new List<string>();
             foreach (var dependency in node.GetProperty("dependencies").EnumerateArray())
             {
+                if (dependency.TryGetProperty("gateway", out var control))
+                {
+                    var branch = control.GetProperty("branch").GetString();
+                    if (route is not null || branch is not ("yes" or "no")) throw new JsonException();
+                    route = new(GatewayInfo.Id(control.GetProperty("controller").GetString()), branch);
+                    continue;
+                }
                 if (dependency.TryGetProperty("artifact", out var source)) predecessors.Add(source.GetProperty("producer").GetString()!);
                 foreach (var key in new[] { "all-selected-tests-terminal", "all-selected-tests-succeeded", "pipeline-terminal" })
                     if (dependency.TryGetProperty(key, out var sources))
@@ -79,7 +91,16 @@ public static class CliPlan
                 else dependencies.Add("Неизвестная зависимость CLI");
             }
             result.Add(new(Mask(id), ordinal + 1, Mask(name), Mask(string.Join(" · ", dependencies)))
-                {PredecessorIds = predecessors.Distinct(StringComparer.Ordinal).Select(Mask).ToArray(), VaGroupIndex = groupIndex, IncludeTags = tags, ExcludeTags = excluded, Database = database, IsVaBarrier = type == "va-barrier", Kind = kind});
+                {PredecessorIds = predecessors.Distinct(StringComparer.Ordinal).Select(Mask).ToArray(), VaGroupIndex = groupIndex, IncludeTags = tags, ExcludeTags = excluded, Database = database, IsVaBarrier = type == "va-barrier", Kind = kind, Gateway = gate, Route = route});
+        }
+        var byId = result.ToDictionary(stage => stage.Id, StringComparer.Ordinal);
+        foreach (var stage in result)
+        {
+            if (stage.Gateway is { } gate && gate.Inputs.Any(id => !ids.Contains(id) || id == stage.Id))
+                throw new JsonException();
+            if (stage.Route is { } route && (!byId.TryGetValue(route.Controller, out var controller) ||
+                controller.Gateway is not { } gateway || !(route.Branch == "yes" ? gateway.Yes : gateway.No).Contains(stage.Id)))
+                throw new JsonException();
         }
         return result.OrderBy(stage => stage.Order).ToArray();
     }
