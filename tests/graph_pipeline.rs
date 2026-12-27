@@ -766,7 +766,13 @@ impl GatewayExecutors {
 
 #[async_trait]
 impl StoreStepExecutor for GatewayExecutors {
-    async fn execute(&mut self, _: &mut RunStore, node: &PlanNode, _: StageExecutionContext, _: CancellationToken) -> StepExecutionOutcome {
+    async fn execute(&mut self, store: &mut RunStore, node: &PlanNode, _: StageExecutionContext, _: CancellationToken) -> StepExecutionOutcome {
+        if node.id().as_str() == "follow-up" {
+            let states = store.state_snapshot();
+            for id in ["syntax", "unit", "va-one", "va-two"] {
+                assert!(states[&StepId::new(id)].is_terminal(), "{id} is not terminal");
+            }
+        }
         self.perform(node)
     }
 }
@@ -868,5 +874,125 @@ pipelines:
         assert!(!config.cleanup.enabled);
         let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
         assert_eq!(plan.node(&StepId::new("cleanup")).is_some(), !footer.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn gateway_join_waits_for_checks_on_either_route() {
+    use v8_ci::domain::{Dependency, ExecutablePlanSnapshot, GatewayBranch, StageSelection, StepState};
+
+    for (syntax_fails, unit_fails, explicit_join, reversed, two_branch_inputs) in [
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (false, true, false, false, true),
+        (true, false, false, false, true),
+        (false, false, true, false, true),
+        (true, false, true, false, true),
+        (true, false, false, true, true),
+        (false, false, false, true, true),
+    ] {
+        let branch_checks = if two_branch_inputs { "[unit, va-one]" } else { "[unit]" };
+        let (yes, no) = if reversed { ("[follow-up]", branch_checks) }
+            else { (branch_checks, "[follow-up]") };
+        let direct = if reversed { GatewayBranch::Yes } else { GatewayBranch::No };
+        let runs_checks = syntax_fails == reversed;
+        let downstream = if explicit_join {
+            "      - {id: follow-up, step: notify.send, needs: [unit, va-one, va-two]}"
+        } else {
+            "      - {id: follow-up, step: report.publish, needs: []}"
+        };
+        let raw = serde_yaml::from_str(&format!(r#"
+version: 2
+default_pipeline: ci
+scheduling: {{max_parallel: 4}}
+infobase: {{type: file}}
+pipelines:
+  ci:
+    steps:
+      - {{id: prep, step: v8.prepare}}
+      - {{id: syntax, step: v8.syntax, needs: [prep]}}
+      - {{id: gate, step: gateway, phase: checks, needs: [syntax], then: {yes}, else: {no}}}
+      - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}
+      - {{id: va-one, step: v8.test.va, needs: [prep]}}
+      - {{id: va-two, step: v8.test.va, needs: [prep]}}
+{downstream}
+      - {{id: cleanup, step: v8.cleanup}}
+"#)).unwrap();
+        let cfg = v8_ci::config::resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+        let plan = v8_ci::planner::Planner::build(&cfg, "ci").unwrap();
+        let snapshot = ExecutablePlanSnapshot::from_plan(&plan);
+        let mut old_snapshot = serde_json::to_value(&snapshot).unwrap();
+        let old_nodes = old_snapshot["nodes"].as_array_mut().unwrap();
+        let old_report = old_nodes.iter_mut().find(|node| node["id"] == "follow-up").unwrap();
+        let old_control = old_report["dependencies"].as_array_mut().unwrap().iter_mut()
+            .find_map(|dependency| dependency.get_mut("gateway")).unwrap();
+        old_control.as_object_mut().unwrap().remove("via");
+        let old_plan = ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&old_snapshot).unwrap())
+            .unwrap().into_plan().unwrap();
+        let completed = old_plan.nodes().iter().filter(|node| node.id().as_str() != "follow-up")
+            .map(|node| v8_ci::domain::Completion::succeeded(node.id().clone())).collect::<Vec<_>>();
+        let route = BTreeMap::from([(StepId::new("gate"), if reversed { GatewayBranch::No } else { GatewayBranch::Yes })]);
+        assert!(!old_plan.ready_after_with_routes(&completed, &route).contains(&StepId::new("follow-up")));
+        if explicit_join {
+            let mut altered = serde_json::to_value(&snapshot).unwrap();
+            let follow_up = altered["nodes"].as_array_mut().unwrap().iter_mut()
+                .find(|node| node["id"] == "follow-up").unwrap();
+            let dependencies = follow_up["dependencies"].as_array_mut().unwrap();
+            let explicit = dependencies.iter().position(|dependency|
+                dependency["pipeline-terminal"]["nodes"] == serde_json::json!(["unit", "va-one", "va-two"])).unwrap();
+            dependencies.remove(explicit);
+            assert!(ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&altered).unwrap())
+                .unwrap().into_plan().is_err());
+        }
+        let plan = ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&snapshot).unwrap())
+            .unwrap().into_plan().unwrap();
+        let follow_up = StepId::new("follow-up");
+        let unit = StepId::new("unit");
+        let expected_inputs = if two_branch_inputs { vec![unit.clone(), StepId::new("va-one")] } else { vec![unit.clone()] };
+        assert!(plan.node(&follow_up).unwrap().dependencies().iter().any(|dependency|
+            matches!(dependency, Dependency::Gateway { branch, via, .. }
+                if *branch == direct && via == &expected_inputs)));
+        let selection = StageSelection {
+            ids: ["prep", "syntax", "gate", "follow-up"].into_iter().map(StepId::new).collect(),
+        };
+        let selected = v8_ci::planner::Planner::select(&plan, &selection);
+        if explicit_join {
+            assert!(selected.is_err());
+        } else {
+            let selected = selected.unwrap();
+            let snapshot = ExecutablePlanSnapshot::from_plan(&selected);
+            let selected = ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&snapshot).unwrap())
+                .unwrap().into_plan().unwrap();
+            assert!(selected.node(&follow_up).unwrap().dependencies().iter().any(|dependency|
+                matches!(dependency, Dependency::Gateway { via, .. } if via.is_empty())));
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        store.write_plan(&plan).unwrap();
+        let scope = plan.prefix_through(&StepId::new("cleanup")).unwrap();
+        let mut checks = GatewayExecutors { outcomes: Default::default(), executed: Default::default() };
+        if syntax_fails { checks.outcomes.insert("syntax".into(), StepExecutionOutcome::TestFailed); }
+        if unit_fails { checks.outcomes.insert("unit".into(), StepExecutionOutcome::TestFailed); }
+        let mut serial = GatewayExecutors { outcomes: Default::default(), executed: Default::default() };
+        let summary = Scheduler::new(&mut store, CancellationToken::new())
+            .run_graph(&plan, Some(&scope), &checks, &mut serial).await.unwrap();
+        assert_eq!(store.gateway_branch(&StepId::new("gate")), Some(if syntax_fails { GatewayBranch::No } else { GatewayBranch::Yes }));
+        assert_eq!(store.state_snapshot().get(&follow_up), Some(&StepState::Succeeded));
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(store.root().join("run.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(record["states"]["follow-up"]["state"], "succeeded");
+        assert_eq!(checks.executed.lock().unwrap().iter().any(|id| id == "unit"), runs_checks);
+        let order = summary.start_order();
+        let report_position = order.iter().position(|id| id == &follow_up).unwrap();
+        assert_eq!(order.iter().filter(|id| *id == &follow_up).count(), 1);
+        for id in ["syntax", "va-two"].into_iter().chain(runs_checks.then_some("unit"))
+            .chain((runs_checks || !two_branch_inputs).then_some("va-one")) {
+            assert!(order.iter().position(|step| step.as_str() == id).unwrap() < report_position);
+        }
+        let continued = Scheduler::new(&mut store, CancellationToken::new())
+            .run_graph(&plan, Some(&scope), &checks, &mut serial).await.unwrap();
+        assert!(!continued.start_order().contains(&follow_up));
     }
 }

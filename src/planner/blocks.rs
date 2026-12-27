@@ -248,7 +248,16 @@ pub(super) fn layout<E>(
             );
         }
         if let Some((controller, branch)) = owner {
-            node.add_dependency(Dependency::Gateway { controller: controller.clone(), branch: *branch }, DependencyOrigin::Gateway);
+            let via = if matches!(node.step, ShapePayload::Gateway(_)) {
+                Vec::new()
+            } else {
+                Dependency::gateway_join_inputs(
+                    node.step.built_in_kind(),
+                    &node.edges,
+                    gateways[controller].targets(branch.opposite()),
+                )
+            };
+            node.add_dependency(Dependency::Gateway { controller: controller.clone(), branch: *branch, via }, DependencyOrigin::Gateway);
         }
         nodes.push(node);
         if let Some(block) = membership.get(id.as_str()).copied()

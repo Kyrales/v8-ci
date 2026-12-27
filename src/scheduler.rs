@@ -1064,11 +1064,11 @@ fn dependency_status(
     mut route: impl FnMut(&StepId) -> Option<crate::domain::GatewayBranch>,
 ) -> DependencyStatus {
     for dependency in node.dependencies() {
-        if let Dependency::Gateway { controller, branch } = dependency {
+        if let Dependency::Gateway { controller, .. } = dependency {
             if !statuses.get(controller).is_some_and(NodeStatus::is_terminal) {
                 return DependencyStatus::Waiting;
             }
-            if route(controller) != Some(*branch) {
+            if !dependency.gateway_admits(route(controller)) {
                 return DependencyStatus::Excluded(controller.clone());
             }
         }

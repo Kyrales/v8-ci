@@ -115,6 +115,7 @@ pub(crate) fn validate_target(
     match node.payload().built_in_kind() {
         Some(StepKind::Cleanup) if output.is_none() => ensure_report_resolved(store, plan),
         Some(StepKind::ReportPublish) if output.is_some() => {
+            store.validate_gateway_decisions(plan).map_err(unavailable)?;
             if !gateway_admits(store, node) {
                 return Err(unavailable("partial report requires a selected gateway route"));
             }
@@ -178,12 +179,13 @@ pub(crate) fn check_indexed_cleanup(store: &RunStore) -> Result<(), AppError> {
 
 fn gateway_admits(store: &RunStore, node: &PlanNode) -> bool {
     node.dependencies().iter().all(|dependency| match dependency {
-        Dependency::Gateway { controller, branch } => store.gateway_branch(controller) == Some(*branch),
+        Dependency::Gateway { controller, .. } => dependency.gateway_admits(store.gateway_branch(controller)),
         _ => true,
     })
 }
 
 fn ensure_report_resolved(store: &RunStore, plan: &Plan) -> Result<(), AppError> {
+    store.validate_gateway_decisions(plan).map_err(unavailable)?;
     let has_report = plan
         .nodes()
         .iter()

@@ -40,8 +40,8 @@ impl RunStore {
                 .dependencies()
                 .iter()
                 .any(|dependency| match dependency {
-                    crate::domain::Dependency::Gateway { controller, branch } => {
-                        self.gateway_branch(controller) != Some(*branch)
+                    crate::domain::Dependency::Gateway { controller, .. } => {
+                        !dependency.gateway_admits(self.gateway_branch(controller))
                     }
                     _ => false,
                 })

@@ -9,6 +9,15 @@ pub enum GatewayBranch {
     No,
 }
 
+impl GatewayBranch {
+    pub(crate) fn opposite(self) -> Self {
+        match self {
+            Self::Yes => Self::No,
+            Self::No => Self::Yes,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayPlan {

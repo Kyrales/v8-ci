@@ -12,7 +12,12 @@ use std::time::Duration;
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, DeriveSerialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Dependency {
-    Gateway { controller: StepId, branch: GatewayBranch },
+    Gateway {
+        controller: StepId,
+        branch: GatewayBranch,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<StepId>,
+    },
     Artifact {
         producer: StepId,
         artifact: ArtifactKind,
@@ -29,6 +34,28 @@ pub enum Dependency {
 }
 
 impl Dependency {
+    pub(crate) fn gateway_admits(&self, decision: Option<GatewayBranch>) -> bool {
+        match self {
+            Self::Gateway { branch, via, .. } =>
+                decision.is_some_and(|actual| actual == *branch || !via.is_empty()),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn gateway_join_inputs(
+        kind: Option<StepKind>,
+        edges: &[super::SelectionEdge],
+        opposite_targets: &[StepId],
+    ) -> Vec<StepId> {
+        let inputs = edges.iter().filter(|edge| {
+            edge.origin == DependencyOrigin::ExplicitNeeds ||
+                (kind == Some(StepKind::ReportPublish) &&
+                    matches!(edge.dependency, Self::AllSelectedTestsTerminal { .. }))
+        }).flat_map(|edge| edge.dependency.referenced_ids());
+        inputs.filter(|id| opposite_targets.contains(id)).cloned()
+            .collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
     pub fn artifact(producer: StepId, artifact: ArtifactKind) -> Self {
         Self::Artifact { producer, artifact }
     }
@@ -554,11 +581,28 @@ impl ExecutablePlanSnapshot {
                 if v2.schema_version != 2 || v2.execution.mode != PipelineExecutionMode::Graph {
                     return Err(ExecutablePlanSnapshotError::UnsupportedVersion);
                 }
-                let nodes = ExecutablePlanSnapshotV1 {
+                let mut nodes = ExecutablePlanSnapshotV1 {
                     schema_version: 1,
                     nodes: v2.nodes,
                 }
                 .into_nodes()?;
+                if v2.execution.expanded {
+                    for node in &mut nodes {
+                        let first_explicit = usize::from(node.payload.built_in_kind() == Some(StepKind::NotifySend));
+                        let gateway_index = node.dependencies.iter().position(|dependency|
+                            matches!(dependency, Dependency::Gateway { .. }));
+                        for (index, dependency) in node.dependencies.iter().enumerate() {
+                            node.dependency_origins[index] = match dependency {
+                                Dependency::Gateway { .. } => DependencyOrigin::Gateway,
+                                Dependency::PipelineTerminal { nodes } if
+                                    matches!(&node.payload, StepPayload::Gateway(gate) if &gate.inputs == nodes) ||
+                                    gateway_index.is_some_and(|gateway| index >= first_explicit && index < gateway) =>
+                                        DependencyOrigin::ExplicitNeeds,
+                                _ => node.dependency_origins[index],
+                            };
+                        }
+                    }
+                }
                 Plan::try_new_with_execution(nodes, v2.execution)
                     .map_err(ExecutablePlanSnapshotError::InvalidPlan)
             }
@@ -986,7 +1030,8 @@ impl Plan {
             .filter(|node| !terminal.contains(&node.id))
             .filter(|node| {
                 node.dependencies.iter().all(|dependency| match dependency {
-                    Dependency::Gateway { controller, branch } => successful.contains(controller) && routes.get(controller) == Some(branch),
+                    Dependency::Gateway { controller, .. } =>
+                        successful.contains(controller) && dependency.gateway_admits(routes.get(controller).copied()),
                     Dependency::Artifact { producer, .. } => artifact_success.contains(producer),
                     Dependency::AllSelectedTestsTerminal { tests } => {
                         tests.iter().all(|id| terminal.contains(id))
@@ -1123,7 +1168,7 @@ fn validate_expanded_semantics(
         for branch in [GatewayBranch::Yes, GatewayBranch::No] {
             for target in gate.targets(branch) {
                 check_endpoint(target, true)?;
-                if owners.insert(target, Dependency::Gateway { controller: id.clone(), branch }).is_some() {
+                if owners.insert(target, (id, gate, branch)).is_some() {
                     return Err(invalid());
                 }
             }
@@ -1202,8 +1247,30 @@ fn validate_expanded_semantics(
                 vec![Dependency::pipeline_terminal(nodes[..position].iter().map(|previous| previous.id.clone()).collect())],
             _ => Vec::new(),
         };
-        if let Some(owner) = owners.get(&node.id) {
-            required.push(owner.clone());
+        if let Some((controller, gate, branch)) = owners.get(&node.id) {
+            let (gateway_index, via) = node.dependencies.iter().enumerate().find_map(|(index, dependency)| match dependency {
+                Dependency::Gateway { controller: actual, branch: output, via }
+                    if actual == *controller && output == branch => Some((index, via.clone())),
+                _ => None,
+            }).unwrap_or_default();
+            if !via.is_empty() {
+                if matches!(node.payload, StepPayload::Gateway(_)) {
+                    return Err(invalid());
+                }
+                // Expanded snapshots keep dependency order: built-in waits, YAML needs,
+                // gateway control, then barriers generated for external commands.
+                let expected = node.dependencies[..gateway_index].iter()
+                    .skip(usize::from(kind == Some(StepKind::NotifySend)))
+                    .filter(|dependency| matches!(dependency, Dependency::PipelineTerminal { .. }) ||
+                        (kind == Some(StepKind::ReportPublish) && matches!(dependency, Dependency::AllSelectedTestsTerminal { .. })))
+                    .flat_map(Dependency::referenced_ids)
+                    .filter(|id| gate.targets(branch.opposite()).contains(id))
+                    .cloned().collect::<BTreeSet<_>>();
+                if !via.iter().eq(expected.iter()) {
+                    return Err(invalid());
+                }
+            }
+            required.push(Dependency::Gateway { controller: (*controller).clone(), branch: *branch, via });
         }
         if !matches!(node.payload, StepPayload::Exec(_)) {
             required.extend(nodes[..position].iter().filter(|previous| matches!(previous.payload, StepPayload::Exec(_)))
@@ -1531,7 +1598,12 @@ pub(crate) fn project_dependency(
     included: &BTreeSet<StepId>,
 ) -> Dependency {
     match dependency {
-        Dependency::Artifact { .. } | Dependency::Gateway { .. } => dependency.clone(),
+        Dependency::Artifact { .. } => dependency.clone(),
+        Dependency::Gateway { controller, branch, via } => Dependency::Gateway {
+            controller: controller.clone(),
+            branch: *branch,
+            via: via.iter().filter(|id| included.contains(*id)).cloned().collect(),
+        },
         Dependency::AllSelectedTestsTerminal { tests } => Dependency::all_selected_tests_terminal(
             tests
                 .iter()
