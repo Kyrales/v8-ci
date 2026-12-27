@@ -804,6 +804,14 @@ impl RunStore {
         policy: &ContinuationPolicy,
         context: &CiContext,
     ) -> Result<CleanupCandidate, RunStoreError> {
+        Self::locate_indexed_candidate(policy, context, None)
+    }
+
+    pub(crate) fn locate_indexed_candidate(
+        policy: &ContinuationPolicy,
+        context: &CiContext,
+        exact_run_id: Option<&str>,
+    ) -> Result<CleanupCandidate, RunStoreError> {
         let mut found = None;
         for managed_root_id in policy.managed_state_roots.keys() {
             let probe =
@@ -853,6 +861,9 @@ impl RunStore {
                         "invalid filename in invocation index",
                     ));
                 };
+                if exact_run_id.is_some_and(|expected| expected != run_id) {
+                    continue;
+                }
                 let locator = ManagedRunLocator::new(managed_root_id.clone(), context, run_id)
                     .map_err(|_| invalid_managed_identity("invalid managed run locator"))?;
                 let candidate =
@@ -3320,6 +3331,8 @@ impl RunStore {
             result_staging: None,
             reconciled_containers: BTreeSet::new(),
             initial_handoff: None,
+            reconciliation: None,
+            publication_checkpoint: None,
         }));
         self.record.cumulative_exit = Some(exit);
         self.mark_cleanup_pending(
@@ -5170,7 +5183,7 @@ fn open_or_create_directory(
     }
 }
 
-fn reject_absolute_reparse_chain(path: &Path) -> Result<(), RunStoreError> {
+pub(crate) fn reject_absolute_reparse_chain(path: &Path) -> Result<(), RunStoreError> {
     if !path.is_absolute() {
         return Err(RunStoreError::PathEscape {
             path: path.to_path_buf(),

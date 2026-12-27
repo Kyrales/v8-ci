@@ -119,6 +119,12 @@ fn main() {
                 .join("build/out/allure/bdd");
             std::fs::create_dir_all(&allure).expect("create VA Allure output");
             std::fs::write(allure.join("va-result.json"), b"{}").expect("write VA Allure result");
+            if SCENARIO == "allure-recovery-batches" {
+                for index in 0..50 {
+                    std::fs::write(allure.join(format!("extra-{index:03}-result.json")), b"{}")
+                        .expect("write extra Allure result");
+                }
+            }
         }
         if SCENARIO == "partial" && yaxunit {
             println!("{{\"ok\":false,\"command\":\"test\",\"duration_ms\":1,\"data\":{{\"ok\":false,\"target\":\"all\",\"mode\":\"compact\",\"error_kind\":\"test_failures\",\"diagnostics\":[\"tests failed\"],\"retained_paths\":null,\"report\":null,\"execution\":{{\"status\":\"failed\",\"errors\":[{{\"code\":\"test_failures\",\"message\":\"tests failed\",\"details\":[],\"artifact\":null,\"retryable\":false}}],\"diagnostics\":[],\"payload\":null}}}},\"warnings\":[],\"steps\":[],\"error\":{{\"code\":\"test_failures\",\"kind\":\"test\",\"message\":\"tests failed\"}}}}");

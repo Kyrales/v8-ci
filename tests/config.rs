@@ -221,6 +221,7 @@ fn policy() -> HostPolicy {
         allowed_env: allowed_names(),
         mount_roots: vec![fixture("")],
         approved_shared_lock_roots: BTreeSet::new(),
+        allure_recovery: None,
         continuation: ContinuationPolicy::disabled(),
     }
 }

@@ -919,7 +919,15 @@ pub struct HostPolicy {
     pub allowed_env: BTreeSet<String>,
     pub mount_roots: Vec<PathBuf>,
     pub approved_shared_lock_roots: BTreeSet<PathBuf>,
+    pub allure_recovery: Option<AllureRecoverySource>,
     pub continuation: ContinuationPolicy,
+}
+
+#[derive(Clone, Debug)]
+pub struct AllureRecoverySource {
+    pub service_url: url::Url,
+    pub projects_root: PathBuf,
+    pub lock_root: PathBuf,
 }
 
 impl HostPolicy {
@@ -929,6 +937,7 @@ impl HostPolicy {
             allowed_env: BTreeSet::new(),
             mount_roots: Vec::new(),
             approved_shared_lock_roots: BTreeSet::new(),
+            allure_recovery: None,
             continuation: ContinuationPolicy::disabled(),
         }
     }

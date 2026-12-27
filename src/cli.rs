@@ -212,6 +212,29 @@ pub enum CiContextSource {
     Gitlab,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReconciliationOutcome {
+    NoEffect,
+    Applied,
+    Unknown,
+}
+
+#[derive(Subcommand)]
+pub enum AllureProjectJournalCommand {
+    List,
+    Resolve {
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long)]
+        operation: uuid::Uuid,
+        #[arg(long)]
+        phase: String,
+        #[arg(long)]
+        outcome: ReconciliationOutcome,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub enum SegmentBoundary {
     Through(String),
@@ -327,6 +350,30 @@ pub enum Command {
         ci_context: Option<CiContextSource>,
         #[arg(long, required = true)]
         through: String,
+    },
+    /// Record the verified outcome of an interrupted Allure request.
+    ReconcileAllure {
+        #[arg(long, value_parser = parse_uuid)]
+        run_id: String,
+        #[arg(long)]
+        operation: uuid::Uuid,
+        #[arg(long)]
+        phase: String,
+        #[arg(long)]
+        outcome: ReconciliationOutcome,
+        #[arg(long)]
+        report_url: Option<String>,
+        #[arg(long, conflicts_with = "ci_context")]
+        context: Option<PathBuf>,
+        #[arg(long)]
+        ci_context: Option<CiContextSource>,
+    },
+    /// Inspect or reconcile unresolved mutations of a configured Allure project.
+    AllureProjectJournal {
+        #[arg(long)]
+        project: String,
+        #[command(subcommand)]
+        action: AllureProjectJournalCommand,
     },
     Cleanup {
         #[command(flatten)]

@@ -1424,6 +1424,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         ) {
             Ok(publisher) => publisher
                 .with_lock_mode(config.locks.mode)
+                .with_recovery_source(&self.config.policy)
                 .with_auth(config.auth.clone())
                 .with_provenance(
                     crate::integrations::allure::git::BranchSource::new(

@@ -9,7 +9,9 @@ use crate::continuation::{
 };
 use crate::domain::{AppExitCode, Plan, PlanPrefix, StepId, StepPayload, StepState};
 use crate::executor::{DockerExecutionOptions, DockerExecutor, ExecutorLayout};
-use crate::integrations::allure::{AllurePublisher, ReportProgress, git::BranchSource};
+use crate::integrations::allure::{
+    AllurePublisher, RecoveryUpload, ReportProgress, git::BranchSource, recovery::AllureMutation,
+};
 use crate::integrations::{
     EmailableReport, EmailableUnavailableReason, IntegrationError, ReportPublication, ReportRequest,
 };
@@ -188,12 +190,16 @@ fn ensure_report_resolved(store: &RunStore, plan: &Plan) -> Result<(), AppError>
 }
 
 fn uncertain_publication(store: &RunStore) -> Option<AppError> {
+    let recovery = store.graph_recovery()?;
+    if recovery.reconciliation.is_some() {
+        return None;
+    }
     let RecoveryPublication::Sending {
         operation,
         project,
         phase,
         unix_ms,
-    } = store.graph_recovery()?.report.as_ref()?
+    } = recovery.report.as_ref()?
     else {
         return None;
     };
@@ -203,6 +209,157 @@ fn uncertain_publication(store: &RunStore) -> Option<AppError> {
     Some(unavailable(format!(
         "partial Allure publication requires reconciliation: run={run}, project={project}, operation={operation}, phase={phase}, unix_ms_utc={unix_ms}"
     )))
+}
+
+fn report_config(
+    snapshot: &CanonicalConfigSnapshot,
+    policy: &HostPolicy,
+    context: &CiContext,
+) -> Result<crate::config::ResolvedConfig, AppError> {
+    let raw = snapshot
+        .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    crate::config::resolve_config_for_segment(
+        raw,
+        Selection {
+            profile: snapshot.selected_profile.clone(),
+            pipeline: Some(snapshot.selected_pipeline.clone()),
+        },
+        &[StepKind::ReportPublish],
+        policy,
+    )
+    .map_err(crate::config_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_allure(
+    store: &mut RunStore,
+    snapshot: &CanonicalConfigSnapshot,
+    policy: &HostPolicy,
+    context: &CiContext,
+    operation: Uuid,
+    phase: &str,
+    outcome: crate::cli::ReconciliationOutcome,
+    report_url: Option<&str>,
+) -> Result<(), AppError> {
+    use crate::cli::ReconciliationOutcome::{Applied, Unknown};
+    if matches!(
+        AllureMutation::parse(phase),
+        None | Some(AllureMutation::DeleteProject)
+    ) {
+        return Err(AppError::Config(
+            "invalid Allure publication phase".to_owned(),
+        ));
+    }
+    let generating = phase == "generate-report" && outcome == Applied;
+    if generating != report_url.is_some() {
+        return Err(AppError::Config(
+            "provide --report-url only when confirming successful report generation".to_owned(),
+        ));
+    }
+    if outcome == Unknown {
+        return store
+            .reconcile_recovery_publication(operation, phase, outcome, None)
+            .map_err(unavailable);
+    }
+    let config = report_config(snapshot, policy, context)?;
+    let allure = config
+        .allure
+        .filter(|allure| allure.publish_mode == PublishMode::Live)
+        .ok_or_else(|| unavailable("no live Allure publication in the saved plan"))?;
+    store.set_redactions(config.redactions);
+    let checkpoint = store
+        .graph_recovery()
+        .and_then(|recovery| recovery.publication_checkpoint.as_ref())
+        .ok_or_else(|| unavailable("saved publication has no verified Allure target"))?;
+    if !store.identity().is_some_and(|identity| Uuid::parse_str(&identity.run_id) == Ok(checkpoint.plan.owner))
+        || checkpoint.plan.scope
+        != crate::integrations::allure::publication_scope(&allure.service_url, &allure.project_id)
+    {
+        return Err(unavailable(
+            "Allure target differs from the saved publication",
+        ));
+    }
+    let publication = if let Some(report_url) = report_url {
+        if !crate::integrations::allure::verified_report_url(report_url, &allure.service_url, &allure.project_id)
+            || store
+                .redactions()
+                .contains_secret_bytes(report_url.as_bytes())
+        {
+            return Err(AppError::Config(
+                "use a concrete report URL for the configured Allure project without credentials"
+                    .to_owned(),
+            ));
+        }
+        let files = store.load_recovery_publication_plan().map_err(unavailable)?
+            .ok_or_else(|| unavailable("missing saved Allure plan"))?.names();
+        if files.is_empty() {
+            return Err(unavailable(
+                "no verified results for the Allure publication",
+            ));
+        }
+        Some(ReportPublication::Published {
+            project_id: allure.project_id,
+            report_url: report_url.to_owned(),
+            files,
+            emailable: EmailableReport::Unavailable {
+                reason: EmailableUnavailableReason::Cancelled,
+            },
+        })
+    } else {
+        None
+    };
+    store
+        .reconcile_recovery_publication(operation, phase, outcome, publication)
+        .map_err(unavailable)
+}
+
+fn stage_results(
+    store: &RunStore,
+    plan: &Plan,
+    policy: &ContinuationPolicy,
+) -> Result<(tempfile::TempDir, Vec<std::path::PathBuf>), AppError> {
+    let artifact_limit = policy.max_handoff_file_bytes;
+    let total_limit = policy.max_handoff_bytes;
+    let staging = tempfile::tempdir().map_err(unavailable)?;
+    #[cfg(windows)]
+    crate::runner::effective::secure_windows_acl(staging.path()).map_err(unavailable)?;
+    let mut files = Vec::new();
+    let mut size = 0u64;
+    for artifact in store.artifact_metadata_with_prefix("results/tests/") {
+        let Some((step, attempt)) = crate::composition::test_artifact_attempt(&artifact) else {
+            continue;
+        };
+        let mut matched = plan.nodes().iter().filter(|node| {
+            if let Some(group) = node.va_group() {
+                return step == format!("v8.test.va.{}", group.index + 1);
+            }
+            node.payload()
+                .built_in_kind()
+                .is_some_and(|kind| kind.identity() == step)
+        });
+        let Some(node) = matched.next() else { continue };
+        if matched.next().is_some()
+            || !store.recovery_attempt_is_usable(node.id().as_str(), attempt)
+        {
+            continue;
+        }
+        size = size.saturating_add(artifact.size);
+        if artifact.size > artifact_limit || size > total_limit {
+            return Err(unavailable("partial report exceeds the handoff size limit"));
+        }
+        let bytes = store
+            .recovery_artifact_bytes(&artifact)
+            .map_err(unavailable)?;
+        let target = staging.path().join(&artifact.relative_path);
+        let parent = target
+            .parent()
+            .ok_or_else(|| unavailable("invalid recovery artifact path"))?;
+        std::fs::create_dir_all(parent).map_err(unavailable)?;
+        std::fs::write(&target, bytes).map_err(unavailable)?;
+        files.push(target);
+    }
+    Ok((staging, files))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,8 +383,12 @@ pub(crate) async fn report(
     }
     let recovery = store.graph_recovery().expect("graph recovery record");
     match &recovery.report {
-        Some(RecoveryPublication::Sending { .. }) => {
-            return Err(uncertain_publication(store).expect("pending publication"));
+        Some(RecoveryPublication::Sending { .. })
+            if recovery.reconciliation.is_none() || recovery.publication_checkpoint.is_none() =>
+        {
+            return Err(uncertain_publication(store).unwrap_or_else(|| {
+                unavailable("saved publication has no resumable Allure checkpoint")
+            }));
         }
         Some(RecoveryPublication::Complete) => {
             store.verify_completed_recovery_result().map_err(unavailable)?;
@@ -240,6 +401,41 @@ pub(crate) async fn report(
     }
     let recovery = store.graph_recovery().expect("graph recovery record");
     if let Some(RecoveryPublication::Generated(publication)) = &recovery.report {
+        if let (Some(checkpoint), Some(reconciliation)) = (
+            recovery
+                .publication_checkpoint
+                .as_ref()
+                .filter(|checkpoint| checkpoint.plan.guarded),
+            recovery.reconciliation.as_ref(),
+        ) {
+            if !store.identity().is_some_and(|identity| Uuid::parse_str(&identity.run_id) == Ok(checkpoint.plan.owner)) {
+                return Err(unavailable("Allure publication belongs to another run"));
+            }
+            let config = report_config(snapshot, policy, context)?;
+            let allure = config
+                .allure
+                .ok_or_else(|| unavailable("no Allure configuration for reconciled report"))?;
+            let publisher = AllurePublisher::new(
+                allure.service_url,
+                allure.project_id,
+                allure.locks.root,
+                allure.request_timeout,
+                allure.locks.timeout,
+            )
+            .map_err(unavailable)?
+            .with_lock_mode(allure.locks.mode)
+            .with_recovery_source(policy);
+            publisher
+                .release_reconciled_generation(
+                    checkpoint,
+                    reconciliation.operation,
+                    reconciliation.previous_revision,
+                    &cancellation,
+                    tokio::time::Instant::now() + allure.request_timeout,
+                )
+                .await
+                .map_err(unavailable)?;
+        }
         let mut publication = publication.clone();
         if let ReportPublication::Published { emailable, .. } = &mut publication {
             let path = RECOVERY_HTML_PATH;
@@ -258,85 +454,57 @@ pub(crate) async fn report(
         complete_recovery_report(store, policy.continuation(), target, &result)?;
         return Ok(exit);
     }
-    let raw = snapshot
-        .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
-        .map_err(|error| AppError::Config(error.to_string()))?;
-    let config = crate::config::resolve_config_for_segment(
-        raw,
-        Selection {
-            profile: snapshot.selected_profile.clone(),
-            pipeline: Some(snapshot.selected_pipeline.clone()),
-        },
-        &[StepKind::ReportPublish],
-        policy,
-    )
-    .map_err(crate::config_error)?;
+    let config = report_config(snapshot, policy, context)?;
     store.set_redactions(config.redactions.clone());
+    let recovery = store.graph_recovery().expect("graph recovery record");
+    let checkpoint = recovery.publication_checkpoint.clone();
+    if checkpoint
+        .as_ref()
+        .is_some_and(|checkpoint| !checkpoint.plan.guarded)
+        && recovery
+            .reconciliation
+            .as_ref()
+            .is_some_and(|decision| decision.phase == "clean-results")
+    {
+        return Err(unavailable(
+            "Allure results verification is required to resume publication",
+        ));
+    }
+    let saved_publication_plan = store.load_recovery_publication_plan().map_err(unavailable)?;
+    let reconciliation = recovery
+        .reconciliation
+        .as_ref()
+        .map(|decision| (
+            decision.operation,
+            decision.outcome == crate::cli::ReconciliationOutcome::Applied,
+            decision.previous_revision,
+        ));
+    if checkpoint.is_some()
+        && !config
+            .allure
+            .as_ref()
+            .is_some_and(|allure| allure.publish_mode == PublishMode::Live)
+    {
+        return Err(unavailable(
+            "restore the live Allure configuration to recover the saved publication",
+        ));
+    }
     let result = match config.allure {
         None => serde_json::json!({"partial": true, "publication": ReportPublication::Disabled}),
         Some(allure) if allure.publish_mode == PublishMode::Disabled => {
             serde_json::json!({"partial": true, "publication": ReportPublication::Disabled})
         }
         Some(allure) => {
-            let artifact_limit = policy.continuation().max_handoff_file_bytes;
-            let total_limit = policy.continuation().max_handoff_bytes;
-            let staging = tempfile::tempdir().map_err(unavailable)?;
-            #[cfg(windows)]
-            crate::runner::effective::secure_windows_acl(staging.path()).map_err(unavailable)?;
-            let mut files = Vec::new();
-            let mut size = 0u64;
-            for artifact in store.artifact_metadata_with_prefix("results/tests/") {
-                let Some((step, attempt)) = crate::composition::test_artifact_attempt(&artifact)
-                else {
-                    continue;
-                };
-                let mut matched = plan.nodes().iter().filter(|node| {
-                    if let Some(group) = node.va_group() {
-                        return step == format!("v8.test.va.{}", group.index + 1);
-                    }
-                    node.payload()
-                        .built_in_kind()
-                        .is_some_and(|kind| kind.identity() == step)
-                });
-                let Some(node) = matched.next() else { continue };
-                if matched.next().is_some()
-                    || !store.recovery_attempt_is_usable(node.id().as_str(), attempt)
-                {
-                    continue;
-                }
-                size = size.saturating_add(artifact.size);
-                if artifact.size > artifact_limit || size > total_limit {
-                    return Err(unavailable("partial report exceeds the handoff size limit"));
-                }
-                let bytes = store
-                    .recovery_artifact_bytes(&artifact)
-                    .map_err(unavailable)?;
-                let target = staging.path().join(&artifact.relative_path);
-                let parent = target
-                    .parent()
-                    .ok_or_else(|| unavailable("invalid recovery artifact path"))?;
-                std::fs::create_dir_all(parent).map_err(unavailable)?;
-                std::fs::write(&target, bytes).map_err(unavailable)?;
-                files.push(target);
-            }
+            let (staging, files) = stage_results(store, plan, policy.continuation())?;
             if files.is_empty() {
+                if checkpoint.is_some() {
+                    return Err(unavailable("saved Allure publication files are missing"));
+                }
                 serde_json::json!({"partial": true, "status": "no-results"})
             } else {
                 if allure.publish_mode == PublishMode::Live {
-                    let mut minimum = ReportPublication::Published {
-                        project_id: allure.project_id.clone(),
-                        report_url: String::new(),
-                        files: crate::integrations::allure::file_names(&files),
-                        emailable: EmailableReport::Unavailable {
-                                reason: EmailableUnavailableReason::SensitiveContent,
-                        },
-                    };
-                    store.redact_recovery_publication(&mut minimum);
-                    let minimum = serde_json::json!({
-                        "partial": true,
-                        "publication": minimum,
-                        "report_url_omitted": true,
-                    });
+                    let minimum = minimum_publication_result(store, &allure.project_id,
+                        crate::integrations::allure::file_names(&files));
                     ensure_recovery_report_fits(store, policy.continuation(), target, &minimum)?;
                 }
                 let publisher = AllurePublisher::new(
@@ -348,6 +516,7 @@ pub(crate) async fn report(
                 )
                 .map_err(unavailable)?
                 .with_lock_mode(allure.locks.mode)
+                .with_recovery_source(policy)
                 .with_auth(allure.auth)
                 .with_provenance(
                     BranchSource::new(
@@ -362,14 +531,34 @@ pub(crate) async fn report(
                         .as_ref()
                         .map(|(branch, _)| branch.clone()),
                 );
-                let operation = Uuid::new_v4();
+                let upload = RecoveryUpload {
+                    owner: store
+                        .identity()
+                        .and_then(|identity| Uuid::parse_str(&identity.run_id).ok())
+                        .ok_or_else(|| {
+                            unavailable("invalid managed run ID for Allure publication")
+                        })?,
+                    checkpoint,
+                    plan: saved_publication_plan,
+                    reconciliation,
+                };
+                let project = allure.project_id.clone();
                 let mut observer = |progress: ReportProgress<'_>| {
                     let result = match progress {
-                        ReportProgress::Sending(phase) => {
+                        ReportProgress::Planned(plan, revision) => {
+                            if store.graph_recovery().is_some_and(|recovery| recovery.publication_checkpoint.is_none()) {
+                                store.plan_recovery_publication(plan, revision)
+                                    .map_err(|error| IntegrationError::Io(std::io::Error::other(error)))?;
+                            }
+                            let minimum = minimum_publication_result(store, &project, plan.names());
+                            return ensure_recovery_report_fits(store, policy.continuation(), target, &minimum)
+                                .map_err(|error| IntegrationError::Io(std::io::Error::other(error)));
+                        },
+                        ReportProgress::Sending(operation, phase) => {
                             store.recovery_report(RecoveryPublication::Sending {
                                 operation,
-                                project: allure.project_id.clone(),
-                                phase: String::from(phase),
+                                project: project.clone(),
+                                phase: phase.phase(),
                                 unix_ms: SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
                                     .unwrap_or_default()
@@ -378,14 +567,18 @@ pub(crate) async fn report(
                                     .unwrap_or(u64::MAX),
                             })
                         }
-                        ReportProgress::Generated(result) => {
-                            store.recovery_report(RecoveryPublication::Generated(result.clone()))
+                        ReportProgress::Generated(operation, result) => store
+                            .observe_recovery_mutation(
+                                operation,
+                                AllureMutation::GenerateReport,
+                                true,
+                                Some(result),
+                            ),
+                        ReportProgress::Confirmed(operation, phase) => {
+                            store.observe_recovery_mutation(operation, phase, true, None)
                         }
-                        ReportProgress::ProjectCreated => {
-                            store.confirm_recovery_project_creation(operation)
-                        }
-                        ReportProgress::RejectedWithoutMutation => {
-                            store.clear_rejected_recovery_publication()
+                        ReportProgress::RejectedWithoutMutation(operation, phase) => {
+                            store.observe_recovery_mutation(operation, phase, false, None)
                         }
                     };
                     result.map_err(|error| IntegrationError::Io(std::io::Error::other(error)))
@@ -399,7 +592,7 @@ pub(crate) async fn report(
                         allure.publish_mode,
                         cancellation,
                         tokio::time::Instant::now() + allure.request_timeout,
-                        Some(&mut observer),
+                        Some((upload, &mut observer)),
                     )
                     .await
                     .map_err(|error| {
@@ -441,6 +634,17 @@ fn complete_recovery_report(
         return store.publish_recovery_result(&compact).map_err(unavailable);
     }
     Err(unavailable("partial report result exceeds the handoff budget"))
+}
+
+fn minimum_publication_result(store: &RunStore, project: &str, files: Vec<String>) -> serde_json::Value {
+    let mut minimum = ReportPublication::Published {
+        project_id: project.to_owned(),
+        report_url: String::new(),
+        files,
+        emailable: EmailableReport::Unavailable { reason: EmailableUnavailableReason::SensitiveContent },
+    };
+    store.redact_recovery_publication(&mut minimum);
+    serde_json::json!({"partial": true, "publication": minimum, "report_url_omitted": true})
 }
 
 fn ensure_recovery_report_fits(
