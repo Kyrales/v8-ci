@@ -35,3 +35,30 @@ fn plan_checks_unsaved_draft_without_running_steps_or_changing_saved_config() {
     assert_eq!(fs::read_to_string(&config).unwrap(), saved);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn gateway_end_to_end_draft_matches_saved_catalog() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("v8ci.yaml");
+    let yaml = include_str!("fixtures/config/pipeline-gateway.yaml");
+    fs::write(&config, yaml).unwrap();
+    let command = || {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_v8-ci"));
+        cli.arg("--config").arg(&config).args(["plan", "ci", "--catalog-only"]);
+        cli
+    };
+    let saved = command().output().unwrap();
+    let mut child = command().arg("--draft-stdin").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(yaml.as_bytes()).unwrap();
+    let draft = child.wait_with_output().unwrap();
+    let catalog = |output: std::process::Output| {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let saved = catalog(saved);
+    assert_eq!(catalog(draft), saved);
+    let nodes = saved["selection_catalog"]["nodes"].as_array().unwrap();
+    let gateway = nodes.iter().find(|node| node["id"] == "gate1").unwrap();
+    assert_eq!(gateway["step"]["yes"], serde_json::json!(["va"]));
+    assert_eq!(gateway["step"]["no"], serde_json::json!([]));
+}
