@@ -807,7 +807,7 @@ impl RunStore {
             && phase == AllureMutation::CreateProject
             && !checkpoint.changed_results()
         {
-            recovery.publication_checkpoint = None;
+            checkpoint.touched = false;
         }
         recovery.report = publication.map(RecoveryPublication::Generated);
         self.persist()

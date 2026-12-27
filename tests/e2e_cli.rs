@@ -253,7 +253,9 @@ fn cli_resumes_partial_allure_from_confirmed_phase() {
 
 #[test]
 fn cli_partial_report_can_retry_after_allure_denies_the_first_mutation() {
-    graph_segment_then_report("--before", "report.publish", "cleanup-pending-denied");
+    for scenario in ["cleanup-pending-denied", "cleanup-pending-denied-create-existing"] {
+        graph_segment_then_report("--before", "report.publish", scenario);
+    }
 }
 
 #[test]
@@ -289,7 +291,8 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
     let manual = scenario == "cleanup-pending-ambiguous-generate";
     let guarded = scenario.starts_with("cleanup-pending-guarded-");
     let denied = match scenario {
-        "cleanup-pending-denied" => Some("POST /allure-docker-service/projects"),
+        "cleanup-pending-denied" | "cleanup-pending-denied-create-existing" =>
+            Some("POST /allure-docker-service/projects"),
         "cleanup-pending-denied-clean" => Some("GET /allure-docker-service/clean-results"),
         _ => None,
     };
@@ -928,6 +931,19 @@ fn graph_segment_then_report(boundary_option: &str, target: &str, scenario: &str
         let address = previous_allure_url.as_deref().unwrap()
             .trim_start_matches("http://").trim_end_matches('/');
         let listener = TcpListener::bind(address).expect("reuse the same Allure endpoint");
+        if scenario == "cleanup-pending-denied-create-existing" {
+            let (url, server) = fake_allure_server_on(listener, true, None, None, true, false, false, Some(1));
+            let retry = Command::new(&binary).env("LATER_REPORT_URL", url)
+                .args(["--policy", policy.to_str().unwrap(), "continue", "--handoff", first.to_str().unwrap(),
+                    "--context", context.to_str().unwrap(), "--through", "report.publish",
+                    "--handoff-out", second.to_str().unwrap()])
+                .assert().code(3);
+            assert!(String::from_utf8_lossy(&retry.get_output().stderr)
+                .contains("Allure results verification is required"));
+            server.join().unwrap();
+            assert!(!second.exists());
+            return;
+        }
         if project_exists {
             let retry = Command::new(&binary)
                 .env("LATER_REPORT_URL", previous_allure_url.as_deref().unwrap())
