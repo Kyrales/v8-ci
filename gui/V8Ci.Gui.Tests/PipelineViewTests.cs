@@ -1056,32 +1056,36 @@ public sealed class PipelineDesignerViewTests
                 try
                 {
                     window.Show();
-                    _ = view.Dispatcher.BeginInvoke(() =>
-                    {
-                        var dialog = window.OwnedWindows.Cast<Window>().Single();
-                        try
-                        {
-                            Named<TextBox>(dialog, "Название шлюза").Text = "После сборки CF";
-                            Descendants(dialog).OfType<CheckBox>().Single(box => Equals(box.Content, "Сборка CF")).IsChecked = true;
-                            Named<CheckBox>(dialog, "Да → Уведомление").IsChecked = true;
-                            Click(Labeled(dialog, "Применить"));
-                        }
-                        finally { if (dialog.IsVisible) dialog.Close(); }
-                    }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
-                    Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "gateway")));
+                    Click(GatewayInPalette());
+                    Assert.Empty(window.OwnedWindows);
+                    Assert.DoesNotContain(draft.Steps, item => item.Kind == "gateway");
+                    Named<Button>(view, "↓ После Подготовка базы");
+                    Named<Button>(view, "↓ После YAxUnit");
+                    Assert.DoesNotContain(Descendants(view).OfType<Button>(), button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == "↓ После Очистка после сборки");
+
+                    var target = Named<Button>(view, "↓ После Сборка CF");
+                    var drag = new DataObject("V8Ci.Pipeline.Kind", "gateway");
+                    Assert.Equal(DragDropEffects.Move, RaiseDrag(target, drag, DragDrop.DragOverEvent).Effects);
+                    Assert.True(RaiseDrag(target, drag, DragDrop.DropEvent).Handled);
 
                     var gate = draft.Steps.Single(stage => stage.Kind == "gateway").Id;
                     var initial = draft.ReadGateway(gate);
+                    Assert.Equal(["cf"], initial.Needs);
                     Assert.Equal(["cf"], initial.Checked);
-                    Assert.Equal(["notify"], initial.Yes);
+                    Assert.Empty(initial.Yes);
                     Assert.Empty(initial.No);
+                    Assert.False(Named<CheckBox>(view, "Да → Сборка CF").IsEnabled);
+                    Assert.Contains(FieldValidation.Validate(documents), error => error.ToString().Contains("цель хотя бы для одного выхода"));
+                    Assert.Contains(PipelineSchemeChecks.Inspect(form, draft), issue => issue.Stage == gate && !issue.Warning);
 
                     const string renamed = "Успешность сборки CF";
                     Named<TextBox>(view, "Название шлюза").Text = renamed;
+                    Named<CheckBox>(view, "Да → Уведомление").IsChecked = true;
                     Click(Labeled(view, "Применить"));
                     Assert.Equal(renamed, draft.ReadGateway(gate).Name);
                     Assert.Equal(initial.Checked, draft.ReadGateway(gate).Checked);
-                    Assert.Equal(initial.Yes, draft.ReadGateway(gate).Yes);
+                    Assert.Equal(["notify"], draft.ReadGateway(gate).Yes);
                     var card = StageCard(gate);
                     Assert.Equal(renamed, System.Windows.Automation.AutomationProperties.GetName(card));
                     Click(Labeled(card, "Нет"));
@@ -1096,8 +1100,9 @@ public sealed class PipelineDesignerViewTests
                     card = StageCard(gate);
                     var move = card.ContextMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Переместить…"));
                     move.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                    Assert.DoesNotContain(Descendants(view).OfType<Button>(), b => Equals(b.Content, "↓ После Уведомление"));
-                    Click(Labeled(view, "↓ После Сборка CFE"));
+                    Assert.DoesNotContain(Descendants(view).OfType<Button>(), button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == "↓ После Уведомление");
+                    Click(Named<Button>(view, "↓ После Сборка CFE"));
                     Assert.Equal(["cf", "cfe"], draft.ReadGateway(gate).Needs);
                     Assert.Equal(["cf"], draft.ReadGateway(gate).Checked);
                     Assert.Equal(["notify"], draft.ReadGateway(gate).No);
@@ -1115,11 +1120,22 @@ public sealed class PipelineDesignerViewTests
                     Click(Labeled(view, "↶"));
                     Assert.Equal(renamed, draft.ReadGateway(gate).Name);
                     Assert.Equal(["notify"], draft.ReadGateway(gate).No);
+
+                    Click(GatewayInPalette());
+                    Click(Named<Button>(view, "↓ После YAxUnit"));
+                    var added = draft.Steps.Single(stage => stage.Kind == "gateway" && stage.Id != gate).Gateway!;
+                    Assert.Equal("checks", added.Phase);
+                    Assert.Equal(["unit"], added.Needs);
+                    Assert.Empty(added.Yes);
+                    Assert.Empty(added.No);
                 }
                 finally { window.Close(); }
 
                 Button StageCard(string id) => Descendants(view).OfType<Canvas>()
                     .SelectMany(canvas => canvas.Children.OfType<Button>()).Single(button => Equals(button.Tag, id));
+
+                Button GatewayInPalette() => Descendants(view).OfType<Button>()
+                    .Single(button => Equals(button.Tag, "gateway") && button.Parent is StackPanel);
             });
         }
         finally { Directory.Delete(root, true); }
@@ -1129,6 +1145,17 @@ public sealed class PipelineDesignerViewTests
 
         static T Named<T>(DependencyObject root, string caption) where T : DependencyObject =>
             Descendants(root).OfType<T>().Single(item => System.Windows.Automation.AutomationProperties.GetName(item) == caption);
+
+        static DragEventArgs RaiseDrag(Button target, IDataObject data, RoutedEvent routedEvent)
+        {
+            var constructor = typeof(DragEventArgs).GetConstructor(
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic, null,
+                [typeof(IDataObject), typeof(DragDropKeyStates), typeof(DragDropEffects), typeof(DependencyObject), typeof(Point)], null)!;
+            var args = (DragEventArgs)constructor.Invoke([data, DragDropKeyStates.LeftMouseButton, DragDropEffects.Move, target, new Point()]);
+            args.RoutedEvent = routedEvent;
+            target.RaiseEvent(args);
+            return args;
+        }
     }
 
     private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));

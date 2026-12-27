@@ -38,6 +38,13 @@ internal static class PipelineSchemeChecks
         foreach (var step in steps)
         {
             var stage = step.Block ?? step.Id;
+            if (step.Gateway is { } gateway)
+            {
+                if (gateway.Checked.Length == 0)
+                    issues.Add(new("В свойствах шлюза отметьте хотя бы один вход для проверки.", stage));
+                if (gateway.Yes.Length == 0 && gateway.No.Length == 0)
+                    issues.Add(new("В свойствах шлюза выберите цель хотя бы для одного выхода.", stage));
+            }
             if (prepare is null && tests.Contains(step))
                 issues.Add(new("Для проверки нужна «Подготовка базы».", stage));
             if (step.Kind == "report.publish" && tests.Length == 0)

@@ -170,11 +170,18 @@ public static class FieldValidation
                             foreach (var property in step.EnumerateObject())
                                 if (property.Name is not ("id" or "step" or "phase" or "name" or "needs" or "success_of" or "then" or "else"))
                                     errors.Add(new(file, StepPointer(property.Name), "неизвестное поле шлюза."));
-                            if (step.TryGetProperty("success_of", out var checkedInputs) &&
+                            if (!HasEntries("needs"))
+                                errors.Add(new(file, StepPointer("needs"), "выберите хотя бы один вход шлюза."));
+                            else if (step.TryGetProperty("success_of", out var checkedInputs) &&
                                 (checkedInputs.ValueKind != JsonValueKind.Array || checkedInputs.GetArrayLength() == 0))
                                 errors.Add(new(file, StepPointer("success_of"), "отметьте хотя бы один вход шлюза."));
+                            if (!HasEntries("then") && !HasEntries("else"))
+                                errors.Add(new(file, StepPointer("then"), "выберите цель хотя бы для одного выхода шлюза."));
                             index++;
                             continue;
+
+                            bool HasEntries(string key) => step.TryGetProperty(key, out var value) &&
+                                value.ValueKind == JsonValueKind.Array && value.GetArrayLength() > 0;
                         }
                         foreach (var property in step.EnumerateObject())
                             if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "extensions" or  "command" or "args" or "cwd" or "env") &&

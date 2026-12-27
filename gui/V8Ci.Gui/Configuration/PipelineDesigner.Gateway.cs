@@ -67,45 +67,20 @@ public partial class PipelineDesigner
                 (other.Yes.Contains(target.Id) || other.No.Contains(target.Id)));
     }
 
-    private void NewGateway(Card[] cards)
+    private FrameworkElement GatewayEditor(Card[] cards, string id, Action<GatewayDraft> save, out DockPanel actions)
     {
-        var dialog = new Window
-        {
-            Owner = Window.GetWindow(this), Title = "Добавить шлюз", Width = 480, Height = 540,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false
-        };
-        var layout = new DockPanel { Margin = new Thickness(14) };
-        var editor = GatewayEditor(cards, null, value =>
-        {
-            var id = draft!.InsertGateway(value);
-            selected = id;
-            dialog.DialogResult = true;
-        }, out var actions);
-        DockPanel.SetDock(actions, Dock.Bottom);
-        layout.Children.Add(actions);
-        layout.Children.Add(new ScrollViewer { Content = editor, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-        dialog.Content = layout;
-        if (dialog.ShowDialog() == true)
-        {
-            insertion = moving = null;
-            armedGateway = null;
-            Render();
-        }
-    }
-
-    private FrameworkElement GatewayEditor(Card[] cards, string? id, Action<GatewayDraft> save, out DockPanel actions)
-    {
-        var existing = id is null ? null : draft!.ReadGateway(id);
+        var existing = draft!.ReadGateway(id);
         var body = new StackPanel();
-        var name = new TextBox { Text = existing?.Name ?? "" };
+        var name = new TextBox { Text = existing.Name ?? "" };
         System.Windows.Automation.AutomationProperties.SetName(name, "Название шлюза");
-        var phase = new ComboBox { ItemsSource = PhaseNames.Take(3), SelectedIndex = existing?.Phase switch
+        var phase = new ComboBox { ItemsSource = PhaseNames.Take(3), SelectedIndex = existing.Phase switch
             { "prepare" => 0, "checks" => 1, _ => 2 } };
-        body.Children.Add(GatewayEditorRow(Field("Название", name), Field("Группа", phase), id is not null));
+        body.Children.Add(GatewayEditorRow(Field("Название", name), Field("Группа", phase)));
         var inputEntries = new StackPanel();
         var outputEntries = new StackPanel();
-        body.Children.Add(GatewayEditorRow(inputEntries, outputEntries, id is not null));
-        var message = new TextBlock { Text = existing is { Checked.Length: 0 } ? "Отметьте хотя бы один вход шлюза." : "",
+        body.Children.Add(GatewayEditorRow(inputEntries, outputEntries));
+        var message = new TextBlock { Text = existing.Checked.Length == 0 ? "Отметьте хотя бы один вход шлюза." :
+            existing.Yes.Length == 0 && existing.No.Length == 0 ? "Выберите цель хотя бы для одного выхода." : "",
             TextWrapping = TextWrapping.Wrap, Foreground = Brushes.IndianRed };
         var inputs = new List<(string Id, CheckBox Input, CheckBox Selected)>();
         var outputs = new List<(string Id, CheckBox Yes, CheckBox No)>();
@@ -121,10 +96,10 @@ public partial class PipelineDesigner
             foreach (var card in cards.Where(card => card.Id != id && StagePhase(card) <= phase.SelectedIndex))
             {
                 var (inGate, isChecked) = inputState.TryGetValue(card.Id, out var inputValue) ? inputValue :
-                    (existing?.Needs.Contains(card.Id) == true, existing?.Checked.Contains(card.Id) == true);
+                    (existing.Needs.Contains(card.Id), existing.Checked.Contains(card.Id));
                 var input = new CheckBox { Content = StageLabel(card, cards), IsChecked = inGate, Margin = new Thickness(0, 2, 8, 2) };
                 var selectedInput = new CheckBox { Content = "Учитывать", IsChecked = isChecked, IsEnabled = inGate == true };
-                input.Checked += (_, _) => { selectedInput.IsEnabled = true; if (existing is null || !existing.Needs.Contains(card.Id)) selectedInput.IsChecked = true; };
+                input.Checked += (_, _) => { selectedInput.IsEnabled = true; selectedInput.IsChecked = true; };
                 input.Unchecked += (_, _) => { selectedInput.IsEnabled = false; selectedInput.IsChecked = false; };
                 var row = new WrapPanel(); row.Children.Add(input); row.Children.Add(selectedInput);
                 inputEntries.Children.Add(row);
@@ -134,9 +109,16 @@ public partial class PipelineDesigner
             foreach (var card in cards.Where(card => card.Id != id && StagePhase(card) >= phase.SelectedIndex && StagePhase(card) < 3))
             {
                 var (onYes, onNo) = outputState.TryGetValue(card.Id, out var outputValue) ? outputValue :
-                    (existing?.Yes.Contains(card.Id) == true, existing?.No.Contains(card.Id) == true);
+                    (existing.Yes.Contains(card.Id), existing.No.Contains(card.Id));
                 var yes = new CheckBox { Content = "Да", IsChecked = onYes, Foreground = Brushes.MediumAquamarine, Margin = new Thickness(0, 2, 8, 2) };
                 var no = new CheckBox { Content = "Нет", IsChecked = onNo, Foreground = Brushes.LightCoral };
+                var input = inputs.FirstOrDefault(item => item.Id == card.Id).Input;
+                if (input is not null)
+                {
+                    UpdateAvailability();
+                    input.Checked += (_, _) => UpdateAvailability();
+                    input.Unchecked += (_, _) => UpdateAvailability();
+                }
                 System.Windows.Automation.AutomationProperties.SetName(yes, "Да → " + StageLabel(card, cards));
                 System.Windows.Automation.AutomationProperties.SetName(no, "Нет → " + StageLabel(card, cards));
                 yes.Checked += (_, _) => no.IsChecked = false;
@@ -145,6 +127,12 @@ public partial class PipelineDesigner
                 row.Children.Add(new TextBlock { Text = StageLabel(card, cards), Margin = new Thickness(8, 0, 0, 0) });
                 outputEntries.Children.Add(row);
                 outputs.Add((card.Id, yes, no));
+
+                void UpdateAvailability()
+                {
+                    yes.IsEnabled = no.IsEnabled = input!.IsChecked != true;
+                    if (input.IsChecked == true) yes.IsChecked = no.IsChecked = false;
+                }
             }
             outputEntries.Children.Add(new TextBlock
             {
@@ -159,7 +147,7 @@ public partial class PipelineDesigner
         {
             try
             {
-                save(new(new[] { "prepare", "checks", "result" }[phase.SelectedIndex], name.Text,
+                save(new(PipelineDraft.GatewayPhase(phase.SelectedIndex), name.Text,
                     inputs.Where(item => item.Input.IsChecked == true).Select(item => item.Id).ToArray(),
                     inputs.Where(item => item.Selected.IsChecked == true).Select(item => item.Id).ToArray(),
                     outputs.Where(item => item.Yes.IsChecked == true).Select(item => item.Id).ToArray(),
@@ -173,15 +161,8 @@ public partial class PipelineDesigner
         return body;
     }
 
-    private static Panel GatewayEditorRow(FrameworkElement left, FrameworkElement right, bool sideBySide)
+    private static Grid GatewayEditorRow(FrameworkElement left, FrameworkElement right)
     {
-        if (!sideBySide)
-        {
-            var stack = new StackPanel();
-            stack.Children.Add(left);
-            stack.Children.Add(right);
-            return stack;
-        }
         var columns = new Grid();
         columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });

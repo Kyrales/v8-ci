@@ -76,7 +76,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     public void SetGateway(string id, GatewayDraft value) => Change(draft =>
         WriteGateway(FindStep(draft, id), value));
 
-    internal string InsertGateway(GatewayDraft value)
+    internal string InsertGateway(string? afterId, int phase)
     {
         string? id = null;
         Change(draft =>
@@ -84,15 +84,12 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             id = NewStageId(draft, "gateway");
             var list = StepsArray(draft);
             var node = new JsonObject { ["id"] = id, ["step"] = "gateway" };
-            WriteGateway(node, value);
-            var phase = Phase(value);
-            var preceding = Nodes(draft).Where(item => NodePhase(item) <= phase).ToArray();
-            var target = Nodes(draft).FirstOrDefault(item =>
-                NodePhase(item) >= phase && (NodePhase(item) > phase || value.Yes.Concat(value.No).Contains(GroupId(item))));
-            var lastInput = Nodes(draft).Where(item => value.Needs.Contains(GroupId(item)))
-                .Select(list.IndexOf).DefaultIfEmpty(-1).Max();
-            var index = target is not null ? list.IndexOf(target) : preceding.Length;
-            list.Insert(Math.Max(index, lastInput + 1), node);
+            var inputs = afterId is null ? [] : new[] { afterId };
+            WriteGateway(node, new(GatewayPhase(phase), "Шлюз", inputs, inputs, [], []));
+            var index = afterId is null
+                ? Nodes(draft).TakeWhile(item => NodePhase(item) < phase).Count()
+                : list.IndexOf(FindBlock(draft, afterId)[^1]) + 1;
+            list.Insert(index, node);
         });
         return id!;
     }
@@ -141,6 +138,12 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         "prepare" => 0, "checks" => 1, "result" => 2, _ => -1
     };
 
+    internal static string GatewayPhase(int phase) => phase switch
+    {
+        0 => "prepare", 1 => "checks", 2 => "result",
+        _ => throw new ArgumentOutOfRangeException(nameof(phase))
+    };
+
     private static int NodePhase(JsonObject node) => Text(node, "step") == "gateway"
         ? Phase(ReadGatewayNode(node)) : Phase(Text(node, "step")!);
 
@@ -184,7 +187,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             var gate = ReadGatewayNode(block[0]);
             WriteGateway(block[0], gate with
             {
-                Phase = new[] { "prepare", "checks", "result" }[phase],
+                Phase = GatewayPhase(phase),
                 Needs = afterId is null ? gate.Needs : gate.Needs.Append(afterId).Distinct().ToArray()
             });
             var list = StepsArray(draft);
@@ -446,9 +449,9 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             var gate = ReadGatewayNode(node);
             var phase = Phase(gate);
             var targets = gate.Yes.Concat(gate.No).ToArray();
-            if (phase < 0 || gate.Needs.Length == 0 || gate.Checked.Except(gate.Needs).Any() ||
+            if (phase < 0 || gate.Checked.Except(gate.Needs).Any() ||
                 gate.Needs.Distinct().Count() != gate.Needs.Length || gate.Checked.Distinct().Count() != gate.Checked.Length ||
-                targets.Length == 0 || targets.Any(target => !owned.Add(target)) ||
+                targets.Any(target => !owned.Add(target)) ||
                 gate.Needs.Any(input => input == id || !groups.TryGetValue(input, out var item) || NodePhase(item) > phase) ||
                 targets.Any(target => target == id || !groups.TryGetValue(target, out var item) || NodePhase(item) < phase || NodePhase(item) == 3))
                 throw new InvalidOperationException("Проверьте входы, условие и цели шлюза.");

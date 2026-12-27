@@ -476,13 +476,9 @@ public partial class PipelineDesigner : UserControl
             row.Children.Add(new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center });
             var add = Button(row, () =>
             {
-                if (isGateway)
-                {
-                    NewGateway(cards);
-                    return;
-                }
                 if (canAdd)
                 {
+                    armedGateway = null;
                     moving = null;
                     insertion = insertion == kind ? null : kind;
                     error = CanPlace(kind, cards) ? null : "Сначала добавьте необходимые этапы.";
@@ -495,7 +491,7 @@ public partial class PipelineDesigner : UserControl
             add.Margin = new Thickness(0, 2, 0, 2);
             add.MinHeight = 38;
             add.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-            if (canAdd && !isGateway) EnableDrag(add, PaletteDrag, kind);
+            if (canAdd) EnableDrag(add, PaletteDrag, kind);
             list.Children.Add(add);
         }
         panel.AllowDrop = true;
@@ -571,6 +567,7 @@ public partial class PipelineDesigner : UserControl
         }).ToArray();
         var movingCard = cards.FirstOrDefault(card => card.Id == moving);
         var movingGateway = movingCard?.Steps[0].Gateway;
+        var placingGateway = insertion == "gateway" || movingGateway is not null;
         var activeKind = insertion ?? movingCard?.Kind;
         var activePhase = activeKind is not null && CanPlace(activeKind, cards) ? PipelineDraft.Phase(activeKind) : -1;
         var singleWorker = form!.ReadValue(["scheduling", "max_parallel"])?.ToString() == "1";
@@ -615,9 +612,10 @@ public partial class PipelineDesigner : UserControl
         {
             var rows = zones[phase];
             var zoneCards = rows.SelectMany(row => row).ToArray();
-            var armed = movingGateway is not null ? GatewayCanMoveTo(movingCard!, phase, cards) : activePhase == phase;
+            var armed = movingGateway is not null ? GatewayCanMoveTo(movingCard!, phase, cards)
+                : placingGateway ? phase < 3 : activePhase == phase;
             var pitch = armed ? 92 : 73;
-            var headSlot = armed && (phase == 2 || movingGateway is not null) ? 35 : 0;
+            var headSlot = armed && (phase == 2 || placingGateway) ? 35 : 0;
             var height = rows.Count == 0 ? 56 + headSlot : 16 + headSlot + rows.Count * pitch;
             var outline = new Border
             {
@@ -768,13 +766,13 @@ public partial class PipelineDesigner : UserControl
                 if (phase is 1 or 2 || CanRemove(card, cards)) EnableDrag(tile, StageDrag, card.Id);
                 var point = points[card.Id];
                 Put(tile, point.X - tile.Width / 2, point.Y);
-                if (armed && (phase is 1 or 2 || movingGateway is not null) && card.Id != moving)
+                if (armed && (phase is 1 or 2 || placingGateway) && card.Id != moving)
                     AddTarget("↓ После " + title, card.Id, phase, point.X, point.Y + nodeHeight + 3);
             }
 
             if (armed)
             {
-                if (movingGateway is not null)
+                if (placingGateway)
                 {
                     if (phase > 0 || !zoneCards.Any(card => card.Kind == "v8.prepare"))
                         AddTarget("В начало группы", null, phase, width / 2, y + 15);
@@ -923,8 +921,9 @@ public partial class PipelineDesigner : UserControl
         {
             if (activeKind is null || !CanPlaceAt(activeKind, moving, target, cards)) return;
             if (movingGateway is not null && !GatewayCanMoveAfter(movingCard!, target, phase, cards)) return;
-            var drop = Button(label, () => ApplyInsertion(target, phase));
-            drop.Width = side ? 30 : 170;
+            object content = placingGateway ? new TextBlock { Text = label, TextTrimming = TextTrimming.CharacterEllipsis } : label;
+            var drop = Button(content, () => ApplyInsertion(target, phase));
+            drop.Width = side ? 30 : placingGateway ? 190 : 170;
             drop.Height = side ? 54 : 26;
             drop.ToolTip = side ? "Вставить рядом как параллельную проверку" : label;
             System.Windows.Automation.AutomationProperties.SetName(drop, side ? "Вставить рядом как параллельную проверку" : label);
@@ -932,7 +931,7 @@ public partial class PipelineDesigner : UserControl
             drop.BorderBrush = new SolidColorBrush(Color.FromRgb(107, 170, 225));
             SetDrop(drop, target, phase, cards);
             Put(drop, x - drop.Width / 2, top);
-            if (movingGateway is not null) Panel.SetZIndex(drop, 3);
+            if (placingGateway) Panel.SetZIndex(drop, 3);
         }
     }
 
@@ -1430,8 +1429,11 @@ public partial class PipelineDesigner : UserControl
     private void ApplyInsertion(string? after, int phase)
     {
         if (moving is { } id) Change(() => { draft!.Move(id, after, phase); selected = id; });
-        else if (insertion is { } kind) Change(() => selected = draft!.Insert(kind, after));
+        else if (insertion is { } kind) InsertStage(kind, after, phase);
     }
+
+    private void InsertStage(string kind, string? after, int phase) => Change(() =>
+        selected = kind == "gateway" ? draft!.InsertGateway(after, phase) : draft!.Insert(kind, after));
 
     private void SetDrop(UIElement surface, string? after, int phase, Card[] cards)
     {
@@ -1441,6 +1443,8 @@ public partial class PipelineDesigner : UserControl
             var source = cards.FirstOrDefault(card => card.Id == id);
             if (source?.Kind == "gateway") return GatewayCanMoveAfter(source, after, phase, cards);
             var kind = data.GetData(PaletteDrag) as string ?? source?.Kind;
+            if (kind == "gateway")
+                return phase is >= 0 and < 3 && (after is null || cards.Any(card => card.Id == after && StagePhase(card) == phase));
             return kind is not null && (id is null || id != after)
                 && PipelineDraft.Phase(kind) == phase && CanPlace(kind, cards) && CanPlaceAt(kind, id, after, cards);
         }
@@ -1460,7 +1464,7 @@ public partial class PipelineDesigner : UserControl
         {
             if (!Allowed(args.Data)) { DropEffects(args, false); return; }
             if (args.Data.GetData(PaletteDrag) is string kind)
-                Change(() => selected = draft!.Insert(kind, after));
+                InsertStage(kind, after, phase);
             else if (args.Data.GetData(StageDrag) is string id)
                 Change(() => { draft!.Move(id, after, phase); selected = id; });
             args.Handled = true;
