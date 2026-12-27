@@ -1,0 +1,15 @@
+version: 2
+default_pipeline: ci
+pipelines:
+  ci:
+    steps:
+      - {id: prep, step: v8.prepare}
+      - {id: unit, step: v8.test.yaxunit, needs: [prep]}
+      - id: gate1
+        step: gateway
+        phase: checks
+        needs: [unit]
+        then: [va]
+      - {id: va, step: v8.test.va}
+      - {id: report, step: report.publish, needs: [va]}
+      - {id: cleanup, step: v8.cleanup}

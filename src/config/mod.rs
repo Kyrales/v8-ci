@@ -1,4 +1,5 @@
 mod database_assignments;
+mod gateway;
 mod load;
 mod model;
 mod pipeline_definition;
@@ -9,6 +10,7 @@ mod validate;
 
 pub use database_assignments::assignments;
 pub(crate) use database_assignments::{ProfileDatabases, databases_for_plan, validate_stage_databases};
+pub use gateway::{GatewayPhase, GatewaySpec};
 pub use load::load_config;
 pub(crate) use load::load_config_text;
 pub use model::*;
