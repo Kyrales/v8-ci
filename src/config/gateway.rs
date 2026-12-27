@@ -2,7 +2,7 @@ use super::{ConfigError, Presence, RawExtendedStep, RawStepSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GatewayPhase {
     Prepare,
@@ -22,8 +22,11 @@ pub struct GatewaySpec {
 
 impl RawExtendedStep {
     pub(super) fn gateway_fields_present(&self) -> bool {
-        self.phase.is_present() || self.name.is_present() || self.success_of.is_present()
-            || self.then_ids.is_present() || self.else_ids.is_present()
+        self.phase.is_present()
+            || self.name.is_present()
+            || self.success_of.is_present()
+            || self.then_ids.is_present()
+            || self.else_ids.is_present()
     }
 }
 
@@ -40,31 +43,55 @@ pub(super) fn gateway_spec(step: &RawExtendedStep) -> Result<GatewaySpec, Config
         Presence::Value(names) if names.iter().collect::<BTreeSet<_>>().len() == names.len() => {
             Ok(Some(names.clone()))
         }
-        _ => Err(invalid(step, format!("{field} must be a list of unique ids"))),
+        _ => Err(invalid(
+            step,
+            format!("{field} must be a list of unique ids"),
+        )),
     };
     if step.id.is_none() {
         return Err(invalid(step, "gateway requires an id"));
     }
-    let phase = *step.phase.value().ok_or_else(|| invalid(step, "gateway requires a phase"))?;
+    let phase = *step
+        .phase
+        .value()
+        .ok_or_else(|| invalid(step, "gateway requires a phase"))?;
     let name = match &step.name {
         Presence::Missing => None,
-        Presence::Value(name) if !name.trim().is_empty() => Some(name.clone()),
+        Presence::Value(name) if !name.trim().is_empty() && !name.chars().any(char::is_control) => {
+            Some(name.clone())
+        }
         _ => return Err(invalid(step, "gateway name must be nonempty")),
     };
-    let needs = list(&step.needs, "needs")?.filter(|needs| !needs.is_empty())
+    let needs = list(&step.needs, "needs")?
+        .filter(|needs| !needs.is_empty())
         .ok_or_else(|| invalid(step, "gateway requires nonempty needs"))?;
     let success_of = list(&step.success_of, "success_of")?;
     if let Some(selected) = &success_of
         && (selected.is_empty() || selected.iter().any(|id| !needs.contains(id)))
     {
-        return Err(invalid(step, "success_of must be a nonempty subset of needs"));
+        return Err(invalid(
+            step,
+            "success_of must be a nonempty subset of needs",
+        ));
     }
     let then_ids = list(&step.then_ids, "then")?.unwrap_or_default();
     let else_ids = list(&step.else_ids, "else")?.unwrap_or_default();
-    if (then_ids.is_empty() && else_ids.is_empty()) || then_ids.iter().any(|id| else_ids.contains(id)) {
-        return Err(invalid(step, "gateway requires distinct targets and at least one route"));
+    if (then_ids.is_empty() && else_ids.is_empty())
+        || then_ids.iter().any(|id| else_ids.contains(id))
+    {
+        return Err(invalid(
+            step,
+            "gateway requires distinct targets and at least one route",
+        ));
     }
-    Ok(GatewaySpec { phase, name, needs, success_of, then_ids, else_ids })
+    Ok(GatewaySpec {
+        phase,
+        name,
+        needs,
+        success_of,
+        then_ids,
+        else_ids,
+    })
 }
 
 pub(super) fn validate_references(steps: &[RawStepSpec]) -> Result<(), ConfigError> {
@@ -86,19 +113,34 @@ pub(super) fn validate_references(steps: &[RawStepSpec]) -> Result<(), ConfigErr
     }
     let mut owners = BTreeSet::new();
     for (step, gateway) in gateways {
-        for reference in gateway.needs.iter().chain(&gateway.then_ids).chain(&gateway.else_ids) {
+        for reference in gateway
+            .needs
+            .iter()
+            .chain(&gateway.then_ids)
+            .chain(&gateway.else_ids)
+        {
             let valid = match ids.get(reference) {
-                Some(node) => node.block.is_none() && !blocks.contains(reference)
-                    && node.step != "v8.cleanup" && node.id != step.id,
+                Some(node) => {
+                    node.block.is_none()
+                        && !blocks.contains(reference)
+                        && node.step != "v8.cleanup"
+                        && node.id != step.id
+                }
                 None => blocks.contains(reference),
             };
             if !valid {
-                return Err(invalid(step, format!("invalid gateway reference {reference}")));
+                return Err(invalid(
+                    step,
+                    format!("invalid gateway reference {reference}"),
+                ));
             }
         }
         for reference in gateway.then_ids.iter().chain(&gateway.else_ids) {
             if !owners.insert(reference.clone()) {
-                return Err(invalid(step, format!("multiple controllers for {reference}")));
+                return Err(invalid(
+                    step,
+                    format!("multiple controllers for {reference}"),
+                ));
             }
         }
     }

@@ -13,6 +13,7 @@ pub struct StageSelection {
 pub enum DependencyOrigin {
     Artifact,
     ExplicitNeeds,
+    Gateway,
     AggregateWait,
     ExecBarrier,
     VaBarrier,
@@ -68,6 +69,7 @@ pub enum StageDescriptor {
     BuiltIn { kind: crate::config::StepKind },
     Exec,
     VaBarrier,
+    Gateway(super::GatewayPlan),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]

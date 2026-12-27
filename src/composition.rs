@@ -2230,6 +2230,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
         };
         *self.operation_log.lock().expect("stage log lock") = Some(process_log.clone());
         let outcome = match node.payload() {
+            StepPayload::Gateway(_) => StepExecutionOutcome::infra("gateway.execution", "gateway must be evaluated by the graph scheduler"),
             StepPayload::VaBarrier => {
                 let states = store.state_snapshot();
                 if states.iter().any(|(id, state)| {

@@ -1,4 +1,4 @@
-use super::{ArtifactKind, DependencyOrigin, StepId, StepOrdinal, StepPayload};
+use super::{GatewayBranch, GatewayPlan, ArtifactKind, DependencyOrigin, StepId, StepOrdinal, StepPayload};
 use crate::config::{
     ExecSpec, PipelineExecutionMode, PublishMode, SecretRef, SecretString, StepKind,
     VaStepSelection,
@@ -12,6 +12,7 @@ use std::time::Duration;
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, DeriveSerialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Dependency {
+    Gateway { controller: StepId, branch: GatewayBranch },
     Artifact {
         producer: StepId,
         artifact: ArtifactKind,
@@ -47,6 +48,7 @@ impl Dependency {
     pub(crate) fn referenced_ids(&self) -> &[StepId] {
         match self {
             Self::Artifact { producer, .. } => std::slice::from_ref(producer),
+            Self::Gateway { controller, .. } => std::slice::from_ref(controller),
             Self::AllSelectedTestsTerminal { tests }
             | Self::AllSelectedTestsSucceeded { tests } => tests,
             Self::PipelineTerminal { nodes } => nodes,
@@ -230,6 +232,7 @@ impl Serialize for PlanNode {
 #[derive(DeriveSerialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum StablePayload<'a> {
+    Gateway(&'a GatewayPlan),
     VaBarrier,
     BuiltIn {
         kind: &'static str,
@@ -258,6 +261,7 @@ impl<'a> From<(&'a StepPayload, Option<PublishMode>)> for StablePayload<'a> {
                 retry: *retry,
             },
             StepPayload::VaBarrier => Self::VaBarrier,
+            StepPayload::Gateway(gate) => Self::Gateway(gate),
             StepPayload::Exec(spec) => Self::Exec {
                 timeout_ms: spec.timeout.map(|value| value.as_millis()),
                 env_names: spec.env.keys().map(String::as_str).collect(),
@@ -334,6 +338,7 @@ struct ExecutableNodeSnapshot {
 #[derive(Clone, Debug, DeriveSerialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum ExecutablePayloadSnapshot {
+    Gateway(GatewayPlan),
     VaBarrier,
     BuiltIn {
         kind: StepKind,
@@ -371,6 +376,7 @@ impl ExecutablePlanSnapshotV1 {
                         retry: *retry,
                     },
                     StepPayload::VaBarrier => ExecutablePayloadSnapshot::VaBarrier,
+                    StepPayload::Gateway(gate) => ExecutablePayloadSnapshot::Gateway(gate.clone()),
                     StepPayload::Exec(spec) => ExecutablePayloadSnapshot::Exec {
                         command: spec.command.clone(),
                         args: spec.args.clone(),
@@ -423,6 +429,7 @@ impl ExecutablePlanSnapshotV1 {
             .map(|node| {
                 let payload = match node.payload {
                     ExecutablePayloadSnapshot::VaBarrier => StepPayload::VaBarrier,
+                    ExecutablePayloadSnapshot::Gateway(gate) => StepPayload::Gateway(gate),
                     ExecutablePayloadSnapshot::BuiltIn {
                         kind,
                         timeout_ms,
@@ -758,7 +765,7 @@ impl Plan {
                     .flat_map(Dependency::referenced_ids)
                     .all(|id| finished.contains(id))
             }).collect::<Vec<_>>();
-            if ready.iter().filter(|node| !matches!(node.payload(), StepPayload::VaBarrier)).count()
+            if ready.iter().filter(|node| !matches!(node.payload(), StepPayload::VaBarrier | StepPayload::Gateway(_))).count()
                 > self.execution.max_parallel
             {
                 return true;
@@ -782,7 +789,7 @@ impl Plan {
     pub fn exec(&self, id: &StepId) -> Option<&crate::config::ExecSpec> {
         match self.node(id)?.payload() {
             StepPayload::Exec(spec) => Some(spec),
-            StepPayload::BuiltIn { .. } | StepPayload::VaBarrier => None,
+            StepPayload::BuiltIn { .. } | StepPayload::VaBarrier | StepPayload::Gateway(_) => None,
         }
     }
 
@@ -923,7 +930,7 @@ impl Plan {
             }
             let project_bound = match node.payload() {
                 StepPayload::Exec(_) => true,
-                StepPayload::VaBarrier => false,
+                StepPayload::VaBarrier | StepPayload::Gateway(_) => false,
                 StepPayload::BuiltIn { kind, .. } => {
                     matches!(kind, StepKind::Prepare | StepKind::Yaxunit | StepKind::Va)
                         || (*kind == StepKind::MakeCfe
@@ -948,6 +955,10 @@ impl Plan {
     }
 
     pub fn ready_after(&self, completions: &[Completion]) -> Vec<StepId> {
+        self.ready_after_with_routes(completions, &BTreeMap::new())
+    }
+
+    pub fn ready_after_with_routes(&self, completions: &[Completion], routes: &BTreeMap<StepId, GatewayBranch>) -> Vec<StepId> {
         let artifact_success = completions
             .iter()
             .filter_map(|completion| match completion {
@@ -975,6 +986,7 @@ impl Plan {
             .filter(|node| !terminal.contains(&node.id))
             .filter(|node| {
                 node.dependencies.iter().all(|dependency| match dependency {
+                    Dependency::Gateway { controller, branch } => successful.contains(controller) && routes.get(controller) == Some(branch),
                     Dependency::Artifact { producer, .. } => artifact_success.contains(producer),
                     Dependency::AllSelectedTestsTerminal { tests } => {
                         tests.iter().all(|id| terminal.contains(id))
@@ -1067,6 +1079,56 @@ fn validate_expanded_semantics(
         .map(|node| node.id.clone()).collect::<Vec<_>>();
     let groups = nodes.iter().filter(|node| node.va_group.is_some())
         .map(|node| node.id.clone()).collect::<BTreeSet<_>>();
+    let endpoints = source.map_or_else(
+        || nodes.iter().map(|node| (node.id.clone(), match &node.payload {
+            StepPayload::Gateway(gate) => Some(gate.clone()),
+            _ => None,
+        }, node.payload.built_in_kind(), matches!(node.payload, StepPayload::Exec(_)))).collect::<Vec<_>>(),
+        |catalog| catalog.nodes.iter().map(|node| (node.id.clone(), match &node.step {
+            super::StageDescriptor::Gateway(gate) => Some(gate.clone()),
+            _ => None,
+        }, match node.step {
+            super::StageDescriptor::BuiltIn { kind } => Some(kind),
+            _ => None,
+        }, matches!(node.step, super::StageDescriptor::Exec))).collect(),
+    );
+    let lookup = endpoints.iter().map(|(id, gate, kind, exec)| (id, (gate, kind, exec))).collect::<BTreeMap<_, _>>();
+    let mut owners = BTreeMap::new();
+    for (id, gate, _, _) in &endpoints {
+        let Some(gate) = gate else { continue };
+        let invalid = || PlannerError::InvalidDependencies { id: id.clone() };
+        let inputs = gate.inputs.iter().collect::<BTreeSet<_>>();
+        let checked = gate.checked.iter().collect::<BTreeSet<_>>();
+        if inputs.is_empty() || checked.is_empty() || inputs.len() != gate.inputs.len()
+            || checked.len() != gate.checked.len() || !checked.is_subset(&inputs)
+            || (gate.yes.is_empty() && gate.no.is_empty())
+            || gate.name.as_ref().is_some_and(|name| name.trim().is_empty() || name.chars().any(char::is_control))
+        {
+            return Err(invalid());
+        }
+        let check_endpoint = |other: &StepId, target: bool| {
+            let (gate_other, kind, exec) = lookup.get(other).ok_or_else(invalid)?;
+            let phase = gate_other.as_ref().map(|value| value.phase).or_else(|| kind.and_then(crate::planner::gateway::phase))
+                .or_else(|| (**exec).then_some(crate::config::GatewayPhase::Result));
+            if other == id || *kind == &Some(StepKind::Cleanup) || other.as_str().starts_with("v8.test.va.barrier.")
+                || phase.is_some_and(|phase| if target { phase < gate.phase } else { phase > gate.phase })
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        for input in &gate.inputs {
+            check_endpoint(input, false)?;
+        }
+        for branch in [GatewayBranch::Yes, GatewayBranch::No] {
+            for target in gate.targets(branch) {
+                check_endpoint(target, true)?;
+                if owners.insert(target, Dependency::Gateway { controller: id.clone(), branch }).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
     let mut finalized = BTreeSet::new();
     for (position, node) in nodes.iter().enumerate() {
         let barrier = matches!(node.payload, StepPayload::VaBarrier);
@@ -1114,9 +1176,13 @@ fn validate_expanded_semantics(
                 let mut dependencies = Vec::new();
                 if let Some(prepare) = kind_id(StepKind::Prepare) {
                     dependencies.push(Dependency::artifact(prepare, ArtifactKind::PreparedInfobase));
-                    dependencies.push(Dependency::all_selected_tests_succeeded(tests.clone()));
+                    dependencies.push(if owners.contains_key(&node.id) {
+                        Dependency::all_selected_tests_terminal(tests.clone())
+                    } else { Dependency::all_selected_tests_succeeded(tests.clone()) });
                 } else if !tests.is_empty() {
-                    dependencies.push(Dependency::all_selected_tests_succeeded(tests.clone()));
+                    dependencies.push(if owners.contains_key(&node.id) {
+                        Dependency::all_selected_tests_terminal(tests.clone())
+                    } else { Dependency::all_selected_tests_succeeded(tests.clone()) });
                 }
                 dependencies
             }
@@ -1128,10 +1194,17 @@ fn validate_expanded_semantics(
                 if dependencies.is_empty() { return Err(PlannerError::ReleaseWithoutArtifact); }
                 dependencies
             }
+            None if matches!(node.payload, StepPayload::Gateway(_)) => {
+                let StepPayload::Gateway(gate) = &node.payload else { unreachable!() };
+                vec![Dependency::pipeline_terminal(gate.inputs.clone())]
+            }
             Some(StepKind::Cleanup | StepKind::NotifySend) | None =>
                 vec![Dependency::pipeline_terminal(nodes[..position].iter().map(|previous| previous.id.clone()).collect())],
             _ => Vec::new(),
         };
+        if let Some(owner) = owners.get(&node.id) {
+            required.push(owner.clone());
+        }
         if !matches!(node.payload, StepPayload::Exec(_)) {
             required.extend(nodes[..position].iter().filter(|previous| matches!(previous.payload, StepPayload::Exec(_)))
                 .map(|previous| Dependency::pipeline_terminal(vec![previous.id.clone()])));
@@ -1161,6 +1234,7 @@ fn validate_expanded_semantics(
             let expected_stage = match &node.payload {
                 StepPayload::BuiltIn { kind, .. } => super::StageDescriptor::BuiltIn { kind: *kind },
                 StepPayload::VaBarrier => super::StageDescriptor::VaBarrier,
+                StepPayload::Gateway(gate) => super::StageDescriptor::Gateway(gate.clone()),
                 StepPayload::Exec(_) => super::StageDescriptor::Exec,
             };
             if original.step != expected_stage || original.ordinal != node.ordinal
@@ -1221,6 +1295,7 @@ fn validate_semantics(
                 ) => kind == actual,
                 (super::StageDescriptor::Exec, StepPayload::Exec(_))
                 | (super::StageDescriptor::VaBarrier, StepPayload::VaBarrier) => true,
+                (super::StageDescriptor::Gateway(expected), StepPayload::Gateway(actual)) => expected == actual,
                 _ => false,
             };
             if !payload_matches {
@@ -1265,7 +1340,7 @@ fn validate_semantics(
         .iter()
         .filter_map(|node| match &node.payload {
             StepPayload::BuiltIn { kind, .. } if kind.is_test() => Some(node.id.clone()),
-            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier => None,
+            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier | StepPayload::Gateway(_) => None,
         })
         .collect::<Vec<_>>();
 
@@ -1286,6 +1361,7 @@ fn validate_semantics(
                 "exec.{}",
                 node.pipeline_ordinal.unwrap_or(node.ordinal).get()
             )),
+            StepPayload::Gateway(_) => return Err(PlannerError::InvalidExecution),
             StepPayload::VaBarrier => StepId::new("v8.test.va.barrier"),
         };
         if node.id != expected_id {
@@ -1295,6 +1371,7 @@ fn validate_semantics(
         }
 
         let mut expected_dependencies = match &node.payload {
+            StepPayload::Gateway(_) => return Err(PlannerError::InvalidExecution),
             StepPayload::VaBarrier => vec![Dependency::all_selected_tests_terminal(
                 nodes
                     .iter()
@@ -1454,7 +1531,7 @@ pub(crate) fn project_dependency(
     included: &BTreeSet<StepId>,
 ) -> Dependency {
     match dependency {
-        Dependency::Artifact { .. } => dependency.clone(),
+        Dependency::Artifact { .. } | Dependency::Gateway { .. } => dependency.clone(),
         Dependency::AllSelectedTestsTerminal { tests } => Dependency::all_selected_tests_terminal(
             tests
                 .iter()

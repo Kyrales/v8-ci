@@ -7,7 +7,7 @@ use crate::continuation::{
     GenerationLease, GenerationState, GenerationStore, HandoffArtifact, HandoffError,
     HandoffExporter, HandoffManifestV1, RunIdentity,
 };
-use crate::domain::{AppExitCode, Plan, PlanPrefix, StepId, StepPayload, StepState};
+use crate::domain::{AppExitCode, Dependency, Plan, PlanNode, PlanPrefix, StepId, StepPayload, StepState};
 use crate::executor::{DockerExecutionOptions, DockerExecutor, ExecutorLayout};
 use crate::integrations::allure::{
     AllurePublisher, RecoveryUpload, ReportProgress, git::BranchSource, recovery::AllureMutation,
@@ -115,6 +115,9 @@ pub(crate) fn validate_target(
     match node.payload().built_in_kind() {
         Some(StepKind::Cleanup) if output.is_none() => ensure_report_resolved(store, plan),
         Some(StepKind::ReportPublish) if output.is_some() => {
+            if !gateway_admits(store, node) {
+                return Err(unavailable("partial report requires a selected gateway route"));
+            }
             if prefix.nodes.iter().any(|entry| {
                 entry.id() != prefix.target
                     && !matches!(entry.payload(), StepPayload::VaBarrier)
@@ -173,11 +176,18 @@ pub(crate) fn check_indexed_cleanup(store: &RunStore) -> Result<(), AppError> {
     Ok(())
 }
 
+fn gateway_admits(store: &RunStore, node: &PlanNode) -> bool {
+    node.dependencies().iter().all(|dependency| match dependency {
+        Dependency::Gateway { controller, branch } => store.gateway_branch(controller) == Some(*branch),
+        _ => true,
+    })
+}
+
 fn ensure_report_resolved(store: &RunStore, plan: &Plan) -> Result<(), AppError> {
     let has_report = plan
         .nodes()
         .iter()
-        .any(|node| node.payload().built_in_kind() == Some(StepKind::ReportPublish));
+        .any(|node| node.payload().built_in_kind() == Some(StepKind::ReportPublish) && gateway_admits(store, node));
     if has_report
         && !store
             .graph_recovery()

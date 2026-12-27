@@ -8,18 +8,19 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub(super) enum ShapePayload {
     BuiltIn { kind: StepKind },
     Exec,
     VaBarrier,
+    Gateway(crate::domain::GatewayPlan),
 }
 
 impl ShapePayload {
-    pub fn built_in_kind(self) -> Option<StepKind> {
+    pub fn built_in_kind(&self) -> Option<StepKind> {
         match self {
-            Self::BuiltIn { kind } => Some(kind),
+            Self::BuiltIn { kind } => Some(*kind),
             _ => None,
         }
     }
@@ -84,8 +85,8 @@ impl LayoutNode {
     pub fn ordinal(&self) -> StepOrdinal {
         self.ordinal
     }
-    pub fn payload(&self) -> ShapePayload {
-        self.step
+    pub fn payload(&self) -> &ShapePayload {
+        &self.step
     }
     pub fn add_dependency(&mut self, dependency: Dependency, origin: DependencyOrigin) {
         self.edges.push(SelectionEdge { dependency, origin });
@@ -182,7 +183,7 @@ impl Layout {
                     .filter(|edge| {
                         matches!(
                             edge.origin,
-                            DependencyOrigin::Artifact | DependencyOrigin::ExplicitNeeds
+                            DependencyOrigin::Artifact | DependencyOrigin::ExplicitNeeds | DependencyOrigin::Gateway
                         )
                     })
                     .flat_map(|edge| edge.dependency.referenced_ids().iter().cloned())
@@ -228,12 +229,13 @@ impl Layout {
                 id: node.id.clone(),
                 ordinal: node.ordinal,
                 pipeline_ordinal: node.pipeline_ordinal,
-                step: match node.step {
+                step: match &node.step {
                     ShapePayload::BuiltIn { kind } => {
-                        crate::domain::StageDescriptor::BuiltIn { kind }
+                        crate::domain::StageDescriptor::BuiltIn { kind: *kind }
                     }
                     ShapePayload::Exec => crate::domain::StageDescriptor::Exec,
                     ShapePayload::VaBarrier => crate::domain::StageDescriptor::VaBarrier,
+                    ShapePayload::Gateway(gate) => crate::domain::StageDescriptor::Gateway(gate.clone()),
                 },
                 required_ids: requirements[&node.id]
                     .iter()

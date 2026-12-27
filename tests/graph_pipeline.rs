@@ -751,3 +751,98 @@ async fn mixed_va_corruption_barrier_keeps_group_causes_after_continue() {
     );
     assert!(rx.try_recv().is_err());
 }
+
+struct GatewayExecutors {
+    outcomes: BTreeMap<String, StepExecutionOutcome>,
+    executed: Mutex<Vec<String>>,
+}
+
+impl GatewayExecutors {
+    fn perform(&self, node: &PlanNode) -> StepExecutionOutcome {
+        self.executed.lock().unwrap().push(node.id().to_string());
+        self.outcomes.get(node.id().as_str()).cloned().unwrap_or(StepExecutionOutcome::Succeeded)
+    }
+}
+
+#[async_trait]
+impl StoreStepExecutor for GatewayExecutors {
+    async fn execute(&mut self, _: &mut RunStore, node: &PlanNode, _: StageExecutionContext, _: CancellationToken) -> StepExecutionOutcome {
+        self.perform(node)
+    }
+}
+
+#[async_trait]
+impl GraphStepExecutor for GatewayExecutors {
+    async fn execute(&self, _: &mut RunStoreAccess<'_>, stage: GraphStage, _: CancellationToken) -> GraphWorkerResult {
+        GraphWorkerResult { id: stage.node.id().clone(), outcome: self.perform(&stage.node), resources_quiescent: true,
+            materialized: Vec::new(), prepared: None, progress_message: None }
+    }
+}
+
+#[tokio::test]
+async fn gateway_end_to_end_nested_routes() {
+    use v8_ci::domain::GatewayBranch;
+    for limit in [1, 3] {
+        for (prepare_fails, test_fails, build_fails, common, expected_notifications) in [
+            (false, true, false, false, 0),
+            (false, true, false, true, 1),
+            (false, false, false, false, 0),
+            (false, false, true, false, 1),
+            (true, false, false, true, 1),
+        ] {
+            let yes = if common { "[build]" } else { "[build, gate2]" };
+            let temp = tempfile::tempdir().unwrap();
+            let raw = serde_yaml::from_str(&format!(r#"
+version: 2
+default_pipeline: ci
+scheduling: {{max_parallel: {limit}}}
+infobase: {{type: file}}
+pipelines:
+  ci:
+    steps:
+      - {{id: prep, step: v8.prepare}}
+      - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}
+      - {{id: gate1, step: gateway, phase: result, needs: [unit], then: {yes}}}
+      - {{id: build, step: v8.make.cf}}
+      - {{id: gate2, step: gateway, phase: result, needs: [build], else: [notify]}}
+      - {{id: notify, step: notify.send}}
+      - {{id: cleanup, step: v8.cleanup}}
+"#)).unwrap();
+            let cfg = v8_ci::config::resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+            let plan = v8_ci::planner::Planner::build(&cfg, "ci").unwrap();
+            let snapshot = v8_ci::domain::ExecutablePlanSnapshot::from_plan(&plan);
+            let canonical = v8_ci::domain::ExecutablePlanSnapshot::decode_strict(
+                &serde_json::to_vec(&snapshot).unwrap()
+            ).unwrap();
+            let plan = canonical.into_plan().unwrap();
+            let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+            let mut checks = GatewayExecutors { outcomes: Default::default(), executed: Default::default() };
+            if prepare_fails { checks.outcomes.insert("prep".into(), StepExecutionOutcome::InfraFailed); }
+            if test_fails { checks.outcomes.insert("unit".into(), StepExecutionOutcome::TestFailed); }
+            let mut serial = GatewayExecutors { outcomes: Default::default(), executed: Default::default() };
+            if build_fails { serial.outcomes.insert("build".into(), StepExecutionOutcome::InfraFailed); }
+            let target = StepId::new("gate1");
+            store.write_plan(&plan).unwrap();
+            let first = plan.prefix_through(&target).unwrap();
+            Scheduler::new(&mut store, CancellationToken::new())
+                .run_graph(&plan, Some(&first), &checks, &mut serial).await.unwrap();
+            let first_branch = store.gateway_branch(&target).unwrap();
+            let record: serde_json::Value = serde_json::from_slice(
+                &fs::read(store.root().join("run.json")).unwrap(),
+            ).unwrap();
+            assert_eq!(record["gateway_decisions"]["gate1"]["branch"], serde_json::json!(first_branch));
+            let complete = plan.prefix_through(&StepId::new("cleanup")).unwrap();
+            let summary = Scheduler::new(&mut store, CancellationToken::new())
+                .run_graph(&plan, Some(&complete), &checks, &mut serial).await.unwrap();
+            assert_eq!(checks.executed.lock().unwrap().iter().filter(|id| id.as_str() == "prep").count(), 1);
+            assert!(!summary.start_order().contains(&target));
+            let serial_ids = serial.executed.get_mut().unwrap();
+            assert_eq!(serial_ids.iter().filter(|id| id.as_str() == "notify").count(), expected_notifications);
+            assert_eq!(serial_ids.last().map(String::as_str), Some("cleanup"));
+            assert!(!serial_ids.iter().any(|id| id.starts_with("gate")));
+            let second = store.gateway_branch(&StepId::new("gate2"));
+            assert_eq!(second, if common || !test_fails { Some(if build_fails || common { GatewayBranch::No } else { GatewayBranch::Yes }) } else { None });
+            if test_fails { assert_ne!(summary.exit_code(), v8_ci::domain::AppExitCode::Success); }
+        }
+    }
+}

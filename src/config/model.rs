@@ -1513,6 +1513,7 @@ pub enum StepSpec<E = ExecSpec> {
         retry: u8,
     },
     Exec(E),
+    Gateway(super::GatewaySpec),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

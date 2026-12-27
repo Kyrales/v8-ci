@@ -1041,15 +1041,26 @@ pub(crate) fn resolve_segment_config(
     policy: &HostPolicy,
     boundary: &SegmentBoundary,
 ) -> Result<config::ResolvedConfig, AppError> {
+    let structure = config::validate_structure(&raw, &selection).map_err(config_error)?;
+    let catalog = Planner::catalog(&structure).map_err(|error| AppError::Config(error.to_string()))?;
+    let has_gateway = catalog.nodes.iter().any(|node| matches!(node.step, domain::StageDescriptor::Gateway(_)));
     let scope = match boundary {
-        SegmentBoundary::Through(target) if config::StepKind::from_identity(target).is_some() =>
+        SegmentBoundary::Through(target) if !has_gateway && config::StepKind::from_identity(target).is_some() =>
             resolution_scope_through(config::StepKind::from_identity(target).expect("canonical frontier")),
         SegmentBoundary::Before(_) | SegmentBoundary::Through(_) => {
             // Select the prefix without resolving credentials for later publications.
+            let structural_scope = if has_gateway &&
+                !catalog.nodes.iter().any(|node| matches!(node.step, domain::StageDescriptor::BuiltIn { kind: config::StepKind::Prepare }))
+                && catalog.nodes.iter().any(|node| matches!(node.step, domain::StageDescriptor::BuiltIn { kind: config::StepKind::SonarScan }))
+            {
+                &[config::StepKind::SonarScan][..]
+            } else {
+                &[config::StepKind::Prepare][..]
+            };
             let structural = config::resolve_config_for_segment(
                 raw.clone(),
                 selection.clone(),
-                &[config::StepKind::Prepare],
+                structural_scope,
                 policy,
             )
             .map_err(config_error)?;
@@ -1069,7 +1080,6 @@ pub(crate) fn resolve_segment_config(
                 .collect()
         }
     };
-    config::validate_structure(&raw, &selection).map_err(config_error)?;
     config::resolve_config_for_segment(raw, selection, &scope, policy).map_err(config_error)
 }
 
@@ -1928,7 +1938,7 @@ async fn continue_pipeline(
         })
         .filter_map(|node| match node.payload() {
             domain::StepPayload::BuiltIn { kind, .. } => Some(*kind),
-            domain::StepPayload::Exec(_) | domain::StepPayload::VaBarrier => None,
+            domain::StepPayload::Exec(_) | domain::StepPayload::VaBarrier | domain::StepPayload::Gateway(_) => None,
         })
         .collect::<Vec<_>>();
     let selection = Selection {

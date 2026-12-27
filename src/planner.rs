@@ -8,6 +8,7 @@ use crate::domain::{
 };
 use std::collections::BTreeSet;
 mod blocks;
+pub(crate) mod gateway;
 mod layout;
 mod selection;
 use layout::{Layout, LayoutNode, ShapePayload};
@@ -103,6 +104,10 @@ impl Planner {
                             retry: *retry,
                         },
                         StepSpec::Exec(spec) => StepPayload::Exec(spec.clone()),
+                        StepSpec::Gateway(_) => match &node.step {
+                            ShapePayload::Gateway(gate) => StepPayload::Gateway(gate.clone()),
+                            _ => unreachable!("gateway shape is compiled from the source step"),
+                        },
                     },
                 };
                 let publish_mode = payload
@@ -152,7 +157,7 @@ impl Planner {
             .iter()
             .filter_map(|step| match step {
                 StepSpec::BuiltIn { step, .. } => Some(*step),
-                StepSpec::Exec(_) => None,
+                StepSpec::Exec(_) | StepSpec::Gateway(_) => None,
             })
             .collect::<Vec<_>>();
         let va_positions = pipeline
@@ -237,6 +242,7 @@ impl Planner {
                     )?;
                     (id, ShapePayload::BuiltIn { kind: *step }, dependencies)
                 }
+                StepSpec::Gateway(_) => return Err(PlannerError::InvalidExecution),
                 StepSpec::Exec(_) => (
                     StepId::new(format!("exec.{position}")),
                     ShapePayload::Exec,
@@ -415,7 +421,7 @@ fn validate_payloads<E>(config: &PipelineConfig<E>) -> Result<(), PlannerError> 
                     step: StepId::new(step.identity()),
                 });
             }
-            StepSpec::BuiltIn { .. } | StepSpec::Exec(_) => {}
+            StepSpec::BuiltIn { .. } | StepSpec::Exec(_) | StepSpec::Gateway(_) => {}
         }
     }
     Ok(())
@@ -428,7 +434,7 @@ fn validate_v2_pipeline<E>(config: &PipelineConfig<E>, require_cleanup: bool) ->
         .enumerate()
         .filter_map(|(position, step)| match step {
             StepSpec::BuiltIn { step, .. } => Some((position, *step)),
-            StepSpec::Exec(_) => None,
+            StepSpec::Exec(_) | StepSpec::Gateway(_) => None,
         })
         .collect::<Vec<_>>();
     if let Some((publish, _)) = built_ins
@@ -500,7 +506,7 @@ fn reject_duplicate_built_ins<E>(config: &PipelineConfig<E>) -> Result<(), Plann
     let mut identities = BTreeSet::new();
     for kind in config.steps.iter().filter_map(|step| match step {
         StepSpec::BuiltIn { step, .. } => Some(*step),
-        StepSpec::Exec(_) => None,
+        StepSpec::Exec(_) | StepSpec::Gateway(_) => None,
     }) {
         if kind == StepKind::Va {
             continue;

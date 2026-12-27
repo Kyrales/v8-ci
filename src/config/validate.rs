@@ -875,6 +875,9 @@ pub(super) fn parse_pipeline_form<E>(
                 va_selection: None,
                 extensions: None,
             }),
+            RawStepSpec::Extended(spec) if expanded && spec.step == "gateway" => {
+                super::gateway::gateway_spec(spec).map(StepSpec::Gateway)
+            }
             RawStepSpec::Extended(spec) if spec.step == "exec" => {
                 if (!expanded && spec.needs.is_present())
                     || spec.retry.is_present()
@@ -1683,7 +1686,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
             .iter()
             .filter_map(|step| match step {
                 StepSpec::BuiltIn { step, .. } => Some(*step),
-                StepSpec::Exec(_) => None,
+                StepSpec::Exec(_) | StepSpec::Gateway(_) => None,
             })
             .collect();
         for kind in &kinds {
@@ -1729,7 +1732,7 @@ fn validate_v2_pipeline(pipeline: &PipelineConfig, require_cleanup: bool) -> Res
         .enumerate()
         .filter_map(|(position, step)| match step {
             StepSpec::BuiltIn { step, .. } => Some((position, *step)),
-            StepSpec::Exec(_) => None,
+            StepSpec::Exec(_) | StepSpec::Gateway(_) => None,
         })
         .collect::<Vec<_>>();
     if let Some((publish, _)) = positions

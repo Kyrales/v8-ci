@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use tokio_util::sync::CancellationToken;
 
+mod gateway;
 mod graph;
 pub use graph::{GraphStage, GraphStepExecutor, GraphWorkerResult};
 
@@ -934,12 +935,17 @@ impl<'store> Scheduler<'store> {
                 if statuses.get(node.id()) != Some(&NodeStatus::Pending) {
                     continue;
                 }
-                match dependency_status(node, statuses, outcomes) {
+                match dependency_status(node, statuses, outcomes, |id| self.store.gateway_branch(id)) {
                     DependencyStatus::Waiting => {}
                     DependencyStatus::Ready => {
                         self.store.transition(node.id(), StepState::Ready)?;
                         statuses.insert(node.id().clone(), NodeStatus::Ready);
                         ready.insert((node.ordinal(), node.id().clone()));
+                        changed = true;
+                    }
+                    DependencyStatus::Excluded(controller) => {
+                        let outcome = gateway_excluded(&controller);
+                        self.terminalize_without_execution(node.id(), outcome, statuses, outcomes).await?;
                         changed = true;
                     }
                     DependencyStatus::Blocked(producer) => {
@@ -1027,6 +1033,7 @@ enum DependencyStatus {
     Waiting,
     Ready,
     Blocked(StepId),
+    Excluded(StepId),
 }
 
 fn dependency_skip_reason(
@@ -1054,9 +1061,21 @@ fn dependency_status(
     node: &PlanNode,
     statuses: &BTreeMap<StepId, NodeStatus>,
     outcomes: &BTreeMap<StepId, StepExecutionOutcome>,
+    mut route: impl FnMut(&StepId) -> Option<crate::domain::GatewayBranch>,
 ) -> DependencyStatus {
     for dependency in node.dependencies() {
+        if let Dependency::Gateway { controller, branch } = dependency {
+            if !statuses.get(controller).is_some_and(NodeStatus::is_terminal) {
+                return DependencyStatus::Waiting;
+            }
+            if route(controller) != Some(*branch) {
+                return DependencyStatus::Excluded(controller.clone());
+            }
+        }
+    }
+    for dependency in node.dependencies() {
         match dependency {
+            Dependency::Gateway { .. } => {}
             Dependency::Artifact { producer, .. } => match statuses.get(producer) {
                 Some(NodeStatus::Terminal)
                     if outcomes.get(producer) == Some(&StepExecutionOutcome::Succeeded) => {}
@@ -1107,6 +1126,12 @@ fn dependency_status(
     DependencyStatus::Ready
 }
 
+fn gateway_excluded(controller: &StepId) -> StepExecutionOutcome {
+    StepExecutionOutcome::Skipped {
+        cause: StateReason::new(ReasonCode::Gateway, format!("Ветка шлюза {controller} не выбрана")),
+    }
+}
+
 type ExecutionFuture<'a> = Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>>;
 
 struct ExecutionResult {
@@ -1139,7 +1164,7 @@ fn execute_with_retry<'a>(
     Box::pin(async move {
         let retries = match node.payload() {
             StepPayload::BuiltIn { kind, retry, .. } if kind.is_test() => *retry,
-            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier => 0,
+            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier | StepPayload::Gateway(_) => 0,
         };
         let mut retries_left = retries;
         let mut attempts = Vec::new();
@@ -1267,7 +1292,7 @@ async fn execute_with_retry_store(
 ) -> StepExecutionOutcome {
     let retries = match node.payload() {
         StepPayload::BuiltIn { kind, retry, .. } if kind.is_test() => *retry,
-        StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier => 0,
+        StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier | StepPayload::Gateway(_) => 0,
     };
     let mut retries_left = retries;
     let mut attempt = 0;

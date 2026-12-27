@@ -74,13 +74,14 @@ pub enum StepPayload {
     },
     Exec(ExecSpec),
     VaBarrier,
+    Gateway(super::GatewayPlan),
 }
 
 impl StepPayload {
     pub fn built_in_kind(&self) -> Option<StepKind> {
         match self {
             Self::BuiltIn { kind, .. } => Some(*kind),
-            Self::Exec(_) | Self::VaBarrier => None,
+            Self::Exec(_) | Self::VaBarrier | Self::Gateway(_) => None,
         }
     }
 }
@@ -98,6 +99,7 @@ impl fmt::Debug for StepPayload {
                 .field("timeout", timeout)
                 .field("retry", retry)
                 .finish(),
+            Self::Gateway(gate) => gate.fmt(formatter),
             Self::VaBarrier => formatter.write_str("VaBarrier"),
             Self::Exec(_) => formatter.write_str("Exec([REDACTED])"),
         }

@@ -136,6 +136,12 @@ pub(super) fn layout<E>(
         .iter()
         .map(|step| StepId::new(step.id.as_deref().unwrap()))
         .collect::<Vec<_>>();
+    let (gateways, owners) = super::gateway::compile(&specs, pipeline.steps.iter().zip(&ids).filter_map(|(spec, id)| {
+        match spec {
+            StepSpec::Gateway(gate) => Some((id.clone(), gate.clone())),
+            _ => None,
+        }
+    }))?;
     let canonical = specs
         .iter()
         .zip(&ids)
@@ -163,6 +169,8 @@ pub(super) fn layout<E>(
         let same_edges = |other: &str| {
             edges[other].iter().collect::<BTreeSet<_>>() == edges[name].iter().collect::<BTreeSet<_>>()
                 && consumers[other] == consumers[name]
+                && owners.get(&StepId::new(other)) == owners.get(id)
+                && gateways.values().all(|gate| gate.checked.contains(id) == gate.checked.contains(&StepId::new(other)))
         };
         let block = step.block.as_deref().unwrap_or_else(|| {
             previous.filter(|(other, _)| same_edges(other)).map_or(name, |(_, group)| group)
@@ -214,8 +222,13 @@ pub(super) fn layout<E>(
                 )
             }
             StepSpec::Exec(_) => (ShapePayload::Exec, Vec::new()),
+            StepSpec::Gateway(_) => (ShapePayload::Gateway(gateways[&id].clone()), Vec::new()),
         };
+        let owner = owners.get(&id);
         for dependency in &mut dependencies {
+            if owner.is_some() && let Dependency::AllSelectedTestsSucceeded { tests } = dependency {
+                *dependency = Dependency::all_selected_tests_terminal(tests.clone());
+            }
             if let Dependency::Artifact { producer, .. } = dependency
                 && let Some(actual) = canonical.get(producer.as_str())
             {
@@ -233,6 +246,9 @@ pub(super) fn layout<E>(
                 Dependency::pipeline_terminal(parents),
                 DependencyOrigin::ExplicitNeeds,
             );
+        }
+        if let Some((controller, branch)) = owner {
+            node.add_dependency(Dependency::Gateway { controller: controller.clone(), branch: *branch }, DependencyOrigin::Gateway);
         }
         nodes.push(node);
         if let Some(block) = membership.get(id.as_str()).copied()
