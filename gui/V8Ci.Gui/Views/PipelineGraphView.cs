@@ -172,7 +172,7 @@ public sealed class PipelineGraphView : UserControl
             var sharedTarget = model.Edges.Any(other => other.TargetId == edge.TargetId && other != edge);
             if (!toGateway && edge.Branch is not null && sharedTarget)
                 end.Y += edge.Branch == "yes" ? -16 : 16;
-            var bend = target.X - 17;
+            var bend = target.X - (lowerBypass && !bypass ? 26 : 17);
             var figure = new PathFigure { StartPoint = start };
             var radius = Math.Min(8, Math.Abs(end.Y - start.Y) / 2);
             var direction = Math.Sign(end.Y - start.Y);

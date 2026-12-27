@@ -134,7 +134,25 @@ public sealed class GatewayRunTests
             view.UpdateLayout();
             RunDesignReviewTests.Capture(view, selectedOutput, "run-gateway-connectors-no", 1080, 1);
         }
+        view.Plan =
+        [
+            plan[0],
+            plan[1] with { Gateway = new("checks", null, ["syntax"], ["syntax"], ["unit"], ["report"]) },
+            plan[3] with { Order = 2, PredecessorIds = [], Route = new("gate", "no") },
+            plan[2] with { Order = 3 }
+        ];
+        var adjacentBranches = canvas.Children.OfType<System.Windows.Shapes.Path>().Skip(1)
+            .Select(path => Assert.IsType<PathGeometry>(path.Data).Figures[0]).ToArray();
+        Assert.Equal(2, adjacentBranches.Length);
+        Assert.NotEqual(BendX(adjacentBranches[0]), BendX(adjacentBranches[1]));
+        if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } multiRowOutput)
+        {
+            view.UpdateLayout();
+            RunDesignReviewTests.Capture(view, multiRowOutput, "run-gateway-reversed-rows", 1080, 1);
+        }
         return Task.CompletedTask;
+
+        static double BendX(PathFigure figure) => figure.Segments.OfType<QuadraticBezierSegment>().Last().Point1.X;
 
         static void AssertFlat(PathFigure figure, double y)
         {
