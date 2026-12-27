@@ -172,11 +172,29 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         return identity!;
     }
 
-    public void Move(string id, string? afterId) => Change(draft =>
+    public void Move(string id, string? afterId) => Move(id, afterId, null);
+
+    internal void Move(string id, string? afterId, int? gatewayPhase) => Change(draft =>
     {
         if (id == afterId) return;
         var block = FindBlock(draft, id);
         GuardRemoval(draft, block, moving: true);
+        if (Text(block[0], "step") == "gateway" && gatewayPhase is { } phase)
+        {
+            var gate = ReadGatewayNode(block[0]);
+            WriteGateway(block[0], gate with
+            {
+                Phase = new[] { "prepare", "checks", "result" }[phase],
+                Needs = afterId is null ? gate.Needs : gate.Needs.Append(afterId).Distinct().ToArray()
+            });
+            var list = StepsArray(draft);
+            list.Remove(block[0]);
+            var position = afterId is null
+                ? Nodes(draft).TakeWhile(node => NodePhase(node) < phase).Count()
+                : list.IndexOf(FindBlock(draft, afterId)[^1]) + 1;
+            list.Insert(position, block[0]);
+            return;
+        }
         if (Nodes(draft).Any(node => Text(node, "step") == "gateway"))
         {
             var list = StepsArray(draft);
