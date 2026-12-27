@@ -46,7 +46,7 @@ public sealed class PipelineGraphView : UserControl
     private const double CardHeight = 74, RowPitch = 99;
     private readonly Canvas canvas = new();
     private readonly GraphViewport viewport = new(minimumHeight: 350);
-    private readonly List<(PipelineGraphEdge Edge, System.Windows.Shapes.Path Line, System.Windows.Shapes.Polygon Arrow)> routeLines = [];
+    private readonly List<(PipelineGraphEdge Edge, System.Windows.Shapes.Path Line, System.Windows.Shapes.Polygon Arrow, TextBlock? Label)> routeLines = [];
     private readonly Dictionary<string, (string State, string? Branch)> gatewayVersions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Point> positions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Button> buttons = new(StringComparer.Ordinal);
@@ -124,7 +124,12 @@ public sealed class PipelineGraphView : UserControl
         canvas.Children.Clear(); buttons.Clear(); checks.Clear(); failureLinks.Clear();
         var planned = Plan?.ToArray() ?? [];
         positions.Clear(); routeLines.Clear(); gatewayVersions.Clear();
-        double CardWidth(PipelineGraphNode node) => planned.Any(stage => stage.Id == node.Id && stage.Gateway is not null) ? 164 : node.Layer == 1 ||
+        var gateways = planned.Where(stage => stage.Gateway is not null).Select(stage => stage.Id).ToHashSet(StringComparer.Ordinal);
+        bool IsGateway(PipelineGraphNode node) => gateways.Contains(node.Id);
+        const double top = 16;
+        var rowPitch = gateways.Count == 0 ? RowPitch : RowPitch + 24;
+        const double bypassClearance = 25;
+        double CardWidth(PipelineGraphNode node) => IsGateway(node) ? 164 : node.Layer == 1 ||
             planned.Any(stage => stage.Id == node.Id && StageKind(stage) == "v8.syntax") ? 226 : 177;
         var left = 15d;
         var lastRow = model.Nodes.Select(node => node.Row).DefaultIfEmpty(0).Max();
@@ -136,29 +141,59 @@ public sealed class PipelineGraphView : UserControl
                     .Select(edge => model.Nodes.Single(source => source.Id == edge.SourceId)).ToArray();
                 var row = node.Row;
                 if (column.Count() == 1 && parents.Length > 0)
-                    row = (int)Math.Round(parents.Average(parent => (positions[parent.Id].Y - 16) / RowPitch));
+                    row = (int)Math.Round(parents.Average(parent => (positions[parent.Id].Y - top) / rowPitch));
                 if (column.Key == 0 && node.Id != "v8.prepare" && model.Edges.Any(edge =>
                     edge.SourceId == node.Id && model.Nodes.Any(target => target.Id == edge.TargetId && target.Layer > 1)))
                     row = ++lastRow;
-                positions.Add(node.Id, new Point(left, row * RowPitch + 16));
+                positions.Add(node.Id, new Point(left, row * rowPitch + top));
             }
             left += column.Max(CardWidth) + 35;
         }
         canvas.Width = Math.Max(0, left - 20);
-        canvas.Height = model.Nodes.Select(node => positions[node.Id].Y + CardHeight + 16 +
+        canvas.Height = model.Nodes.Select(node => positions[node.Id].Y + CardHeight + (gateways.Count == 0 ? 16 : bypassClearance + 12) +
             (planned.Any(stage => stage.IsVaBarrier && node.SourceIds.Contains(stage.Id)) ? 20 : 0)).DefaultIfEmpty(0).Max();
         viewport.UpdateGraphSize(ExpandedVa);
+        var labeledBranches = new HashSet<(string Source, string Branch)>();
         foreach (var edge in model.Edges)
         {
             var source = positions[edge.SourceId]; var target = positions[edge.TargetId];
             var sourceNode = model.Nodes.Single(node => node.Id == edge.SourceId);
-            var start = new Point(source.X + CardWidth(sourceNode), source.Y + CardHeight / 2);
-            var end = new Point(target.X, target.Y + CardHeight / 2);
-            var bend = end.X - 17;
+            var targetNode = model.Nodes.Single(node => node.Id == edge.TargetId);
+            var fromGateway = IsGateway(sourceNode);
+            var toGateway = IsGateway(targetNode);
+            var bypass = (fromGateway || toGateway) && targetNode.Layer > sourceNode.Layer + 1;
+            var lowerBypass = fromGateway && edge.Branch == "no";
+            var start = new Point(source.X + (fromGateway ? CardWidth(sourceNode) / 2 + GatewayVisual.DiamondTip : CardWidth(sourceNode)),
+                source.Y + CardHeight / 2);
+            if (lowerBypass)
+                start.Offset(-GatewayVisual.DiamondTip, GatewayVisual.DiamondTip);
+            var end = new Point(target.X + (toGateway ? CardWidth(targetNode) / 2 - GatewayVisual.DiamondTip : 0),
+                target.Y + CardHeight / 2);
+            var sharedTarget = model.Edges.Any(other => other.TargetId == edge.TargetId && other != edge);
+            if (!toGateway && edge.Branch is not null && sharedTarget)
+                end.Y += edge.Branch == "yes" ? -16 : 16;
+            var bend = target.X - 17;
             var figure = new PathFigure { StartPoint = start };
             var radius = Math.Min(8, Math.Abs(end.Y - start.Y) / 2);
             var direction = Math.Sign(end.Y - start.Y);
-            if (radius > 0)
+            var labelPosition = new Point(end.X - 30, end.Y - 19);
+            if (fromGateway && !bypass && edge.Branch == "yes")
+                labelPosition = new Point(start.X + 12, start.Y - 19);
+            if (lowerBypass)
+            {
+                var lane = source.Y + CardHeight + bypassClearance;
+                RoundCorners(figure, [start, new(start.X, lane), new(bend, lane), new(bend, end.Y), end]);
+                labelPosition = new Point(start.X + 12, lane - 20);
+            }
+            else if (bypass)
+            {
+                // Cross intermediate columns in the space above the source row.
+                var exit = fromGateway ? start.X + 26 : source.X + CardWidth(sourceNode) + 10;
+                var lane = source.Y - 4;
+                RoundCorners(figure, [start, new(exit, start.Y), new(exit, lane), new(bend, lane), new(bend, end.Y), end]);
+                labelPosition = fromGateway ? new Point(start.X + 5, start.Y - 19) : labelPosition;
+            }
+            else if (radius > 0)
             {
                 figure.Segments.Add(new LineSegment(new(bend - radius, start.Y), true));
                 figure.Segments.Add(new QuadraticBezierSegment(new(bend, start.Y), new(bend, start.Y + direction * radius), true));
@@ -172,7 +207,7 @@ public sealed class PipelineGraphView : UserControl
                 IsHitTestVisible = false,
             };
             canvas.Children.Add(line);
-            if (edge.Branch is not null)
+            if (edge.Branch is not null || toGateway)
             {
                 var arrow = new System.Windows.Shapes.Polygon
                 {
@@ -180,12 +215,18 @@ public sealed class PipelineGraphView : UserControl
                     Points = new PointCollection([end, new Point(end.X - 7, end.Y - 4), new Point(end.X - 7, end.Y + 4)])
                 };
                 canvas.Children.Add(arrow);
-                var branchLabel = new TextBlock { Text = edge.Branch == "yes" ? "Да" : "Нет",
-                    Foreground = RunAppearance.Brush("#A8C9E6"), FontSize = 11, IsHitTestVisible = false };
-                Canvas.SetLeft(branchLabel, end.X - 30);
-                Canvas.SetTop(branchLabel, end.Y - 19);
-                canvas.Children.Add(branchLabel);
-                routeLines.Add((edge, line, arrow));
+                if (edge.Branch is null) continue;
+                TextBlock? branchLabel = null;
+                if (labeledBranches.Add((edge.SourceId, edge.Branch)))
+                {
+                    branchLabel = new TextBlock { Text = edge.Branch == "yes" ? "Да" : "Нет",
+                        FontSize = 12, FontWeight = FontWeights.SemiBold, IsHitTestVisible = false,
+                        Background = RunAppearance.Brush("#131F29"), Padding = new Thickness(5, 1, 5, 1) };
+                    Canvas.SetLeft(branchLabel, labelPosition.X);
+                    Canvas.SetTop(branchLabel, labelPosition.Y);
+                    canvas.Children.Add(branchLabel);
+                }
+                routeLines.Add((edge, line, arrow, branchLabel));
             }
         }
         foreach (var node in model.Nodes)
@@ -195,6 +236,14 @@ public sealed class PipelineGraphView : UserControl
             var kind = barrier is not null ? node.SourceIds.Count > 1 ? "v8.test.va" : "va-end"
                 : planned.FirstOrDefault(stage => stage.Id == node.Id) is { } stage ? StageKind(stage) : node.Id;
             var button = new Button { Width = CardWidth(node), Height = CardHeight, Padding = new(7, 5, 5, 3), VerticalContentAlignment = VerticalAlignment.Top, HorizontalContentAlignment = HorizontalAlignment.Stretch, Tag = node.Id };
+            if (IsGateway(node))
+            {
+                var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+                presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+                presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Top);
+                button.Template = new ControlTemplate(typeof(Button)) { VisualTree = presenter };
+                button.Background = Brushes.Transparent;
+            }
             var content = new StackPanel();
             var name = new TextBlock { Text = node.Name, FontSize = 12, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, MaxHeight = 32 };
             var details = new TextBlock { FontSize = 10.5, Margin = new(0, 3, 0, 0), TextWrapping = TextWrapping.Wrap };
@@ -250,6 +299,23 @@ public sealed class PipelineGraphView : UserControl
         }
         if (focused && SelectedStageId is { } selected) buttons.Values.FirstOrDefault(b => model.Nodes.Single(n => n.Id == (string)b.Tag).SourceIds.Contains(selected))?.Focus();
     }
+
+    private static void RoundCorners(PathFigure figure, Point[] points)
+    {
+        for (var index = 1; index < points.Length - 1; index++)
+        {
+            var corner = points[index];
+            var incoming = points[index - 1] - corner;
+            var outgoing = points[index + 1] - corner;
+            var radius = Math.Min(8, Math.Min(incoming.Length, outgoing.Length) / 2);
+            if (radius == 0) continue;
+            incoming.Normalize();
+            outgoing.Normalize();
+            figure.Segments.Add(new LineSegment(corner + incoming * radius, true));
+            figure.Segments.Add(new QuadraticBezierSegment(corner, corner + outgoing * radius, true));
+        }
+    }
+
     private static string StageKind(PlannedStage stage) => stage.Kind ??
         (stage.VaGroupIndex is not null ? "v8.test.va" : stage.Id);
 
@@ -292,8 +358,14 @@ public sealed class PipelineGraphView : UserControl
             var source = stages.FirstOrDefault(stage => stage.Id == route.Edge.SourceId);
             var chosen = source?.GatewayDecision?.Branch;
             var excluded = chosen is not null ? chosen != route.Edge.Branch : source?.State is "skipped" or "not-selected" or "cancelled";
-            var brush = RunAppearance.Brush(excluded ? "#849AAD" : chosen == "yes" ? "#58EFBB" : chosen == "no" ? "#FFBD59" : "#62839A");
+            var yes = route.Edge.Branch == "yes";
+            var brush = RunAppearance.Brush(excluded ? "#607587" : chosen == "yes" ? "#58EFBB" :
+                chosen == "no" ? "#FFBD59" : yes ? "#659D9C" : "#AA906C");
             route.Line.Stroke = route.Arrow.Fill = brush;
+            if (route.Label is { } label)
+                label.Foreground = RunAppearance.Brush(excluded ? "#899CAB" : chosen is not null ?
+                    yes ? "#58EFBB" : "#FFBD59" : yes ? "#ABD5D0" : "#D4BC98");
+            route.Line.StrokeThickness = chosen is not null && !excluded ? 2.25 : 1.5;
             route.Line.StrokeDashArray = excluded ? [3, 3] : null;
         }
         foreach (var node in model.Nodes)
@@ -314,7 +386,7 @@ public sealed class PipelineGraphView : UserControl
                 if (!gatewayVersions.TryGetValue(node.Id, out var previous) || previous != version)
                 {
                     gatewayVersions[node.Id] = version;
-                    button.Content = GatewayVisual.Create(status);
+                    button.Content = GatewayVisual.Create(status, CardHeight / 2);
                 }
                 button.ToolTip = status.GatewayDetails;
                 button.Background = System.Windows.Media.Brushes.Transparent;

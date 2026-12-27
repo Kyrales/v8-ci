@@ -1,4 +1,8 @@
 using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using Polygon = System.Windows.Shapes.Polygon;
 using V8Ci.Gui.Configuration;
 using V8Ci.Gui.Execution;
 using V8Ci.Gui.Projects;
@@ -73,6 +77,82 @@ public sealed class GatewayDraftTests
 
 public sealed class GatewayRunTests
 {
+    [Fact]
+    public Task RunConnectorsTouchTheGatewayAndBypassTheOtherBranch() => Sta.RunAsync(() =>
+    {
+        var plan = new PlannedStage[]
+        {
+            new("syntax", 0, "Синтаксическая проверка", "") { Kind = "v8.syntax" },
+            new("gate", 1, "Шлюз", "") { PredecessorIds = ["syntax"], Gateway = new("checks", null, ["syntax"], ["syntax"], ["unit"], []) },
+            new("unit", 2, "YAxUnit", "") { Kind = "v8.test.yaxunit", Route = new("gate", "yes") },
+            new("report", 3, "Отчеты Allure", "") { Kind = "report.publish", PredecessorIds = ["unit"] }
+        };
+        var view = new V8Ci.Gui.Views.PipelineGraphView { Plan = plan };
+        view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
+        view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Controls.xaml", UriKind.Relative) });
+        view.Foreground = Brushes.White;
+        view.Measure(new Size(1080, 360));
+        view.Arrange(new Rect(0, 0, 1080, 360));
+        view.UpdateLayout();
+        if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
+            RunDesignReviewTests.Capture(view, output, "run-gateway-connectors", 1080, 1);
+        var canvas = Assert.IsType<Canvas>(Assert.IsType<ScrollViewer>(
+            LogicalDescendants(view).OfType<ScrollViewer>().Single(scroll => scroll.Content is Canvas)).Content);
+        var gateway = canvas.Children.OfType<Button>().Single(button => Equals(button.Tag, "gate"));
+        var unit = canvas.Children.OfType<Button>().Single(button => Equals(button.Tag, "unit"));
+        var report = canvas.Children.OfType<Button>().Single(button => Equals(button.Tag, "report"));
+        var diamond = Assert.IsType<Grid>(Assert.IsType<StackPanel>(gateway.Content).Children[1]);
+        var arrows = canvas.Children.OfType<Polygon>().Select(arrow => arrow.Points[0]).ToArray();
+        var center = diamond.TranslatePoint(new Point(24, 24), canvas);
+        Assert.True(arrows.Any(end => Math.Abs(end.X - (center.X - 23)) < 1 && Math.Abs(end.Y - center.Y) < 1),
+            $"Diamond center: {center}; arrow tips: {string.Join(" | ", arrows)}");
+        var paths = canvas.Children.OfType<System.Windows.Shapes.Path>()
+            .Select(path => Assert.IsType<PathGeometry>(path.Data).Figures[0]).ToArray();
+        var input = Assert.Single(paths, figure => figure.Segments[^1] is LineSegment segment &&
+            Math.Abs(segment.Point.X - (center.X - 23)) < 1);
+        AssertFlat(input, center.Y);
+        var yes = Assert.Single(paths, figure => figure.Segments[^1] is LineSegment segment &&
+            segment.Point.X == Canvas.GetLeft(unit));
+        AssertFlat(yes, center.Y);
+        var bypass = Assert.Single(paths, figure => Math.Abs(figure.StartPoint.X - center.X) < 1 &&
+            figure.Segments[^1] is LineSegment segment && segment.Point.X == Canvas.GetLeft(report));
+        Assert.InRange(bypass.StartPoint.Y, center.Y + 22, center.Y + 24);
+        Assert.Contains(bypass.Segments.OfType<LineSegment>(), segment => segment.Point.X > Canvas.GetLeft(unit) + unit.Width &&
+            segment.Point.Y > Canvas.GetTop(unit) + unit.Height + 15);
+        var noLine = canvas.Children.OfType<System.Windows.Shapes.Path>().Single(path =>
+            ReferenceEquals(Assert.IsType<PathGeometry>(path.Data).Figures[0], bypass));
+        var yesLine = canvas.Children.OfType<System.Windows.Shapes.Path>().Single(path =>
+            ReferenceEquals(Assert.IsType<PathGeometry>(path.Data).Figures[0], yes));
+        Assert.Null(noLine.StrokeDashArray);
+        view.Stages = [new StageNode("gate", null, "Шлюз", "succeeded", 0, null)
+            { GatewayDecision = new("no", new Dictionary<string, string> { ["syntax"] = "test-failed" }, ["report"]) }];
+        Assert.Null(noLine.StrokeDashArray);
+        Assert.NotEmpty(yesLine.StrokeDashArray);
+        Assert.True(noLine.StrokeThickness > yesLine.StrokeThickness);
+        if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } selectedOutput)
+        {
+            view.UpdateLayout();
+            RunDesignReviewTests.Capture(view, selectedOutput, "run-gateway-connectors-no", 1080, 1);
+        }
+        return Task.CompletedTask;
+
+        static void AssertFlat(PathFigure figure, double y)
+        {
+            Assert.InRange(figure.StartPoint.Y, y - 1, y + 1);
+            var line = Assert.IsType<LineSegment>(Assert.Single(figure.Segments));
+            Assert.InRange(line.Point.Y, y - 1, y + 1);
+        }
+
+        static IEnumerable<DependencyObject> LogicalDescendants(DependencyObject root)
+        {
+            foreach (var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>())
+            {
+                yield return child;
+                foreach (var nested in LogicalDescendants(child)) yield return nested;
+            }
+        }
+    });
+
     [Fact]
     public Task UsesTheAgreedDiamondSize() => Sta.RunAsync(() =>
     {
