@@ -1834,3 +1834,25 @@ fn gateway_plan_edges() {
         )).is_err());
     }
 }
+
+#[test]
+fn gateway_end_to_end_continuation_without_infobase() {
+    let source = r#"
+version: 2
+default_pipeline: ci
+pipelines:
+  ci:
+    steps:
+      - {id: sonar, step: sonar.scan}
+      - {id: gate, step: gateway, phase: result, needs: [sonar], then: [notify]}
+      - {id: notify, step: notify.send}
+"#;
+    let config = v8_ci::config::resolve_config_for_segment(
+        serde_yaml::from_str(source).unwrap(),
+        Selection::default(),
+        &[StepKind::NotifySend],
+        &HostPolicy::deny_all(),
+    ).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(plan.node(&id("gate")).is_some());
+}

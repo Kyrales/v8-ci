@@ -184,31 +184,24 @@ fn resolve_config_with_scope(
             })
             .collect::<Vec<_>>()
     };
-    // Preserve legacy validation outside the new standalone analysis scenario.
-    let standalone_sonar = selected_kinds.contains(&StepKind::SonarScan)
-        && !selected_kinds.iter().any(|kind| {
-            matches!(
-                kind,
-                StepKind::Prepare
-                    | StepKind::Syntax
-                    | StepKind::Yaxunit
-                    | StepKind::Va
-                    | StepKind::MakeCf
-                    | StepKind::MakeCfe
-            )
+    let uses_base = |kind: &StepKind| matches!(
+        kind,
+        StepKind::Prepare | StepKind::Syntax | StepKind::Yaxunit | StepKind::Va
+            | StepKind::MakeCf | StepKind::MakeCfe
+    );
+    let analysis_continuation = segment_steps.is_some()
+        && selected_pipeline.and_then(|pipeline| raw.pipelines.get(pipeline)).is_some_and(|definition| {
+            let identities = definition.steps.iter().map(|step| match step {
+                RawStepSpec::Short(name) => name.as_str(),
+                RawStepSpec::Extended(step) => step.step.as_str(),
+            }).collect::<BTreeSet<_>>();
+            identities.contains("gateway") && identities.contains("sonar.scan")
+                && !identities.iter().filter_map(|identity| StepKind::from_identity(identity)).any(|kind| uses_base(&kind))
         });
+    let standalone_sonar = (selected_kinds.contains(&StepKind::SonarScan) || analysis_continuation)
+        && !selected_kinds.iter().any(uses_base);
     let uses_infobase = scope.as_ref().map_or(!standalone_sonar, |scope| {
-        scope.kinds.iter().any(|kind| {
-            matches!(
-                kind,
-                StepKind::Prepare
-                    | StepKind::Syntax
-                    | StepKind::Yaxunit
-                    | StepKind::Va
-                    | StepKind::MakeCf
-                    | StepKind::MakeCfe
-            )
-        })
+        scope.kinds.iter().any(uses_base)
     });
     let uses_executor = uses_infobase
         || scope.as_ref().map_or_else(
