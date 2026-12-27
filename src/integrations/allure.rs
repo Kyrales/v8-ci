@@ -259,7 +259,7 @@ impl AllurePublisher {
             if saved.plan.scope != scope || saved.plan.owner != owner || saved.plan.guarded != source.is_some() {
                 return Err(IntegrationError::Allure("Allure target or recovery policy changed"));
             }
-            if source.is_none() && saved.changed_results() {
+            if source.is_none() && (saved.touched || saved.changed_results()) {
                 return Err(IntegrationError::Allure("Allure results verification is required to resume publication"));
             }
         }
@@ -287,6 +287,11 @@ impl AllurePublisher {
             session.verify_recovery_capability(&cancellation, deadline).await?;
         }
         let exists = session.project_exists(&cancellation, deadline).await?;
+        if source.is_none() && saved.is_some() && exists {
+            return Err(IntegrationError::Allure(
+                "Allure results verification is required to resume publication",
+            ));
+        }
         if !exists && saved.is_some_and(PublicationCheckpoint::changed_results) {
             return Err(IntegrationError::Allure("saved Allure project is missing"));
         }
@@ -438,7 +443,7 @@ impl AllurePublisher {
                 )
                 .await?;
             log.check_status(operation, phase, status, self.auth.is_some())?;
-            session.verify_mutation_reply(status, &body, phase)?;
+            session.verify_mutation_reply(&self.project_id, status, &body, phase)?;
             if let Some(checkpoint) = &mut checkpoint {
                 checkpoint.cleaned = true;
                 session
@@ -519,7 +524,7 @@ impl AllurePublisher {
             )
             .await?;
         log.check_status(operation, phase, status, self.auth.is_some())?;
-        session.verify_mutation_reply(status, &body, phase)?;
+        session.verify_mutation_reply(&self.project_id, status, &body, phase)?;
         let report_url = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|value| {
@@ -833,7 +838,11 @@ impl AllurePublisher {
     }
 
     fn verify_mutation_reply(
-        &self, status: reqwest::StatusCode, body: &[u8], phase: AllureMutation,
+        &self,
+        project_id: &str,
+        status: reqwest::StatusCode,
+        body: &[u8],
+        phase: AllureMutation,
     ) -> Result<(), IntegrationError> {
         if self.recovery_source.is_none() {
             return Ok(());
@@ -843,7 +852,10 @@ impl AllurePublisher {
         let expected = match phase {
             AllureMutation::CreateProject => {
                 if status == reqwest::StatusCode::CREATED
-                    && reply.pointer("/data/id").and_then(serde_json::Value::as_str) == Some(self.project_id.as_str())
+                    && reply
+                        .pointer("/data/id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(project_id)
                     && message == Some("Project successfully created")
                 {
                     return Ok(());
@@ -853,10 +865,20 @@ impl AllurePublisher {
             AllureMutation::CleanResults => "Results successfully cleaned",
             AllureMutation::SendBatch(_) => "Results successfully sent",
             AllureMutation::GenerateReport => "Report successfully generated",
-            AllureMutation::DeleteProject => "Project successfully deleted",
+            AllureMutation::DeleteProject => {
+                if status == reqwest::StatusCode::OK
+                    && message
+                        == Some(format!("project_id: '{project_id}' successfully removed").as_str())
+                {
+                    return Ok(());
+                }
+                return Err(IntegrationError::InvalidResponse(
+                    "Allure did not confirm project deletion",
+                ));
+            }
         };
         if status != reqwest::StatusCode::OK
-            || message != Some(format!("{expected} for project_id '{}'", self.project_id).as_str())
+            || message != Some(format!("{expected} for project_id '{project_id}'").as_str())
         {
             return Err(IntegrationError::InvalidResponse("unexpected Allure success response"));
         }
@@ -886,7 +908,7 @@ impl AllurePublisher {
         if log.observer.is_some() && status != reqwest::StatusCode::CREATED {
             return Err(IntegrationError::InvalidResponse("Allure did not confirm project creation"));
         }
-        self.verify_mutation_reply(status, &body, phase)?;
+        self.verify_mutation_reply(&self.project_id, status, &body, phase)?;
         log.finish(operation, ReportProgress::Confirmed(operation, phase))?;
         Ok(status == reqwest::StatusCode::CREATED)
     }
@@ -911,7 +933,7 @@ impl AllurePublisher {
             .request_multipart(Method::POST, &path, form, cancellation.clone(), deadline)
             .await?;
         log.check_status(operation, phase, status, self.auth.is_some())?;
-        self.verify_mutation_reply(status, &body, phase)
+        self.verify_mutation_reply(&self.project_id, status, &body, phase)
     }
 
     async fn upload_regular_batches(

@@ -555,6 +555,9 @@ pub(super) fn prepare_upload(
         name: properties_path.into(),
         fingerprint,
     });
+    if guarded {
+        check_snapshot_limits(baseline.as_ref(), &entries)?;
+    }
     let mut upload = upload.into_iter();
     let batches = std::iter::from_fn(|| {
         let batch: Vec<_> = upload.by_ref().take(BATCH_SIZE).collect();
@@ -572,6 +575,32 @@ pub(super) fn prepare_upload(
         },
         batches,
     ))
+}
+
+fn check_snapshot_limits(
+    baseline: Option<&ProjectResults>,
+    files: &[FileEntry],
+) -> Result<(), IntegrationError> {
+    let history = baseline
+        .into_iter()
+        .flat_map(|results| results.history.values());
+    if history.clone().count().saturating_add(files.len()) > MAX_SNAPSHOT_FILES {
+        return Err(IntegrationError::Allure(
+            "Allure results inventory exceeds the verification limit",
+        ));
+    }
+    let within_limit = history
+        .flatten()
+        .map(|file| file.size)
+        .chain(files.iter().map(|entry| entry.fingerprint.size))
+        .try_fold(MAX_SNAPSHOT_BYTES, u64::checked_sub)
+        .is_some();
+    if !within_limit {
+        return Err(IntegrationError::Allure(
+            "Allure results inventory exceeds the verification limit",
+        ));
+    }
+    Ok(())
 }
 
 fn stable_server_name(name: &str) -> bool {
@@ -659,6 +688,40 @@ mod tests {
     use super::*;
     use crate::infobase::lock::{DatabaseLockKey, LockOwner, acquire};
     use std::time::Duration;
+
+    #[test]
+    fn planned_snapshot_counts_retained_history_and_generated_properties() {
+        let mut baseline = ProjectResults::default();
+        baseline.files.insert(
+            "to-be-cleaned".into(),
+            ResultFingerprint {
+                size: MAX_SNAPSHOT_BYTES,
+                sha256: String::new(),
+            },
+        );
+        baseline.history.insert("history".into(), None);
+        baseline.history.insert(
+            "history/history.json".into(),
+            Some(ResultFingerprint {
+                size: MAX_SNAPSHOT_BYTES - 1,
+                sha256: String::new(),
+            }),
+        );
+        let mut files = vec![FileEntry {
+            name: "environment.properties".into(),
+            fingerprint: ResultFingerprint::bytes(b"x"),
+        }];
+        assert!(check_snapshot_limits(Some(&baseline), &files).is_ok());
+        files[0].fingerprint.size += 1;
+        assert!(check_snapshot_limits(Some(&baseline), &files).is_err());
+        files[0].fingerprint.size = 1;
+        for index in 0..MAX_SNAPSHOT_FILES - 3 {
+            baseline.history.insert(format!("history/{index}"), None);
+        }
+        assert!(check_snapshot_limits(Some(&baseline), &files).is_ok());
+        baseline.history.insert("history/extra".into(), None);
+        assert!(check_snapshot_limits(Some(&baseline), &files).is_err());
+    }
 
     #[tokio::test]
     async fn filesystem_scan_observes_cancellation_and_deadline() {

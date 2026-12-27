@@ -458,6 +458,18 @@ pub(crate) async fn report(
     store.set_redactions(config.redactions.clone());
     let recovery = store.graph_recovery().expect("graph recovery record");
     let checkpoint = recovery.publication_checkpoint.clone();
+    if checkpoint
+        .as_ref()
+        .is_some_and(|checkpoint| !checkpoint.plan.guarded)
+        && recovery
+            .reconciliation
+            .as_ref()
+            .is_some_and(|decision| decision.phase == "clean-results")
+    {
+        return Err(unavailable(
+            "Allure results verification is required to resume publication",
+        ));
+    }
     let saved_publication_plan = store.load_recovery_publication_plan().map_err(unavailable)?;
     let reconciliation = recovery
         .reconciliation

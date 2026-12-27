@@ -195,10 +195,18 @@ impl AllurePublisher {
                         false,
                     )?;
                 }
-                let (status, _) = self
+                let (status, body) = self
                     .client
                     .request(Method::DELETE, &path, None, None, cancel.clone(), deadline)
                     .await?;
+                if status.is_success() && journal.is_some() {
+                    self.verify_mutation_reply(
+                        id,
+                        status,
+                        &body,
+                        super::recovery::AllureMutation::DeleteProject,
+                    )?;
+                }
                 if status.is_success()
                     || matches!(
                         status,
@@ -356,6 +364,10 @@ mod tests {
         Date,
         MissingDate,
         DeleteFailed,
+        DeleteAccepted,
+        DeleteWrongProject,
+        DeleteMalformed,
+        GuardedDelete,
         Busy,
         Unavailable,
     }
@@ -417,10 +429,20 @@ mod tests {
                     r#"{"data":{"projects":{"old":{},"current":{},"default":{},"local":{}}}}"#
                         .into()
                 } else if method == "DELETE" {
-                    if matches!(change, Change::DeleteFailed) {
-                        status = "503 Service Unavailable";
+                    match change {
+                        Change::DeleteFailed => {
+                            status = "503 Service Unavailable";
+                            "{}".into()
+                        }
+                        Change::DeleteMalformed => "<html>success</html>".into(),
+                        Change::DeleteWrongProject => r#"{"meta_data":{"message":"project_id: 'current' successfully removed"}}"#.into(),
+                        _ => {
+                            if matches!(change, Change::DeleteAccepted) {
+                                status = "202 Accepted";
+                            }
+                            r#"{"meta_data":{"message":"project_id: 'old' successfully removed"}}"#.into()
+                        }
                     }
-                    "{}".into()
                 } else if method == "HEAD" {
                     let index = index_calls.fetch_add(1, Ordering::Relaxed);
                     date = if matches!(change, Change::MissingDate) {
@@ -455,6 +477,77 @@ mod tests {
             }
         });
         (format!("http://{addr}/").parse().unwrap(), requests, handle)
+    }
+
+    #[tokio::test]
+    async fn guarded_delete_releases_only_a_confirmed_removal() {
+        for change in [
+            Change::DeleteAccepted,
+            Change::DeleteWrongProject,
+            Change::DeleteMalformed,
+            Change::GuardedDelete,
+        ] {
+            let (endpoint, requests, worker) = fixture(change).await;
+            let dir = tempfile::tempdir().unwrap();
+            let lock_root = dir.path().to_path_buf();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&lock_root, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let mut policy = crate::config::HostPolicy::deny_all();
+            policy.allure_recovery = Some(crate::config::AllureRecoverySource {
+                service_url: endpoint.clone(),
+                projects_root: lock_root.clone(),
+                lock_root: lock_root.clone(),
+            });
+            let source = super::super::git::BranchSource::new(
+                dir.path(),
+                Some(endpoint.join("team/repo.git").unwrap().into()),
+            );
+            let publisher = AllurePublisher::for_local_test(
+                endpoint,
+                "current".into(),
+                lock_root,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .unwrap()
+            .with_provenance(source, Some("current".into()))
+            .with_lock_mode(crate::config::LockMode::Shared)
+            .with_recovery_source(&policy);
+            let cancel = CancellationToken::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut summary = Summary::default();
+            publisher
+                .cleanup_projects(&cancel, deadline, &mut summary)
+                .await;
+            let confirmed = matches!(change, Change::GuardedDelete);
+            assert_eq!(summary.deleted, usize::from(confirmed));
+            assert_eq!(summary.errors, usize::from(!confirmed));
+            assert!(
+                requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|request| request == "DELETE /allure-docker-service/projects/old")
+            );
+            let lease = publisher
+                .try_cleanup_lock("old", &cancel, deadline)
+                .await
+                .unwrap();
+            let journal = publisher
+                .open_project_journal(&lease, "old")
+                .unwrap()
+                .unwrap();
+            assert_eq!(journal.require_idle().is_ok(), confirmed);
+            assert_eq!(journal.revision().is_some(), confirmed);
+            if !confirmed {
+                assert_eq!(journal.pending_requests()[0]["phase"], "delete-project");
+            }
+            worker.abort();
+        }
     }
 
     #[tokio::test]

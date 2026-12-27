@@ -722,10 +722,7 @@ impl RunStore {
             && let Some(checkpoint) = &mut recovery.publication_checkpoint
             && !checkpoint.plan.guarded
             && !checkpoint.changed_results()
-            && matches!(
-                AllureMutation::parse(phase),
-                Some(AllureMutation::CreateProject | AllureMutation::CleanResults)
-            )
+            && phase == "create-project"
         {
             checkpoint.touched = false;
             recovery.report = None;
@@ -805,7 +802,11 @@ impl RunStore {
         if confirmed && checkpoint.plan.guarded {
             checkpoint.revision = Some(ProjectRevision { owner: checkpoint.plan.owner, operation });
         }
-        if !confirmed && !checkpoint.plan.guarded && !checkpoint.changed_results() {
+        if !confirmed
+            && !checkpoint.plan.guarded
+            && phase == AllureMutation::CreateProject
+            && !checkpoint.changed_results()
+        {
             recovery.publication_checkpoint = None;
         }
         recovery.report = publication.map(RecoveryPublication::Generated);
