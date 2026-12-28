@@ -19,13 +19,13 @@ public sealed partial class RunViewModel
         partialPipeline = value; Invalidate(); Changed(nameof(IsPartialPipeline)); Changed(nameof(GraphSelection)); Changed(nameof(GraphSelectedIds));
     }
     public StageSelectionState? GraphSelection => IsPartialPipeline ? StageSelection : null;
-    private IReadOnlyList<string>? OnlyStageIds => IsPartialPipeline ? StageSelection?.SelectedIds ?? [] : null;
+    private IReadOnlyList<string>? OnlyStageIds => IsPartialPipeline ? StageSelection?.SelectedSourceIds ?? [] : null;
     private IReadOnlyList<string>? SelectedStageKinds => StageSelection is { } stageSelection
         ? stageSelection.Catalog.Stages.Where(stage => !IsPartialPipeline || stageSelection.SelectedIds.Contains(stage.Id))
-            .Select(stage => stage.Kind ?? stage.Id).ToArray()
+            .Select(stage => stage.Kind ?? stage.SourceId).ToArray()
         : OnlyStageIds;
     private StageSelectionSnapshot? SelectionSnapshot => StageSelection is { } selection
-        ? new(IsPartialPipeline ? "subset" : "full", IsPartialPipeline ? selection.SelectedIds : selection.Catalog.Stages.Where(stage => !stage.IsVaBarrier).Select(stage => stage.Id), selection.Catalog.Fingerprint) : null;
+        ? new(IsPartialPipeline ? "subset" : "full", IsPartialPipeline ? selection.SelectedSourceIds : selection.Catalog.Stages.Where(stage => !stage.IsVaBarrier).Select(stage => stage.SourceId), selection.Catalog.Fingerprint) : null;
     private string CatalogInputIdentity => documents.Get(documents.ConfigurationPath).DraftHash + "|" + profile?.Name + "|" + pipeline;
     public void ApplySelectionCatalog(StageSelectionCatalog catalog)
     {

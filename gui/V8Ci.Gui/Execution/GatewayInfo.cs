@@ -59,22 +59,3 @@ public sealed record GatewayResult(string Branch, IReadOnlyDictionary<string, st
             Branch != expected || !Targets.SequenceEqual(Branch == "yes" ? gate.Yes : gate.No)) throw new JsonException();
     }
 }
-
-internal static class GatewayContinuationDrawing
-{
-    internal static string? Find(
-        string controller, IReadOnlyList<string> targets, IEnumerable<string> ordered,
-        IReadOnlyDictionary<string, IReadOnlyList<string>> dependencies, Func<string, bool> isCommon)
-    {
-        if (targets.Count == 0) return null;
-        var children = dependencies.SelectMany(item => item.Value.Select(parent => (Parent: parent, Child: item.Key)))
-            .ToLookup(edge => edge.Parent, edge => edge.Child, StringComparer.Ordinal);
-        var visited = targets.ToHashSet(StringComparer.Ordinal);
-        var pending = new Queue<string>(targets);
-        while (pending.TryDequeue(out var id))
-            foreach (var child in children[id])
-                if (visited.Add(child)) pending.Enqueue(child);
-        return ordered.FirstOrDefault(id => id != controller && visited.Contains(id) &&
-            !targets.Contains(id) && isCommon(id));
-    }
-}

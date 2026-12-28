@@ -1,5 +1,5 @@
 use crate::domain::{
-    AppExitCode, Dependency, Plan, PlanNode, PlanPrefix, ReasonCode, StateReason, StepId,
+    AppExitCode, Dependency, GatewayBranch, Plan, PlanNode, PlanPrefix, ReasonCode, StateReason, StepId,
     StepOrdinal, StepPayload, StepState, aggregate_exit,
 };
 use crate::progress::{ProgressLevel, ProgressReporter, format_duration};
@@ -943,8 +943,9 @@ impl<'store> Scheduler<'store> {
                         ready.insert((node.ordinal(), node.id().clone()));
                         changed = true;
                     }
-                    DependencyStatus::Excluded(controller) => {
-                        let outcome = gateway_excluded(&controller);
+                    DependencyStatus::Excluded { controller, branch } => {
+                        let outcome =
+                            gateway::excluded(self.store, plan, &controller, branch, outcomes);
                         self.terminalize_without_execution(node.id(), outcome, statuses, outcomes).await?;
                         changed = true;
                     }
@@ -1033,7 +1034,10 @@ enum DependencyStatus {
     Waiting,
     Ready,
     Blocked(StepId),
-    Excluded(StepId),
+    Excluded {
+        controller: StepId,
+        branch: GatewayBranch,
+    },
 }
 
 fn dependency_skip_reason(
@@ -1061,15 +1065,18 @@ fn dependency_status(
     node: &PlanNode,
     statuses: &BTreeMap<StepId, NodeStatus>,
     outcomes: &BTreeMap<StepId, StepExecutionOutcome>,
-    mut route: impl FnMut(&StepId) -> Option<crate::domain::GatewayBranch>,
+    mut route: impl FnMut(&StepId) -> Option<GatewayBranch>,
 ) -> DependencyStatus {
     for dependency in node.dependencies() {
-        if let Dependency::Gateway { controller, .. } = dependency {
+        if let Dependency::Gateway { controller, branch, .. } = dependency {
             if !statuses.get(controller).is_some_and(NodeStatus::is_terminal) {
                 return DependencyStatus::Waiting;
             }
             if !dependency.gateway_admits(route(controller)) {
-                return DependencyStatus::Excluded(controller.clone());
+                return DependencyStatus::Excluded {
+                    controller: controller.clone(),
+                    branch: *branch,
+                };
             }
         }
     }
@@ -1124,12 +1131,6 @@ fn dependency_status(
         }
     }
     DependencyStatus::Ready
-}
-
-fn gateway_excluded(controller: &StepId) -> StepExecutionOutcome {
-    StepExecutionOutcome::Skipped {
-        cause: StateReason::new(ReasonCode::Gateway, format!("Ветка шлюза {controller} не выбрана")),
-    }
 }
 
 type ExecutionFuture<'a> = Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>>;
@@ -1601,7 +1602,9 @@ async fn finish_stage(
             }
         }
         progress.emit(
-            if name == "succeeded" {
+            if name == "succeeded"
+                || matches!(outcome, StepExecutionOutcome::Skipped { cause } if cause.code == ReasonCode::Gateway)
+            {
                 ProgressLevel::Info
             } else {
                 ProgressLevel::Error

@@ -18,11 +18,14 @@ public sealed partial class RunViewModel
     private bool refreshingRun;
     private long trackingGeneration;
     private bool parametersExpanded = true;
+    private IReadOnlyList<PlannedStage> observedGraphPlan = [];
+    private IReadOnlyList<string>? observedGraphSelection;
     public bool RunParametersExpanded { get => parametersExpanded; set { if (parametersExpanded == value) return; parametersExpanded = value; Changed(); } }
     public RunObservation? CurrentRun { get; private set; }
     public bool HasCurrentRun => CurrentRun is not null;
-    public IReadOnlyList<V8Ci.Gui.Execution.PlannedStage> GraphPlan => CurrentRun?.Plan ?? StageSelection?.Catalog.Stages ?? Plan;
-    public IReadOnlyList<string>? GraphSelectedIds => CurrentRun?.Selection is { Mode: "subset" } selection ? selection.Ids : OnlyStageIds;
+    public IReadOnlyList<PlannedStage> GraphPlan => CurrentRun is not null ? observedGraphPlan : StageSelection?.Catalog.Stages ?? Plan;
+    public IReadOnlyList<string>? GraphSelectedIds => CurrentRun is not null ? observedGraphSelection :
+        IsPartialPipeline ? StageSelection?.SelectedIds ?? [] : null;
     public int? InvocationExitCode { get; private set; }
     public ObservableCollection<StageNode> Stages { get; } = [];
     public RunLogViewModel RunLog { get; private set; } = new();
@@ -43,7 +46,7 @@ public sealed partial class RunViewModel
         resultBranch = null;
         remoteReportFailure = null;
         recoveredOperationId = null; recoveredAlive = false; recoveredState = null; Changed(nameof(CanDetachRecovered));
-        CurrentRun = null; InvocationExitCode = null; Stages.Clear();
+        CurrentRun = null; observedGraphPlan = []; observedGraphSelection = null; InvocationExitCode = null; Stages.Clear();
         AllureReport = null; allurePublicationStatus = null; Changed(nameof(AllureReport)); Changed(nameof(HasAllureReport)); Changed(nameof(AllureStatus));
         SetSonarResult(null, null);
         RunParametersExpanded = true;
@@ -154,15 +157,26 @@ public sealed partial class RunViewModel
             else if (ShowSonarControl)
                 SetSonarResult(null, "Состояние SonarQube устарело · ссылка не подтверждена");
             RunLog.UpdateObservation(CurrentRun);
-            string Mask(string text) { foreach (var secret in operationSecrets) text = text.Replace(secret, "[скрыто]", StringComparison.Ordinal); return text; }
+            var mask = new StageIdentityMask(CurrentRun.Plan.Select(stage => stage.Id), operationSecrets);
+            observedGraphPlan = CurrentRun.Plan.Select(mask.Stage).ToArray();
+            observedGraphSelection = (CurrentRun.Selection is { Mode: "subset" } selection ? selection.Ids : OnlyStageIds)
+                ?.Select(mask.Id).ToArray();
             var index = 0;
             foreach (var original in StageGraph.Build(CurrentRun, false))
             {
                 var attempt = original.Attempt; var duration = original.DurationMs;
                 if (original.State is "running" or "interrupted" && RunLog.AttemptFor(original.SourceId) is { } timing)
                 { attempt = timing.Number; duration = Math.Max(0, (long)((timing.EndedAt ?? original.FinishedAt ?? DateTimeOffset.UtcNow) - timing.StartedAt).TotalMilliseconds); }
-                var stage = new StageNode(Mask(original.Id), original.Parent, Mask(original.Name), original.State, attempt, duration, Mask(original.Dependencies), original.StartedAt, original.FinishedAt) { SourceId = original.SourceId, Gateway = original.Gateway, GatewayDecision = original.GatewayDecision, SkipReason = original.SkipReason is { } reason ? Mask(reason) : null };
-                stage.SetGroupDetails(Mask(original.SourceId == GitLabReportFailure.Stage && reportFailure is not null
+                var stage = new StageNode(mask.Id(original.Id), original.Parent,
+                    original.Gateway is { Name: null } ? mask.Id(original.Id) : mask.Text(original.Name),
+                    original.State, attempt, duration, mask.Text(original.Dependencies), original.StartedAt, original.FinishedAt)
+                {
+                    SourceId = original.SourceId,
+                    Gateway = mask.Gateway(original.Gateway),
+                    GatewayDecision = mask.Decision(original.GatewayDecision),
+                    SkipReason = original.SkipReason is { } reason ? mask.Text(reason) : null
+                };
+                stage.SetGroupDetails(mask.Text(original.SourceId == GitLabReportFailure.Stage && reportFailure is not null
                     ? reportFailure : original.GroupDetails));
                 var existing = Stages.FirstOrDefault(card => card.SourceId == stage.SourceId);
                 if (existing is null) Stages.Insert(index, stage);

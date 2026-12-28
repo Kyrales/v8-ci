@@ -3,13 +3,14 @@ use crate::domain::{GatewayBranch, GatewayDecision, Plan, StepId, StepPayload, S
 
 impl RunStore {
     pub fn gateway_branch(&self, id: &StepId) -> Option<GatewayBranch> {
+        self.gateway_decision(id).map(|decision| decision.branch)
+    }
+
+    pub(crate) fn gateway_decision(&self, id: &StepId) -> Option<&GatewayDecision> {
         if self.record.states.get(id.as_str()) != Some(&StepState::Succeeded) {
             return None;
         }
-        self.record
-            .gateway_decisions
-            .get(id.as_str())
-            .map(|decision| decision.branch)
+        self.record.gateway_decisions.get(id.as_str())
     }
 
     pub(crate) fn validate_gateway_decisions(&self, plan: &Plan) -> Result<(), RunStoreError> {

@@ -231,21 +231,47 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         if (Nodes(draft).Any(node => Text(node, "step") == "gateway"))
         {
             var list = StepsArray(draft);
-            if (Text(block[0], "step") == "report.publish" && afterId == ResultStart)
+            if (afterId == ResultStart)
             {
-                var builders = Nodes(draft).Where(node => Text(node, "step") is "v8.make.cf" or "v8.make.cfe")
+                var previousResults = Nodes(draft).Where(node => NodePhase(node) == 2)
                     .Select(GroupId).ToHashSet(StringComparer.Ordinal);
-                block[0]["needs"] = Names(Needs(block[0]).Where(parent => !builders.Contains(parent)));
+                foreach (var node in block)
+                    node["needs"] = Names(Needs(node).Where(parent => !previousResults.Contains(parent)));
             }
-            else if (Text(block[0], "step") == "report.publish" && afterId is not null &&
-                afterId is not (CloneRoot or JoinTarget) && !afterId.StartsWith(BranchBefore, StringComparison.Ordinal))
+            else if (afterId is { } anchorId && IsStageAnchor(anchorId))
             {
-                var anchor = FindStep(draft, afterId);
-                if (Text(anchor, "step") is "v8.make.cf" or "v8.make.cfe")
+                var anchor = FindBlock(draft, anchorId);
+                var gates = Nodes(draft).Where(node => Text(node, "step") == "gateway").Select(ReadGatewayNode).ToArray();
+                if (Text(anchor[0], "step") == "gateway" || gates.Any(gate => gate.Needs.Contains(anchorId)))
+                    throw new InvalidOperationException("Настройте эту связь в свойствах шлюза.");
+                var guarded = gates.SelectMany(gate => gate.Yes.Concat(gate.No)).ToHashSet(StringComparer.Ordinal);
+                var previous = Needs(block[0]);
+                var ordinary = Nodes(draft).Except(block).Where(node => Text(node, "step") != "gateway").ToArray();
+                foreach (var node in ordinary.Where(node => Needs(node).Contains(id) &&
+                    (!guarded.Contains(id) || anchor.Contains(node))))
+                    node["needs"] = Names(Needs(node).SelectMany(parent => parent == id ? previous : [parent]).Distinct());
+                var movedKind = Text(block[0], "step");
+                var anchorIsTest = IsTest(Text(anchor[0], "step"));
+                foreach (var successor in ordinary.Except(anchor))
                 {
-                    anchor["needs"] = Names(Needs(anchor).Where(parent => parent != id));
-                    AppendNeed(block[0], afterId);
+                    var successorId = GroupId(successor);
+                    if (guarded.Contains(successorId) && previous.Contains(successorId)) continue;
+                    if (Needs(successor).Contains(anchorId) ||
+                        (anchorIsTest && !IsTest(movedKind) && Text(successor, "step") == "report.publish"))
+                        AppendNeed(successor, id);
                 }
+                var earlier = Nodes(draft).Where(node => NodePhase(node) < NodePhase(block[0]))
+                    .Select(GroupId).ToHashSet(StringComparer.Ordinal);
+                foreach (var node in block)
+                    node["needs"] = Names(Needs(node).Where(parent => earlier.Contains(parent) || guarded.Contains(parent))
+                        .Append(anchorId).Distinct());
+            }
+            else if (afterId == CloneRoot || afterId?.StartsWith(BranchBefore, StringComparison.Ordinal) == true)
+            {
+                var groups = Nodes(draft).ToLookup(GroupId);
+                foreach (var node in block)
+                    node["needs"] = Names(Needs(node).Where(parent =>
+                        afterId != CloneRoot && groups[parent].All(item => NodePhase(item) < NodePhase(node))));
             }
             var position = afterId switch
             {
@@ -266,6 +292,11 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         Unlink(draft, block);
         InsertNodes(draft, block, GroupId(block[0]), afterId);
     });
+
+    internal static bool IsStageAnchor(string id) =>
+        id is not (CloneRoot or ResultStart or JoinTarget) && !id.StartsWith(BranchBefore, StringComparison.Ordinal);
+
+    private static bool IsTest(string? kind) => kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va";
 
     public void Remove(string id) => Change(draft =>
     {

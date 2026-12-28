@@ -1,4 +1,59 @@
 use super::*;
+use crate::domain::GatewayInputState;
+
+pub(super) fn excluded(
+    store: &RunStore,
+    plan: &Plan,
+    controller: &StepId,
+    branch: GatewayBranch,
+    outcomes: &BTreeMap<StepId, StepExecutionOutcome>,
+) -> StepExecutionOutcome {
+    let cause = match store.gateway_decision(controller) {
+        Some(decision) => {
+            let mut message = format!(
+                "Шлюз {controller} выбрал «{}». Ветка «{}» пропущена.",
+                branch_name(decision.branch),
+                branch_name(branch)
+            );
+            if decision.branch == GatewayBranch::No
+                && let Some(StepPayload::Gateway(gate)) = plan.node(controller).map(PlanNode::payload)
+            {
+                let failed = gate.checked.iter().filter_map(|input| {
+                    let (status, priority) = match decision.inputs.get(input)? {
+                        GatewayInputState::TestFailed => ("завершился ошибкой проверки", 0),
+                        GatewayInputState::InfraFailed => ("завершился технической ошибкой", 0),
+                        GatewayInputState::Skipped => ("пропущен", 1),
+                        GatewayInputState::Cancelled => ("отменён", 1),
+                        GatewayInputState::Succeeded => return None,
+                    };
+                    Some((input, status, priority))
+                });
+                if let Some((input, status, _)) = failed.min_by_key(|(_, _, priority)| *priority) {
+                    message.push_str(&format!(" Учитываемый этап {input} {status}."));
+                }
+            }
+            StateReason::new(ReasonCode::Gateway, message)
+        }
+        None => match outcomes.get(controller) {
+            // Nested gateways never chose a branch. Keep the decision that excluded their path.
+            Some(StepExecutionOutcome::Skipped { cause }) if cause.code == ReasonCode::Gateway => {
+                cause.clone()
+            }
+            _ => StateReason::new(
+                ReasonCode::Gateway,
+                format!("Шлюз {controller} не выбрал выход «{}».", branch_name(branch)),
+            ),
+        },
+    };
+    StepExecutionOutcome::Skipped { cause }
+}
+
+fn branch_name(branch: GatewayBranch) -> &'static str {
+    match branch {
+        GatewayBranch::Yes => "Да",
+        GatewayBranch::No => "Нет",
+    }
+}
 
 pub(super) async fn evaluate(
     store: &mut RunStoreAccess<'_>,
@@ -19,10 +74,7 @@ pub(super) async fn evaluate(
     }
     let decision = crate::domain::GatewayDecision::evaluate(gate, &states)
         .ok_or_else(|| RunStoreError::InvalidGatewayDecision { step: id.clone() })?;
-    let branch = match decision.branch {
-        crate::domain::GatewayBranch::Yes => "Да",
-        crate::domain::GatewayBranch::No => "Нет",
-    };
+    let branch = branch_name(decision.branch);
     let inputs = decision
         .inputs
         .iter()

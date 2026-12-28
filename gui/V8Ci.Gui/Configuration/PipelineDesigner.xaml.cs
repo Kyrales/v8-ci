@@ -814,17 +814,6 @@ public partial class PipelineDesigner : UserControl
             foreach (var card in cards)
                 foreach (var parent in card.Parents.Where(graphPoints.ContainsKey))
                     links.Add((parent, card.Id, routes.TryGetValue(card.Id, out var route) && route.Source == parent ? route.Yes : null));
-            foreach (var gateCard in cards.Where(card => card.Steps[0].Gateway is not null))
-            {
-                var gate = gateCard.Steps[0].Gateway!;
-                if (gate.Yes.Length > 0 && gate.No.Length > 0) continue;
-                var yes = gate.Yes.Length == 0;
-                var target = V8Ci.Gui.Execution.GatewayContinuationDrawing.Find(gateCard.Id, yes ? gate.No : gate.Yes,
-                    cards.Select(card => card.Id), parentsById, id => !routes.ContainsKey(id));
-                if (target is not null && graphPoints[target].Y > graphPoints[gateCard.Id].Y)
-                    links.Add((gateCard.Id, target, yes));
-            }
-
             var exits = links.ToLookup(link => (link.Source, link.Yes));
             var entrances = links.ToLookup(link => link.Target);
             var router = new PipelineLinkRouter(stageTiles.Values.Select(tile =>
@@ -925,6 +914,9 @@ public partial class PipelineDesigner : UserControl
 
     private static bool CanPlaceAt(string kind, string? movingId, string? after, Card[] cards)
     {
+        if (movingId is not null && kind != "gateway" && after is { } anchor && PipelineDraft.IsStageAnchor(anchor) &&
+            cards.Any(card => card.Steps[0].Gateway is { } gate && (card.Id == anchor || gate.Needs.Contains(anchor))))
+            return false;
         if (kind is not ("release.publish" or "v8.make.cf" or "v8.make.cfe")) return true;
         var results = cards.Where(card => PipelineDraft.Phase(card.Kind) == 2 && card.Id != movingId).ToArray();
         var next = after == PipelineDraft.ResultStart ? 0 : Array.FindIndex(results, card => card.Id == after) + 1;

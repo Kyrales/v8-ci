@@ -44,6 +44,58 @@ public sealed class GatewayContractTests
 public sealed class GatewayDraftTests
 {
     [Fact]
+    public async Task MovingSonarAfterYaxunitUpdatesTheRouteToAllure()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-move-").FullName;
+        try
+        {
+            var yaml = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(yaml, """
+                version: 2
+                infobase: {type: file}
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: syntax, step: v8.syntax, needs: [prep]}
+                      - {id: gate, step: gateway, phase: checks, needs: [syntax], then: [unit]}
+                      - {id: unit, step: v8.test.yaxunit}
+                      - {id: sonar, step: sonar.scan}
+                      - {id: report, step: report.publish}
+                      - {id: result, step: gateway, phase: result, needs: [prep], then: [build]}
+                      - {id: build, step: v8.make.cf, needs: [report]}
+                      - {id: notify, step: notify.send, needs: [build]}
+                      - {id: cleanup, step: v8.cleanup}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), yaml, CancellationToken.None);
+            var draft = new PipelineDraft(new ConfigurationForm(documents, yaml, "orchestrator"), "ci");
+            draft.Move("sonar", "unit");
+            Assert.Equal(["unit"], draft.Steps.Single(step => step.Id == "sonar").Needs);
+            Assert.Equal(["sonar"], draft.Steps.Single(step => step.Id == "report").Needs);
+            Assert.Equal(["unit"], draft.ReadGateway("gate").Yes);
+            Assert.Throws<InvalidOperationException>(() => draft.Move("sonar", "syntax"));
+            Assert.Equal(["unit"], draft.Steps.Single(step => step.Id == "sonar").Needs);
+            draft.Undo();
+            Assert.Empty(draft.Steps.Single(step => step.Id == "sonar").Needs);
+            Assert.Empty(draft.Steps.Single(step => step.Id == "report").Needs);
+
+            draft.Move("sonar", "unit");
+            var va = draft.Insert("v8.test.va", "sonar");
+            Assert.Equal(["sonar"], draft.Steps.Single(step => step.Id == va).Needs);
+            draft.Move(va, "unit");
+            Assert.Equal(["unit"], draft.Steps.Single(step => step.Id == va).Needs);
+            Assert.Contains(va, draft.Steps.Single(step => step.Id == "sonar").Needs);
+            Assert.Equal(["unit"], draft.ReadGateway("gate").Yes);
+            draft.Move("unit", va);
+            Assert.Contains("unit", draft.Steps.Single(step => step.Id == "sonar").Needs);
+            draft.Move("notify", "report");
+            Assert.Contains("build", draft.Steps.Single(step => step.Id == "notify").Needs);
+            Assert.DoesNotContain("notify", draft.Steps.Single(step => step.Id == "build").Needs);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task RemovingGatewayWiresOldInputsToBranchStartsAndCanUndo()
     {
         var root = Directory.CreateTempSubdirectory("v8ci-gateway-").FullName;
@@ -83,9 +135,9 @@ public sealed class GatewayRunTests
         var plan = new PlannedStage[]
         {
             new("syntax", 0, "Синтаксическая проверка", "") { Kind = "v8.syntax" },
-            new("gate", 1, "Шлюз", "") { PredecessorIds = ["syntax"], Gateway = new("checks", null, ["syntax"], ["syntax"], ["unit"], []) },
+            new("gate", 1, "Шлюз", "") { PredecessorIds = ["syntax"], Gateway = new("checks", null, ["syntax"], ["syntax"], ["unit"], ["report"]) },
             new("unit", 2, "YAxUnit", "") { Kind = "v8.test.yaxunit", Route = new("gate", "yes") },
-            new("report", 3, "Отчеты Allure", "") { Kind = "report.publish", PredecessorIds = ["unit"] }
+            new("report", 3, "Отчеты Allure", "") { Kind = "report.publish", PredecessorIds = ["unit"], Route = new("gate", "no") }
         };
         var view = new V8Ci.Gui.Views.PipelineGraphView { Plan = plan };
         view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
@@ -145,6 +197,11 @@ public sealed class GatewayRunTests
             .Select(path => Assert.IsType<PathGeometry>(path.Data).Figures[0]).ToArray();
         Assert.Equal(2, adjacentBranches.Length);
         Assert.NotEqual(BendX(adjacentBranches[0]), BendX(adjacentBranches[1]));
+        var emptyBranch = V8Ci.Gui.Runs.PipelineGraphLayout.Build(
+            [plan[0], plan[1] with { Gateway = plan[1].Gateway! with { No = [] } }, plan[2],
+             plan[3] with { Kind = "release.publish", Route = null }], false);
+        Assert.DoesNotContain(emptyBranch.Edges, edge => edge.SourceId == "gate" && edge.TargetId == "report");
+        Assert.Contains(emptyBranch.Edges, edge => edge.SourceId == "unit" && edge.TargetId == "report");
         if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } multiRowOutput)
         {
             view.UpdateLayout();

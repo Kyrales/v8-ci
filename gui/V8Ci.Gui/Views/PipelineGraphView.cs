@@ -347,8 +347,9 @@ public sealed class PipelineGraphView : UserControl
         if (node is null) return;
         var observed = (Stages ?? []).Where(s => node.SourceIds.Contains(s.Id)).ToArray();
         var selected = observed.FirstOrDefault(s => s.State == "running") ?? observed.FirstOrDefault(s => s.State is "test-failed" or "infra-failed") ?? observed.FirstOrDefault();
-        SelectedStageId = selected?.SourceId ?? node.SourceIds[0];
-        UpdateStates(); StageSelected?.Invoke(this, new(SelectedStageId));
+        SelectedStageId = selected?.Id ?? node.SourceIds[0];
+        var sourceId = selected?.SourceId ?? Plan?.FirstOrDefault(stage => stage.Id == SelectedStageId)?.SourceId ?? SelectedStageId;
+        UpdateStates(); StageSelected?.Invoke(this, new(sourceId));
     }
     private void UpdateStates()
     {

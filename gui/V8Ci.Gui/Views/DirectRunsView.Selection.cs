@@ -16,7 +16,7 @@ public partial class DirectRunsView
     private bool PartialRunEnabled => PartialPipeline.IsChecked == true;
     private bool EditingStages => !HistoryMode && PartialRunEnabled && !active && !showingRunResult;
     private bool PartialRunReady => !PartialRunEnabled || stageSelection is { ValidationError: null } && catalogInputs is not null;
-    private IReadOnlyList<string>? RequestedStageIds => PartialRunEnabled ? stageSelection?.SelectedIds : null;
+    private IReadOnlyList<string>? RequestedStageIds => PartialRunEnabled ? stageSelection?.SelectedSourceIds : null;
 
     private void PartialModeChanged(object sender, RoutedEventArgs e)
     {
@@ -50,7 +50,7 @@ public partial class DirectRunsView
     {
         ClearLaunchFailure();
         if (catalogInputs is { } inputs && stageSelection is { } selection)
-            rememberedSelection = (inputs, selection.Catalog.Fingerprint, selection.SelectedIds);
+            rememberedSelection = (inputs, selection.Catalog.Fingerprint, selection.SelectedSourceIds);
         UpdateButtons();
     }
 
@@ -99,7 +99,7 @@ public partial class DirectRunsView
                 selection.RestoreExact(previous.StageIds);
             catalogInputs = inputs;
             stageSelection = selection;
-            rememberedSelection = (inputs, catalog.Fingerprint, selection.SelectedIds);
+            rememberedSelection = (inputs, catalog.Fingerprint, selection.SelectedSourceIds);
             stageSelection.Changed += StageSelectionChanged;
             SelectionGraph.Plan = catalog.Stages;
             SelectionGraph.Selection = stageSelection;

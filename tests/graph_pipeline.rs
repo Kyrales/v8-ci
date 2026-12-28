@@ -789,14 +789,16 @@ impl GraphStepExecutor for GatewayExecutors {
 async fn gateway_end_to_end_nested_routes() {
     use v8_ci::domain::GatewayBranch;
     for limit in [1, 3] {
-        for (prepare_fails, test_fails, build_fails, common, expected_notifications) in [
-            (false, true, false, false, 0),
-            (false, true, false, true, 1),
-            (false, false, false, false, 0),
-            (false, false, true, false, 1),
-            (true, false, false, true, 1),
+        for (prepare_fails, test_fails, build_fails, common, notify_after_success, expected_notifications) in [
+            (false, true, false, false, false, 0),
+            (false, true, false, true, false, 1),
+            (false, false, false, false, false, 0),
+            (false, false, true, false, false, 1),
+            (false, false, true, false, true, 0),
+            (true, false, false, true, false, 1),
         ] {
             let yes = if common { "[build]" } else { "[build, gate2]" };
+            let notify_branch = if notify_after_success { "then" } else { "else" };
             let temp = tempfile::tempdir().unwrap();
             let raw = serde_yaml::from_str(&format!(r#"
 version: 2
@@ -810,7 +812,7 @@ pipelines:
       - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}
       - {{id: gate1, step: gateway, phase: result, needs: [unit], then: {yes}}}
       - {{id: build, step: v8.make.cf}}
-      - {{id: gate2, step: gateway, phase: result, needs: [build], else: [notify]}}
+      - {{id: gate2, step: gateway, phase: result, needs: [build], {notify_branch}: [notify]}}
       - {{id: notify, step: notify.send}}
       - {{id: cleanup, step: v8.cleanup}}
 "#)).unwrap();
@@ -848,6 +850,32 @@ pipelines:
             assert!(!serial_ids.iter().any(|id| id.starts_with("gate")));
             let second = store.gateway_branch(&StepId::new("gate2"));
             assert_eq!(second, if common || !test_fails { Some(if build_fails || common { GatewayBranch::No } else { GatewayBranch::Yes }) } else { None });
+            let states = store.state_snapshot();
+            let skip_reason = |id| {
+                let Some(v8_ci::domain::StepState::Skipped { reason }) = states.get(&StepId::new(id)) else {
+                    panic!("expected {id} to be skipped");
+                };
+                assert_eq!(reason.code, v8_ci::domain::ReasonCode::Gateway);
+                reason.message.as_str()
+            };
+            if test_fails {
+                let reason = skip_reason("build");
+                assert!(reason.contains("Шлюз gate1 выбрал «Нет». Ветка «Да» пропущена."));
+                assert!(reason.contains("этап unit завершился ошибкой проверки"));
+                if !common {
+                    assert_eq!(skip_reason("gate2"), reason);
+                    assert_eq!(skip_reason("notify"), reason);
+                }
+            }
+            if prepare_fails {
+                assert!(skip_reason("build").contains("этап unit пропущен"));
+            }
+            if !prepare_fails && !test_fails && !build_fails {
+                assert_eq!(skip_reason("notify"), "Шлюз gate2 выбрал «Да». Ветка «Нет» пропущена.");
+            }
+            if notify_after_success {
+                assert!(skip_reason("notify").contains("этап build завершился технической ошибкой"));
+            }
             if test_fails { assert_ne!(summary.exit_code(), v8_ci::domain::AppExitCode::Success); }
         }
     }

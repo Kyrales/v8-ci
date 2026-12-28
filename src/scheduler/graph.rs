@@ -324,12 +324,14 @@ async fn run_epoch(
                             statuses.insert(node.id().clone(), NodeStatus::Ready);
                             ready.insert((node.ordinal(), node.id().clone()));
                         }
-                        blocked @ (DependencyStatus::Blocked(_) | DependencyStatus::Excluded(_)) => {
+                        blocked @ (DependencyStatus::Blocked(_) | DependencyStatus::Excluded { .. }) => {
                             let outcome = match blocked {
                                 DependencyStatus::Blocked(producer) => StepExecutionOutcome::Skipped {
                                     cause: dependency_skip_reason(&producer, outcomes.get(&producer)),
                                 },
-                                DependencyStatus::Excluded(controller) => gateway_excluded(&controller),
+                                DependencyStatus::Excluded { controller, branch } => store.with(|store| {
+                                    gateway::excluded(store, plan, &controller, branch, outcomes)
+                                }),
                                 _ => unreachable!(),
                             };
                             let writer = open_writer(&mut store, node.id()).await?;

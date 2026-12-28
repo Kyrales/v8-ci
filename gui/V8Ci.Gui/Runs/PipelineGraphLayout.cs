@@ -68,18 +68,6 @@ public static class PipelineGraphLayout
             return false;
         }
         var visibleEdges = edges.Where(e => !AlternatePath(e)).ToList();
-        var dependencies = incoming.ToDictionary(item => item.Key, item => (IReadOnlyList<string>)item.Value, StringComparer.Ordinal);
-        var controlled = stages.Where(stage => stage.Route is not null).Select(stage => Map(stage.Id)).ToHashSet(StringComparer.Ordinal);
-        foreach (var stage in stages.Where(stage => stage.Gateway is not null))
-        {
-            var gate = stage.Gateway!;
-            if (gate.Yes.Count > 0 && gate.No.Count > 0) continue;
-            var yes = gate.Yes.Count == 0;
-            var target = GatewayContinuationDrawing.Find(stage.Id, (yes ? gate.No : gate.Yes).Select(Map).ToArray(),
-                source.Select(node => node.Id), dependencies, id => !controlled.Contains(id));
-            if (target is not null && layers[target] > layers[stage.Id])
-                visibleEdges.Add(new(stage.Id, target, yes ? "yes" : "no"));
-        }
         var nodes = new List<PipelineGraphNode>();
         foreach (var column in source.GroupBy(s => layers[s.Id]).OrderBy(g => g.Key))
         {
