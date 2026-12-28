@@ -1475,24 +1475,28 @@ public sealed class PipelineDesignerViewTests
     }
 
     [Theory]
-    [InlineData("success_of", "null")]
-    [InlineData("then", "42")]
-    [InlineData("else", "{wrong: target}")]
-    [InlineData("needs", "false")]
-    public async Task InvalidGatewayReferenceListKeepsTheDraftAndShowsTheField(string field, string invalid)
+    [InlineData("success_of", "[null]")]
+    [InlineData("then", "[42]")]
+    [InlineData("else", "[{wrong: target}]")]
+    [InlineData("needs", "[false]")]
+    [InlineData("phase", "42")]
+    [InlineData("name", "false")]
+    [InlineData("name", "{wrong: label}")]
+    public async Task InvalidGatewayFieldKeepsTheDraftAndShowsTheDiagnostic(string field, string invalid)
     {
         var root = Directory.CreateTempSubdirectory("v8ci-gateway-invalid-references-").FullName;
         try
         {
             var path = Path.Combine(root, "v8ci.yaml");
             var extra = field switch { "needs" => "then: [unit]", "then" => "needs: [prep]", _ => "needs: [prep], then: [unit]" };
+            if (field != "phase") extra = "phase: checks, " + extra;
             var original = $$"""
                 version: 2
                 pipelines:
                   ci:
                     steps:
                       - {id: prep, step: v8.prepare}
-                      - {id: gate, step: gateway, phase: checks, {{extra}}, {{field}}: [{{invalid}}]}
+                      - {id: gate, step: gateway, {{extra}}, {{field}}: {{invalid}}}
                       - {id: unit, step: v8.test.yaxunit}
                       - {id: cleanup, step: v8.cleanup}
                 """;
@@ -1502,7 +1506,7 @@ public sealed class PipelineDesignerViewTests
             {
                 var form = new ConfigurationForm(documents, path, "orchestrator");
                 var draft = new PipelineDraft(form, "ci");
-                Assert.Equal([field], draft.Steps.Single(step => step.Id == "gate").InvalidReferenceLists);
+                Assert.Equal([field], draft.Steps.Single(step => step.Id == "gate").InvalidFields);
                 Assert.Contains(PipelineSchemeChecks.Inspect(form, draft),
                     issue => issue.Stage == "gate" && !issue.Warning && issue.Message.Contains(field));
 
@@ -1511,7 +1515,7 @@ public sealed class PipelineDesignerViewTests
                     .Single(button => Equals(button.Tag, "gate"));
                 Click(gate);
                 Assert.Contains(Descendants(view).OfType<TextBlock>(),
-                    text => text.Text == PipelineDraft.InvalidReferenceListMessage(field));
+                    text => text.Text == PipelineDraft.InvalidFieldMessage(field));
                 Assert.Throws<InvalidOperationException>(() => draft.SetDescription("Другая схема"));
                 Assert.Equal(original, form.Document.Draft);
                 Assert.Equal(original, File.ReadAllText(path));

@@ -6,7 +6,7 @@ public sealed record PipelineDraftStep(string Id, string Kind, string? Block, IR
 {
     public GatewayDraft? Gateway { get; init; }
     internal string? ExecutionId { get; init; }
-    internal IReadOnlyList<string> InvalidReferenceLists { get; init; } = [];
+    internal IReadOnlyList<string> InvalidFields { get; init; } = [];
 }
 
 public sealed class PipelineDraft(ConfigurationForm form, string name)
@@ -71,7 +71,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             Text(node, "database"), Text(node, "tag"), Text(node, "untag"))
         {
             Gateway = kind == "gateway" ? ReadGatewayNode(node) : null,
-            InvalidReferenceLists = ReferenceFields(node).Where(key => InvalidReferenceList(node, key)).ToArray()
+            InvalidFields = InvalidFields(node).ToArray()
         };
     }
 
@@ -174,6 +174,20 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         node.TryGetPropertyValue(key, out var value) &&
         (value is not JsonArray list || list.Any(item => item is not JsonValue scalar || !scalar.TryGetValue<string>(out _)));
 
+    private static IEnumerable<string> InvalidFields(JsonObject node)
+    {
+        foreach (var key in ReferenceFields(node))
+            if (InvalidReferenceList(node, key))
+                yield return key;
+        if (Text(node, "step") == "gateway")
+            foreach (var key in new[] { "phase", "name" })
+                if (node.ContainsKey(key) && ReadString(node[key]) is null)
+                    yield return key;
+    }
+
+    private static string? ReadString(JsonNode? node) =>
+        node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
     private static string[] NamesAt(JsonObject node, string key) =>
         (node[key] as JsonArray)?.OfType<JsonValue>().Select(value => value.TryGetValue<string>(out var name) ? name : null)
             .OfType<string>().ToArray() ?? [];
@@ -182,7 +196,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     {
         if (Text(node, "step") != "gateway") throw new InvalidOperationException("Выберите шлюз.");
         var needs = Needs(node);
-        return new(Text(node, "phase") ?? "", Text(node, "name"), needs,
+        return new(ReadString(node["phase"]) ?? "", ReadString(node["name"]), needs,
             node.ContainsKey("success_of") ? NamesAt(node, "success_of") : needs,
             NamesAt(node, "then"), NamesAt(node, "else"));
     }
@@ -563,9 +577,9 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         if (!CanEdit) throw new InvalidOperationException("Для изменения схемы нужна конфигурация версии 2.");
         var before = form.ReadValue(path);
         var draft = Expand(before);
-        var invalidField = Nodes(draft).SelectMany(node => ReferenceFields(node).Where(key => InvalidReferenceList(node, key))).FirstOrDefault();
+        var invalidField = Nodes(draft).SelectMany(InvalidFields).FirstOrDefault();
         if (invalidField is not null)
-            throw new InvalidOperationException(InvalidReferenceListMessage(invalidField));
+            throw new InvalidOperationException(InvalidFieldMessage(invalidField));
         var originalDraft = keepLegacy && before is JsonArray ? (JsonObject)draft.DeepClone() : null;
         action(draft);
         JsonNode result = draft;
@@ -929,7 +943,9 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     private static string? Text(JsonObject node, string key) => node[key]?.GetValue<string>();
     private static JsonArray StepsArray(JsonObject draft) => draft["steps"] as JsonArray ?? throw new InvalidOperationException("В конвейере отсутствует список этапов.");
     private static IEnumerable<JsonObject> Nodes(JsonObject draft) => StepsArray(draft).OfType<JsonObject>();
-    internal static string InvalidReferenceListMessage(string field) => $"В поле {field} укажите список строковых идентификаторов этапов в YAML.";
+    internal static string InvalidFieldMessage(string field) => field is "phase" or "name"
+        ? $"В поле {field} укажите строковое значение в YAML."
+        : $"В поле {field} укажите список строковых идентификаторов этапов в YAML.";
     private static string[] Needs(JsonObject node) => NamesAt(node, "needs");
     private static JsonArray Names(IEnumerable<string> names) => new(names.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray());
 }

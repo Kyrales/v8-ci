@@ -80,8 +80,8 @@ public partial class PipelineDesigner
         Grid.SetIsSharedSizeScope(inputEntries, true);
         var outputEntries = new StackPanel();
         body.Children.Add(GatewayEditorRow(inputEntries, outputEntries));
-        var invalidField = cards.First(card => card.Id == id).Steps[0].InvalidReferenceLists.FirstOrDefault();
-        var message = new TextBlock { Text = invalidField is not null ? PipelineDraft.InvalidReferenceListMessage(invalidField) :
+        var invalidField = cards.First(card => card.Id == id).Steps[0].InvalidFields.FirstOrDefault();
+        var message = new TextBlock { Text = invalidField is not null ? PipelineDraft.InvalidFieldMessage(invalidField) :
             existing.Checked.Length == 0 ? "Отметьте хотя бы один вход шлюза." :
             existing.Yes.Length == 0 && existing.No.Length == 0 ? "Выберите цель хотя бы для одного выхода." : "",
             TextWrapping = TextWrapping.Wrap, Foreground = Brushes.IndianRed };
