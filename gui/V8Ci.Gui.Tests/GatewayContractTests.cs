@@ -172,14 +172,28 @@ public sealed class GatewayRunTests
     });
 
     [Fact]
-    public Task UsesTheAgreedDiamondSize() => Sta.RunAsync(() =>
+    public Task UsesTheSameBpmnSymbolInTheDesignerAndRun() => Sta.RunAsync(() =>
     {
-        var stage = new StageNode("gate", null, "Проверка результата", "waiting", 0, null);
-        var visual = Assert.IsType<System.Windows.Controls.StackPanel>(V8Ci.Gui.Views.GatewayVisual.Create(stage));
-        var diamond = Assert.IsType<System.Windows.Controls.Grid>(visual.Children[1]);
-        Assert.Equal(48d, diamond.Width);
-        Assert.Equal(48d, diamond.Height);
-        Assert.Null(stage.GatewayDecision);
+        var icon = V8Ci.Gui.Views.GatewayVisual.Icon(20);
+        var designer = Assert.IsType<System.Windows.Controls.Grid>(icon.Child);
+        var designerPaths = designer.Children.Cast<System.Windows.Shapes.Path>().ToArray();
+        Assert.Equal(2, designerPaths.Length);
+
+        foreach (var (state, branch) in new[] { ("waiting", (string?)null), ("skipped", null), ("succeeded", "yes"), ("succeeded", "no") })
+        {
+            var stage = new StageNode("gate", null, "Проверка результата", state, 0, null)
+            {
+                GatewayDecision = branch is null ? null : new(branch, new Dictionary<string, string>(), [])
+            };
+            var visual = Assert.IsType<System.Windows.Controls.StackPanel>(V8Ci.Gui.Views.GatewayVisual.Create(stage));
+            var diamond = Assert.IsType<System.Windows.Controls.Grid>(visual.Children[1]);
+            Assert.Equal(48d, diamond.Width);
+            Assert.Equal(48d, diamond.Height);
+            var runPaths = diamond.Children.Cast<System.Windows.Shapes.Path>().ToArray();
+            Assert.Equal(2, runPaths.Length);
+            Assert.Same(designerPaths[0].Data, runPaths[0].Data);
+            Assert.Same(designerPaths[1].Data, runPaths[1].Data);
+        }
         return Task.CompletedTask;
     });
 }

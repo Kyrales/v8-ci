@@ -1697,6 +1697,8 @@ pub enum PlannerError {
     MissingNodeReference { consumer: StepId, missing: StepId },
     #[error("pipeline graph contains a cycle")]
     Cycle,
+    #[error("stage {stage} has multiple outgoing routes: {targets}")]
+    MultipleOutgoingRoutes { stage: String, targets: String },
     #[error("pipeline contains too many steps")]
     TooManySteps,
     #[error("duplicate pipeline step ordinal {ordinal:?}")]

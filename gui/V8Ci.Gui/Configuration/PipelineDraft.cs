@@ -74,7 +74,33 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     public GatewayDraft ReadGateway(string id) => ReadGatewayNode(FindStep(Preview(), id));
 
     public void SetGateway(string id, GatewayDraft value) => Change(draft =>
-        WriteGateway(FindStep(draft, id), value));
+        WriteGatewayRoutes(draft, id, value));
+
+    internal void SetGatewayTarget(string id, bool yes, string target) => Change(draft =>
+    {
+        var gate = ReadGatewayNode(FindStep(draft, id));
+        WriteGatewayRoutes(draft, id, gate with
+        {
+            Yes = yes ? [..gate.Yes.Append(target).Distinct()] : gate.Yes.Where(item => item != target).ToArray(),
+            No = yes ? gate.No.Where(item => item != target).ToArray() : [..gate.No.Append(target).Distinct()]
+        });
+    });
+
+    private static void WriteGatewayRoutes(JsonObject draft, string id, GatewayDraft value)
+    {
+        var targets = value.Yes.Concat(value.No).ToHashSet(StringComparer.Ordinal);
+        foreach (var node in Nodes(draft).Where(node => Text(node, "step") == "gateway" && Text(node, "id") != id))
+        {
+            var gate = ReadGatewayNode(node);
+            if (!gate.Yes.Any(targets.Contains) && !gate.No.Any(targets.Contains)) continue;
+            WriteGateway(node, gate with
+            {
+                Yes = gate.Yes.Where(target => !targets.Contains(target)).ToArray(),
+                No = gate.No.Where(target => !targets.Contains(target)).ToArray()
+            });
+        }
+        WriteGateway(FindStep(draft, id), value);
+    }
 
     internal string InsertGateway(string? afterId, int phase)
     {
@@ -185,10 +211,14 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         if (Text(block[0], "step") == "gateway" && gatewayPhase is { } phase)
         {
             var gate = ReadGatewayNode(block[0]);
+            var needs = afterId is null
+                ? gate.Needs.Where(input => NodePhase(FindBlock(draft, input)[0]) < phase).ToArray()
+                : gate.Needs.Append(afterId).Distinct().ToArray();
             WriteGateway(block[0], gate with
             {
                 Phase = GatewayPhase(phase),
-                Needs = afterId is null ? gate.Needs : gate.Needs.Append(afterId).Distinct().ToArray()
+                Needs = needs,
+                Checked = gate.Checked.Where(needs.Contains).ToArray()
             });
             var list = StepsArray(draft);
             list.Remove(block[0]);
@@ -201,6 +231,22 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         if (Nodes(draft).Any(node => Text(node, "step") == "gateway"))
         {
             var list = StepsArray(draft);
+            if (Text(block[0], "step") == "report.publish" && afterId == ResultStart)
+            {
+                var builders = Nodes(draft).Where(node => Text(node, "step") is "v8.make.cf" or "v8.make.cfe")
+                    .Select(GroupId).ToHashSet(StringComparer.Ordinal);
+                block[0]["needs"] = Names(Needs(block[0]).Where(parent => !builders.Contains(parent)));
+            }
+            else if (Text(block[0], "step") == "report.publish" && afterId is not null &&
+                afterId is not (CloneRoot or JoinTarget) && !afterId.StartsWith(BranchBefore, StringComparison.Ordinal))
+            {
+                var anchor = FindStep(draft, afterId);
+                if (Text(anchor, "step") is "v8.make.cf" or "v8.make.cfe")
+                {
+                    anchor["needs"] = Names(Needs(anchor).Where(parent => parent != id));
+                    AppendNeed(block[0], afterId);
+                }
+            }
             var position = afterId switch
             {
                 null or CloneRoot => 0,

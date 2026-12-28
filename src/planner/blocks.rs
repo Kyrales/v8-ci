@@ -281,6 +281,62 @@ pub(super) fn layout<E>(
     }
     super::add_exec_barriers(&mut nodes);
     let mut layout = Layout::try_new(nodes, PipelineExecutionMode::Graph, max_parallel)?;
+    if !gateways.is_empty() {
+        validate_outgoing_routes(&layout.nodes, &membership)?;
+    }
     layout.execution.expanded = true;
     Ok(layout)
+}
+
+fn validate_outgoing_routes(
+    nodes: &[super::LayoutNode],
+    va_blocks: &BTreeMap<String, &str>,
+) -> Result<(), PlannerError> {
+    let stage_id = |id: &StepId| {
+        va_blocks.get(id.as_str()).copied().unwrap_or(id.as_str()).to_owned()
+    };
+    let stages = nodes.iter().filter(|node| node.source_position.is_some());
+    let visible_ids = stages.clone().map(|node| &node.id).collect::<BTreeSet<_>>();
+    let gateways = stages.clone()
+        .filter_map(|node| {
+            let super::ShapePayload::Gateway(gate) = &node.step else { return None };
+            Some((stage_id(&node.id), gate.inputs.iter().map(stage_id).collect::<BTreeSet<_>>()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut inputs = BTreeMap::<String, BTreeSet<String>>::new();
+    for node in stages {
+        let target = stage_id(&node.id);
+        let parents = node.edges.iter()
+            .flat_map(|edge| edge.dependency.referenced_ids())
+            .filter(|parent| visible_ids.contains(parent))
+            .map(stage_id)
+            .filter(|parent| *parent != target);
+        inputs.entry(target.clone()).or_default().extend(parents);
+    }
+
+    let mut outputs = BTreeMap::<&str, Vec<&str>>::new();
+    for (target, parents) in &inputs {
+        // A dependency already reached through another predecessor is not a separate flow.
+        // Each declared gateway input is a direct connection regardless of other inputs.
+        let mut indirect = BTreeSet::new();
+        let mut pending = parents.iter().flat_map(|parent| &inputs[parent]).collect::<Vec<_>>();
+        while let Some(ancestor) = pending.pop() {
+            if indirect.insert(ancestor) {
+                pending.extend(&inputs[ancestor]);
+            }
+        }
+        for parent in parents.iter().filter(|parent| {
+            let gateway_input = gateways.get(target).is_some_and(|inputs| inputs.contains(*parent));
+            (gateway_input || !indirect.contains(parent)) && !gateways.contains_key(*parent)
+        }) {
+            outputs.entry(parent).or_default().push(target);
+        }
+    }
+    if let Some((stage, targets)) = outputs.into_iter().find(|(_, targets)| targets.len() > 1) {
+        return Err(PlannerError::MultipleOutgoingRoutes {
+            stage: stage.to_owned(),
+            targets: targets.join(", "),
+        });
+    }
+    Ok(())
 }

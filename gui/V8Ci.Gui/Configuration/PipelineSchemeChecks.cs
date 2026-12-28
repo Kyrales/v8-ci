@@ -76,6 +76,15 @@ internal static class PipelineSchemeChecks
     {
         var graphPrefix = $"invalid graph input for {pipeline}: ";
         if (diagnostic.StartsWith(graphPrefix, StringComparison.Ordinal)) diagnostic = diagnostic[graphPrefix.Length..];
+        const string outgoingRoutes = " has multiple outgoing routes: ";
+        if (diagnostic.StartsWith("stage ", StringComparison.Ordinal) &&
+            diagnostic.IndexOf(outgoingRoutes, StringComparison.Ordinal) is var split && split > "stage ".Length)
+        {
+            var source = diagnostic["stage ".Length..split];
+            var targets = diagnostic[(split + outgoingRoutes.Length)..].Split(", ");
+            return new(false, new($"У этапа {RouteLabel(source)} несколько выходов — {string.Join(", ", targets.Select(RouteLabel))}. " +
+                "Оставьте один выход или добавьте шлюз для разветвления.", source));
+        }
         const string missingVariable = "required environment variable ";
         if (diagnostic.StartsWith(missingVariable, StringComparison.Ordinal) && diagnostic.EndsWith(" is missing", StringComparison.Ordinal))
         {
@@ -128,6 +137,21 @@ internal static class PipelineSchemeChecks
             diagnostic.StartsWith("invalid host policy: ", StringComparison.Ordinal))
             return new(false, Failure: "CLI не смог прочитать политику хоста. Проверьте настройки проекта.");
         return new(false, new(diagnostic));
+
+        string RouteLabel(string id)
+        {
+            var step = steps.FirstOrDefault(item => (item.Block ?? item.Id) == id);
+            return step?.Kind switch
+            {
+                "v8.prepare" => "«Подготовка базы»", "v8.syntax" => "«Синтаксис»", "v8.test.yaxunit" => "«YAxUnit»",
+                "v8.test.va" => $"«Vanessa {steps.Where(item => item.Kind == "v8.test.va").Select(item => item.Block ?? item.Id)
+                    .Distinct().TakeWhile(block => block != id).Count() + 1}»",
+                "sonar.scan" => "«SonarQube»", "report.publish" => "«Отчёты Allure»", "v8.make.cf" => "«Сборка CF»",
+                "v8.make.cfe" => "«Сборка CFE»", "v8.cleanup" => "«Очистка после сборки»",
+                "gateway" => $"«{step.Gateway?.Name ?? id}»",
+                _ => $"«{id}»"
+            };
+        }
 
         string Location(PipelineDraftStep step)
         {

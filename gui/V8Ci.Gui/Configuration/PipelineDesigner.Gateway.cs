@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using V8Ci.Gui.Views;
 
 namespace V8Ci.Gui.Configuration;
 
@@ -10,7 +11,6 @@ public partial class PipelineDesigner
     private const string GatewayPort = "V8Ci.Pipeline.GatewayPort";
     private const string GatewayContinuation = "V8Ci.Pipeline.GatewayContinuation";
     private const double GatewayPortOffset = 54;
-    private (string Id, bool Yes)? armedGateway;
 
     private static int StagePhase(Card card) => PipelineDraft.Phase(card.Steps[0]);
 
@@ -31,7 +31,9 @@ public partial class PipelineDesigner
     {
         if (!GatewayCanMoveTo(gateway, phase, cards)) return false;
         if (anchor is null)
-            return phase != 0 && !cards.Any(card => StagePhase(card) == phase && gateway.Parents.Contains(card.Id));
+            return phase != 0 && !cards.Any(card => StagePhase(card) == phase &&
+                card.Steps[0].Gateway is { } controller &&
+                (controller.Yes.Contains(gateway.Id) || controller.No.Contains(gateway.Id)));
         if (anchor == gateway.Id || !cards.Any(card => card.Id == anchor && StagePhase(card) == phase)) return false;
         var index = Array.FindIndex(cards, card => card.Id == anchor);
         if (cards.Skip(index + 1).Any(card => StagePhase(card) == phase && gateway.Parents.Contains(card.Id))) return false;
@@ -62,9 +64,7 @@ public partial class PipelineDesigner
     {
         var gate = cards.FirstOrDefault(card => card.Id == gateId && card.Steps[0].Gateway is not null);
         return gate is not null && StagePhase(target) < 3 && StagePhase(target) >= StagePhase(gate) &&
-            !HasAncestor(gateId, target.Id, cards) &&
-            !cards.Any(card => card.Id != gateId && card.Steps[0].Gateway is { } other &&
-                (other.Yes.Contains(target.Id) || other.No.Contains(target.Id)));
+            !HasAncestor(gateId, target.Id, cards);
     }
 
     private FrameworkElement GatewayEditor(Card[] cards, string id, Action<GatewayDraft> save, out DockPanel actions)
@@ -77,6 +77,7 @@ public partial class PipelineDesigner
             { "prepare" => 0, "checks" => 1, _ => 2 } };
         body.Children.Add(GatewayEditorRow(Field("Название", name), Field("Группа", phase)));
         var inputEntries = new StackPanel();
+        Grid.SetIsSharedSizeScope(inputEntries, true);
         var outputEntries = new StackPanel();
         body.Children.Add(GatewayEditorRow(inputEntries, outputEntries));
         var message = new TextBlock { Text = existing.Checked.Length == 0 ? "Отметьте хотя бы один вход шлюза." :
@@ -91,20 +92,29 @@ public partial class PipelineDesigner
             foreach (var item in inputs) inputState[item.Id] = (item.Input.IsChecked, item.Selected.IsChecked);
             foreach (var item in outputs) outputState[item.Id] = (item.Yes.IsChecked, item.No.IsChecked);
             inputEntries.Children.Clear(); outputEntries.Children.Clear(); inputs.Clear(); outputs.Clear();
-            inputEntries.Children.Add(new TextBlock { Text = "Входы и условие «Все отмеченные этапы успешны»",
+            inputEntries.Children.Add(new TextBlock { Text = "Входы шлюза",
                 TextWrapping = TextWrapping.Wrap, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 8, 3) });
+            inputEntries.Children.Add(InputRow(new TextBlock { Text = "Этап" },
+                new TextBlock { Text = "Дождаться" }, new TextBlock { Text = "Требовать успеха" }));
             foreach (var card in cards.Where(card => card.Id != id && StagePhase(card) <= phase.SelectedIndex))
             {
                 var (inGate, isChecked) = inputState.TryGetValue(card.Id, out var inputValue) ? inputValue :
                     (existing.Needs.Contains(card.Id), existing.Checked.Contains(card.Id));
-                var input = new CheckBox { Content = StageLabel(card, cards), IsChecked = inGate, Margin = new Thickness(0, 2, 8, 2) };
-                var selectedInput = new CheckBox { Content = "Учитывать", IsChecked = isChecked, IsEnabled = inGate == true };
+                var label = StageLabel(card, cards);
+                var input = new CheckBox { IsChecked = inGate, HorizontalAlignment = HorizontalAlignment.Center };
+                var selectedInput = new CheckBox { IsChecked = isChecked, IsEnabled = inGate == true, HorizontalAlignment = HorizontalAlignment.Center };
+                System.Windows.Automation.AutomationProperties.SetName(input, "Дождаться — " + label);
+                System.Windows.Automation.AutomationProperties.SetName(selectedInput, "Требовать успеха — " + label);
                 input.Checked += (_, _) => { selectedInput.IsEnabled = true; selectedInput.IsChecked = true; };
                 input.Unchecked += (_, _) => { selectedInput.IsEnabled = false; selectedInput.IsChecked = false; };
-                var row = new WrapPanel(); row.Children.Add(input); row.Children.Add(selectedInput);
-                inputEntries.Children.Add(row);
+                inputEntries.Children.Add(InputRow(new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap }, input, selectedInput));
                 inputs.Add((card.Id, input, selectedInput));
             }
+            inputEntries.Children.Add(new TextBlock
+            {
+                Text = "Шлюз ждёт все отмеченные входы. Ошибка или пропуск ведут к ветке «Нет» только у этапов с галочкой «Требовать успеха».",
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 8, 6)
+            });
             outputEntries.Children.Add(new TextBlock { Text = "Цели выходов", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 3) });
             foreach (var card in cards.Where(card => card.Id != id && StagePhase(card) >= phase.SelectedIndex && StagePhase(card) < 3))
             {
@@ -159,6 +169,22 @@ public partial class PipelineDesigner
         actions.Children.Add(apply);
         actions.Children.Add(message);
         return body;
+
+        static Grid InputRow(FrameworkElement label, FrameworkElement wait, FrameworkElement success)
+        {
+            var row = new Grid { Margin = new Thickness(0, 2, 8, 2) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, SharedSizeGroup = "GateStage" });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, SharedSizeGroup = "GateWait" });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, SharedSizeGroup = "GateSuccess" });
+            wait.Margin = new Thickness(8, 0, 8, 0);
+            success.Margin = new Thickness(8, 0, 0, 0);
+            Grid.SetColumn(wait, 1);
+            Grid.SetColumn(success, 2);
+            row.Children.Add(label);
+            row.Children.Add(wait);
+            row.Children.Add(success);
+            return row;
+        }
     }
 
     private static Grid GatewayEditorRow(FrameworkElement left, FrameworkElement right)
@@ -174,19 +200,7 @@ public partial class PipelineDesigner
 
     private void ConnectGateway(string gateId, bool yes, string targetId)
     {
-        var gate = draft!.ReadGateway(gateId);
-        draft.SetGateway(gateId, gate with
-        {
-            Yes = yes ? [..gate.Yes.Append(targetId).Distinct()] : gate.Yes.Where(id => id != targetId).ToArray(),
-            No = yes ? gate.No.Where(id => id != targetId).ToArray() : [..gate.No.Append(targetId).Distinct()]
-        });
-    }
-
-    private void ChooseGatewayTarget(Card target, Card[] cards)
-    {
-        if (armedGateway is not { } port) { SelectStage(target.Id); return; }
-        if (!CanConnectGateway(port.Id, target, cards)) return;
-        Change(() => ConnectGateway(port.Id, port.Yes, target.Id));
+        draft!.SetGatewayTarget(gateId, yes, targetId);
     }
 
     private FrameworkElement ContinuationHandle(string controller)
@@ -212,8 +226,8 @@ public partial class PipelineDesigner
         var label = gate.Name ?? card.Id;
         var content = new StackPanel { Width = 156 };
         var title = new DockPanel { ToolTip = label, Height = 22 };
-        var icon = new Image { Width = 20, Height = 20, Margin = new Thickness(0, 0, 5, 0),
-            Source = (ImageSource)FindResource("PipelineIcon.gateway") };
+        var icon = GatewayVisual.Icon(20);
+        icon.Margin = new Thickness(0, 0, 5, 0);
         DockPanel.SetDock(icon, Dock.Left);
         title.Children.Add(icon);
         title.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center,
@@ -223,11 +237,7 @@ public partial class PipelineDesigner
         content.Children.Add(ports);
         foreach (var yes in new[] { true, false })
         {
-            var port = Button(yes ? "Да" : "Нет", () =>
-            {
-                armedGateway = (card.Id, yes);
-                SelectStage(card.Id);
-            });
+            var port = new Button { Content = yes ? "Да" : "Нет", Focusable = false };
             port.Click += (_, args) => args.Handled = true;
             port.Tag = GatewayPort;
             port.Width = 44;
@@ -236,13 +246,7 @@ public partial class PipelineDesigner
             port.HorizontalAlignment = HorizontalAlignment.Center;
             port.RenderTransform = new TranslateTransform(yes ? -GatewayPortOffset : GatewayPortOffset, 0);
             port.Foreground = yes ? Brushes.MediumAquamarine : Brushes.LightCoral;
-            var armed = armedGateway == (card.Id, yes);
-            if (armed)
-            {
-                port.BorderBrush = port.Foreground;
-                port.BorderThickness = new Thickness(2);
-            }
-            port.ToolTip = armed ? "Выберите следующий этап или нажмите Esc" : "Выберите или перетащите на следующий этап";
+            port.ToolTip = "Перетащите на следующий этап";
             Point? start = null;
             port.PreviewMouseLeftButtonDown += (_, args) => start = args.GetPosition(port);
             port.PreviewMouseLeftButtonUp += (_, _) => start = null;

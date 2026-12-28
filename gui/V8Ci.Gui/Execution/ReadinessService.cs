@@ -187,6 +187,7 @@ public sealed class ReadinessService(DockerRuntime? dockerRuntime = null)
             (@"required environment variable (\S+) is missing", "Не задана переменная окружения $1. Заполните её в настройках проекта."),
             (@"environment variable (\S+) is not administratively allowed", "Переменная окружения $1 не разрешена политикой хоста."),
             (@"pipeline (\S+) has (\d+) VA groups but databases.va has (\d+) names", "В конвейере $1 групп VA: $2, а баз в databases.va: $3. Укажите отдельную базу для каждой группы."),
+            (@"\bstage (\S+) has multiple outgoing routes: ([^\r\n]+)", "У этапа «$1» несколько выходов — $2. Оставьте один выход или добавьте шлюз для разветвления."),
             (@"registered server database Ref is missing: (.+)", "На сервере 1С не найдена назначенная база: $1. Проверьте имя базы и подключение."),
             (@"(?:default pipeline|pipeline) (\S+) does not exist", "Конвейер $1 не найден. Проверьте pipelines и default_pipeline в YAML."),
             (@"unknown pipeline (?!step\b)(\S+)", "Конвейер $1 не найден. Выберите существующий конвейер."),

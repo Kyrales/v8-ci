@@ -878,6 +878,63 @@ pipelines:
 }
 
 #[tokio::test]
+async fn gateway_builds_cf_only_on_yes_and_runs_allure_once_on_both_routes() {
+    use v8_ci::domain::{ExecutablePlanSnapshot, GatewayBranch, StepState};
+
+    for (split_checks, failed_test, failed_build) in [
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+    ] {
+        let routes = if split_checks { "then: [unit], else: [va]" } else { "then: [unit, va]" };
+        let yaml = format!(r#"
+version: 2
+default_pipeline: ci
+infobase: {{type: file}}
+pipelines:
+  ci:
+    steps:
+      - {{id: prep, step: v8.prepare}}
+      - {{id: syntax, step: v8.syntax, needs: [prep]}}
+      - {{id: tests, step: gateway, phase: checks, needs: [syntax], {routes}}}
+      - {{id: unit, step: v8.test.yaxunit}}
+      - {{id: va-one, step: v8.test.va, block: va}}
+      - {{id: va-two, step: v8.test.va, block: va}}
+      - {{id: gate, step: gateway, phase: result, needs: [unit, va], then: [build], else: [report]}}
+      - {{id: build, step: v8.make.cf}}
+      - {{id: report, step: report.publish, needs: [build]}}
+      - {{id: cleanup, step: v8.cleanup}}
+"#);
+        let raw = serde_yaml::from_str(&yaml).unwrap();
+        let cfg = v8_ci::config::resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+        let plan = v8_ci::planner::Planner::build(&cfg, "ci").unwrap();
+        let snapshot = ExecutablePlanSnapshot::from_plan(&plan);
+        let plan = ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&snapshot).unwrap())
+            .unwrap().into_plan().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let mut checks = GatewayExecutors { outcomes: Default::default(), executed: Default::default() };
+        let mut serial = GatewayExecutors { outcomes: Default::default(), executed: Default::default() };
+        if failed_test { checks.outcomes.insert("va-two".into(), StepExecutionOutcome::TestFailed); }
+        if failed_build { serial.outcomes.insert("build".into(), StepExecutionOutcome::InfraFailed); }
+        let summary = Scheduler::new(&mut store, CancellationToken::new())
+            .run_graph(&plan, None, &checks, &mut serial).await.unwrap();
+        let build_runs = !failed_test && !split_checks;
+        assert_eq!(store.gateway_branch(&StepId::new("gate")),
+            Some(if build_runs { GatewayBranch::Yes } else { GatewayBranch::No }));
+        let order = summary.start_order();
+        let report = StepId::new("report");
+        let report_position = order.iter().position(|id| id == &report).unwrap();
+        assert_eq!(order.iter().filter(|id| *id == &report).count(), 1);
+        assert_eq!(store.state_snapshot().get(&report), Some(&StepState::Succeeded));
+        let build_position = order.iter().position(|id| id.as_str() == "build");
+        assert_eq!(build_position.is_some(), build_runs);
+        if let Some(position) = build_position { assert!(position < report_position); }
+    }
+}
+
+#[tokio::test]
 async fn gateway_join_waits_for_checks_on_either_route() {
     use v8_ci::domain::{Dependency, ExecutablePlanSnapshot, GatewayBranch, StageSelection, StepState};
 
@@ -892,6 +949,7 @@ async fn gateway_join_waits_for_checks_on_either_route() {
         (false, false, false, true, true),
     ] {
         let branch_checks = if two_branch_inputs { "[unit, va-one]" } else { "[unit]" };
+        let initial_checks = if two_branch_inputs { "[syntax, va-two]" } else { "[syntax, va-one, va-two]" };
         let (yes, no) = if reversed { ("[follow-up]", branch_checks) }
             else { (branch_checks, "[follow-up]") };
         let direct = if reversed { GatewayBranch::Yes } else { GatewayBranch::No };
@@ -910,6 +968,7 @@ pipelines:
   ci:
     steps:
       - {{id: prep, step: v8.prepare}}
+      - {{id: start-checks, step: gateway, phase: checks, needs: [prep], then: {initial_checks}}}
       - {{id: syntax, step: v8.syntax, needs: [prep]}}
       - {{id: gate, step: gateway, phase: checks, needs: [syntax], then: {yes}, else: {no}}}
       - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}
@@ -953,7 +1012,7 @@ pipelines:
             matches!(dependency, Dependency::Gateway { branch, via, .. }
                 if *branch == direct && via == &expected_inputs)));
         let selection = StageSelection {
-            ids: ["prep", "syntax", "gate", "follow-up"].into_iter().map(StepId::new).collect(),
+            ids: ["prep", "start-checks", "syntax", "gate", "follow-up"].into_iter().map(StepId::new).collect(),
         };
         let selected = v8_ci::planner::Planner::select(&plan, &selection);
         if explicit_join {

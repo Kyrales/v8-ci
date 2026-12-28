@@ -62,3 +62,51 @@ fn gateway_end_to_end_draft_matches_saved_catalog() {
     assert_eq!(gateway["step"]["yes"], serde_json::json!(["va"]));
     assert_eq!(gateway["step"]["no"], serde_json::json!([]));
 }
+
+#[test]
+fn gateway_split_from_an_ordinary_stage_is_rejected_in_draft_and_run() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("v8ci.yaml");
+    let yaml = r#"
+version: 2
+infobase: {type: file}
+pipelines:
+  ci:
+    steps:
+      - {id: prep, step: v8.prepare}
+      - {id: syntax, step: v8.syntax, needs: [prep]}
+      - {id: choose-check, step: gateway, phase: checks, needs: [syntax], then: [unit], else: [va]}
+      - {id: unit, step: v8.test.yaxunit}
+      - {id: va-first, step: v8.test.va, block: va}
+      - {id: va-second, step: v8.test.va, block: va}
+      - {id: report, step: report.publish}
+      - {id: choose-build, step: gateway, phase: result, needs: [report], then: [build]}
+      - {id: build, step: v8.make.cf}
+      - {id: cleanup, step: v8.cleanup}
+"#;
+    let invalid = yaml.replace("needs: [report]", "needs: [va, report]");
+    fs::write(&config, yaml).unwrap();
+    let command = || {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_v8-ci"));
+        cli.arg("--config").arg(&config).current_dir(root.path());
+        cli
+    };
+    let valid = command().args(["plan", "ci", "--catalog-only"]).output().unwrap();
+    assert!(valid.status.success(), "{valid:?}");
+    let mut child = command().args(["plan", "ci", "--draft-stdin"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(invalid.as_bytes()).unwrap();
+    let draft = child.wait_with_output().unwrap();
+    let error = "stage va has multiple outgoing routes: choose-build, report";
+    assert_eq!(draft.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&draft.stderr).contains(error), "{draft:?}");
+    assert_eq!(fs::read_to_string(&config).unwrap(), yaml);
+    fs::write(&config, &invalid).unwrap();
+    let check = command().args(["validate", "--pipeline", "ci"]).output().unwrap();
+    assert_eq!(check.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&check.stderr).contains(error), "{check:?}");
+    let run = command().args(["run", "ci"]).output().unwrap();
+    assert_eq!(run.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&run.stderr).contains(error), "{run:?}");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
