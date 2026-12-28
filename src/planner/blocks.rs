@@ -147,7 +147,7 @@ pub(super) fn layout<E>(
         .zip(&ids)
         .map(|(step, id)| (step.step.as_str(), id))
         .collect::<BTreeMap<_, _>>();
-    let controlled = owners.keys().cloned().collect::<BTreeSet<_>>();
+    let controllers = owners.iter().map(|(target, (controller, _))| (target, controller)).collect();
     let branch_paths = if gateways.is_empty() {
         BTreeMap::new()
     } else {
@@ -157,7 +157,7 @@ pub(super) fn layout<E>(
         gateways.iter().flat_map(|(id, gate)| {
             [crate::domain::GatewayBranch::Yes, crate::domain::GatewayBranch::No].map(|branch| (
                 (id.clone(), branch),
-                Dependency::gateway_branch_reachable(gate.targets(branch), &explicit, &controlled),
+                Dependency::gateway_branch_reachable(gate.targets(branch), &explicit, &controllers),
             ))
         }).collect()
     };

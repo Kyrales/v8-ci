@@ -1474,6 +1474,52 @@ public sealed class PipelineDesignerViewTests
         finally { Directory.Delete(root, true); }
     }
 
+    [Theory]
+    [InlineData("success_of", "null")]
+    [InlineData("then", "42")]
+    [InlineData("else", "{wrong: target}")]
+    [InlineData("needs", "false")]
+    public async Task InvalidGatewayReferenceListKeepsTheDraftAndShowsTheField(string field, string invalid)
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-invalid-references-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            var extra = field switch { "needs" => "then: [unit]", "then" => "needs: [prep]", _ => "needs: [prep], then: [unit]" };
+            var original = $$"""
+                version: 2
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: gate, step: gateway, phase: checks, {{extra}}, {{field}}: [{{invalid}}]}
+                      - {id: unit, step: v8.test.yaxunit}
+                      - {id: cleanup, step: v8.cleanup}
+                """;
+            await File.WriteAllTextAsync(path, original);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var draft = new PipelineDraft(form, "ci");
+                Assert.Equal([field], draft.Steps.Single(step => step.Id == "gate").InvalidReferenceLists);
+                Assert.Contains(PipelineSchemeChecks.Inspect(form, draft),
+                    issue => issue.Stage == "gate" && !issue.Warning && issue.Message.Contains(field));
+
+                var view = new PipelineDesigner(form);
+                var gate = Descendants(view).OfType<Canvas>().SelectMany(canvas => canvas.Children.OfType<Button>())
+                    .Single(button => Equals(button.Tag, "gate"));
+                Click(gate);
+                Assert.Contains(Descendants(view).OfType<TextBlock>(),
+                    text => text.Text == PipelineDraft.InvalidReferenceListMessage(field));
+                Assert.Throws<InvalidOperationException>(() => draft.SetDescription("Другая схема"));
+                Assert.Equal(original, form.Document.Draft);
+                Assert.Equal(original, File.ReadAllText(path));
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     private static DragEventArgs RaiseDrag(Button target, IDataObject data, RoutedEvent routedEvent)
     {
         var constructor = typeof(DragEventArgs).GetConstructor(

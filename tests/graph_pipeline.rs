@@ -1023,6 +1023,71 @@ pipelines:
 }
 
 #[tokio::test]
+async fn allure_runs_only_when_a_direct_or_nested_gateway_route_reaches_it() {
+    use v8_ci::domain::{Dependency, ExecutablePlanSnapshot, StepState};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v8ci.yaml");
+    fs::write(temp.path().join("sonar-project.properties"), "sonar.projectKey=test\n").unwrap();
+    fs::write(&path, r#"
+version: 2
+default_pipeline: ci
+infobase: {type: file}
+sonar:
+  server_url: http://sonar:9000
+  scanner:
+    image: scanner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+pipelines:
+  ci:
+    steps:
+      - {id: prep, step: v8.prepare}
+      - {id: syntax, step: v8.syntax, needs: [prep]}
+      - {id: outer, step: gateway, phase: checks, needs: [syntax], then: [inner], else: [report]}
+      - {id: sonar, step: sonar.scan}
+      - {id: inner, step: gateway, phase: checks, needs: [sonar], then: [unit]}
+      - {id: unit, step: v8.test.yaxunit}
+      - {id: report, step: report.publish, needs: [unit]}
+      - {id: cleanup, step: v8.cleanup}
+"#).unwrap();
+    let mut policy = HostPolicy::deny_all();
+    policy.allowed_env.insert("SONAR_TOKEN".into());
+    policy.mount_roots.push(temp.path().to_owned());
+    let raw = v8_ci::config::load_config(&path, &NoEnv).unwrap();
+    let config = v8_ci::config::resolve_config(raw, Selection::default(), &policy).unwrap();
+    let plan = v8_ci::planner::Planner::build(&config, "ci").unwrap();
+    let snapshot = ExecutablePlanSnapshot::from_plan(&plan);
+    let plan = ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&snapshot).unwrap())
+        .unwrap().into_plan().unwrap();
+    let report = StepId::new("report");
+    let unit = StepId::new("unit");
+    assert!(plan.node(&report).unwrap().dependencies().iter().any(|dependency|
+        matches!(dependency, Dependency::Gateway { via, .. } if via.contains(&unit))));
+    for (failure, runs_unit, runs_report) in [
+        (None, true, true),
+        (Some("syntax"), false, true),
+        (Some("sonar"), false, false),
+        (Some("unit"), true, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let mut checks = GatewayExecutors { outcomes: Default::default(), executed: Default::default() };
+        let mut serial = GatewayExecutors { outcomes: Default::default(), executed: Default::default() };
+        if let Some(id) = failure { checks.outcomes.insert(id.into(), StepExecutionOutcome::TestFailed); }
+        let summary = Scheduler::new(&mut store, CancellationToken::new())
+            .run_graph(&plan, None, &checks, &mut serial).await.unwrap();
+        let order = summary.start_order();
+        assert_eq!(order.contains(&unit), runs_unit, "failure={failure:?}");
+        assert_eq!(order.iter().filter(|id| *id == &report).count(), usize::from(runs_report), "failure={failure:?}");
+        if runs_unit {
+            assert!(order.iter().position(|id| id == &unit) < order.iter().position(|id| id == &report));
+        }
+        if !runs_report {
+            assert!(matches!(store.state_snapshot().get(&report), Some(StepState::Skipped { .. })));
+        }
+    }
+}
+
+#[tokio::test]
 async fn gateway_join_waits_for_checks_on_either_route() {
     use v8_ci::domain::{Dependency, ExecutablePlanSnapshot, GatewayBranch, StageSelection, StepState};
 

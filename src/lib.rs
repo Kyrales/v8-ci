@@ -2115,6 +2115,7 @@ fn continuation_delta<'a>(
                 && node.excluded_by_gateway(
                     |id| excluded.contains(id) || states.get(id).is_some_and(domain::StepState::is_terminal),
                     |id| branches.get(id).copied(),
+                    |id| excluded.contains(id) || states.get(id).is_some_and(domain::StepState::skipped_by_gateway),
                 )
             {
                 excluded.insert(node.id().clone());

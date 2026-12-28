@@ -1074,7 +1074,10 @@ fn dependency_status(
             if !statuses.get(controller).is_some_and(NodeStatus::is_terminal) {
                 return DependencyStatus::Waiting;
             }
-            if !dependency.gateway_admits(route(controller)) {
+            if !dependency.gateway_admits_with(route(controller), |id| {
+                matches!(outcomes.get(id), Some(StepExecutionOutcome::Skipped { cause })
+                    if cause.code == ReasonCode::Gateway)
+            }) {
                 return DependencyStatus::Excluded {
                     controller: controller.clone(),
                     branch: *branch,

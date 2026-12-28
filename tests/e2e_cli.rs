@@ -183,24 +183,31 @@ fn cli_cleanup_pending_publishes_partial_report_and_blocks_unverified_cleanup() 
 
 #[test]
 fn cli_gateway_recovers_partial_report_or_cleanup_after_unsafe_resource_skip() {
-    for (route, report_selected, unstarted_build) in [
-        ("then", true, false), ("else", false, false),
-        ("else", true, true), ("then", false, true),
+    for (route, report_selected, unstarted_build, skipped_nested_build) in [
+        ("then", true, false, false), ("else", false, false, false),
+        ("else", true, true, false), ("then", false, true, false),
+        ("then", true, false, true), ("else", false, false, true),
     ] {
         let routing = if unstarted_build {
             format!("
       - {{id: gate, step: gateway, phase: result, needs: [build], {route}: [report]}}
       - {{id: build, step: v8.make.cf, needs: [unit]}}")
+        } else if skipped_nested_build {
+            format!("
+      - {{id: nested, step: gateway, phase: result, needs: [gate], {route}: [build]}}
+      - {{id: gate, step: gateway, phase: result, needs: [unit], then: [nested], else: [report]}}
+      - {{id: build, step: v8.make.cf}}")
         } else {
             format!("
       - {{id: nested, step: gateway, phase: result, needs: [gate], {route}: [report]}}
       - {{id: gate, step: gateway, phase: result, needs: [unit], then: [nested]}}")
         };
+        let report_needs = if skipped_nested_build { ", needs: [build]" } else { "" };
         let yaml = format!(
             r#"
       - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}
 {routing}
-      - {{id: report, step: report.publish}}
+      - {{id: report, step: report.publish{report_needs}}}
       - {{id: cleanup, step: v8.cleanup}}
 "#
         );
@@ -226,6 +233,9 @@ fn cli_gateway_recovers_partial_report_or_cleanup_after_unsafe_resource_skip() {
                 }
             });
             state["states"]["nested"] = state["states"]["report"].clone();
+            if skipped_nested_build {
+                state["states"]["build"] = state["states"]["report"].clone();
+            }
         }
         let docker_identity = serde_json::json!({
             "context": "fake-context", "endpoint": "tcp://unsupported:2375", "image_id": "sha256:fake"
@@ -298,6 +308,9 @@ fn cli_gateway_recovers_partial_report_or_cleanup_after_unsafe_resource_skip() {
         assert_eq!(state["states"]["gate"]["state"], if unstarted_build { "pending" } else { "skipped" });
         if unstarted_build {
             assert_eq!(state["states"]["build"]["state"], "pending");
+        }
+        if skipped_nested_build {
+            assert_eq!(state["states"]["build"]["state"], "skipped");
         }
         assert_eq!(state["graph_recovery"]["report"]["state"] == "complete", report_selected);
     }

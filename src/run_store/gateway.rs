@@ -75,7 +75,9 @@ impl RunStore {
                 .iter()
                 .any(|dependency| match dependency {
                     crate::domain::Dependency::Gateway { controller, .. } => {
-                        !dependency.gateway_admits(self.gateway_branch(controller))
+                        !dependency.gateway_admits_with(self.gateway_branch(controller), |id| {
+                            states.get(id).is_some_and(StepState::skipped_by_gateway)
+                        })
                     }
                     _ => false,
                 })

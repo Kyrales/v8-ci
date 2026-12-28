@@ -43,6 +43,45 @@ public sealed class GatewayContractTests
 
 public sealed class GatewayDraftTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnlyNoRemovesDependenciesReachableFromTheYesBranch(bool nested)
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-notify-only-no-").FullName;
+        try
+        {
+            var yaml = Path.Combine(root, "v8ci.yaml");
+            var gate = nested
+                ? "- {id: first, step: gateway, phase: result, needs: [prep], then: [second]}\n" +
+                  "      - {id: second, step: gateway, phase: result, needs: [command], else: [cf]}"
+                : "- {id: first, step: gateway, phase: result, needs: [prep], then: [cf]}";
+            await File.WriteAllTextAsync(yaml, $$"""
+                version: 2
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: command, step: exec, command: example}
+                      {{gate}}
+                      - {id: cf, step: v8.make.cf}
+                      - {id: cfe, step: v8.make.cfe, needs: [cf]}
+                      - {id: notify, step: notify.send, needs: [cfe, command]}
+                      - {id: cleanup, step: v8.cleanup}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), yaml, CancellationToken.None);
+            var draft = new PipelineDraft(new ConfigurationForm(documents, yaml, "orchestrator"), "ci");
+            draft.SetCommonContinuation("first", "notify", shared: false);
+            Assert.Equal(["notify"], draft.ReadGateway("first").No);
+            Assert.Equal(["command"], draft.Steps.Single(step => step.Id == "notify").Needs);
+            if (nested) Assert.Equal(["cf"], draft.ReadGateway("second").No);
+            Assert.Equal(["cf"], draft.Steps.Single(step => step.Id == "cfe").Needs);
+            draft.Undo();
+            Assert.Equal(["cfe", "command"], draft.Steps.Single(step => step.Id == "notify").Needs);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task NotificationCanChangeGatewaysAndDeletingItClearsTheRoute()
     {

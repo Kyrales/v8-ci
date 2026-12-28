@@ -6,6 +6,7 @@ public sealed record PipelineDraftStep(string Id, string Kind, string? Block, IR
 {
     public GatewayDraft? Gateway { get; init; }
     internal string? ExecutionId { get; init; }
+    internal IReadOnlyList<string> InvalidReferenceLists { get; init; } = [];
 }
 
 public sealed class PipelineDraft(ConfigurationForm form, string name)
@@ -69,7 +70,8 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         return new(Text(node, "id")!, kind, Text(node, "block"), Needs(node),
             Text(node, "database"), Text(node, "tag"), Text(node, "untag"))
         {
-            Gateway = kind == "gateway" ? ReadGatewayNode(node) : null
+            Gateway = kind == "gateway" ? ReadGatewayNode(node) : null,
+            InvalidReferenceLists = ReferenceFields(node).Where(key => InvalidReferenceList(node, key)).ToArray()
         };
     }
 
@@ -135,16 +137,46 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         var target = FindBlock(draft, targetId);
         if (gate.Yes.Contains(targetId) || gate.Yes.Length == 0)
             throw new InvalidOperationException("Выберите отдельный этап после ветки «Да».");
+        var yesPath = shared ? null : BranchStages(draft, gate.Yes);
         WriteGatewayRoutes(draft, gateId, gate with
         {
             No = shared ? gate.No.Where(id => id != targetId).ToArray() : [..gate.No.Where(id => id != targetId), targetId]
         }, shared ? targetId : null);
         foreach (var member in target)
-            member["needs"] = Names(shared ? Needs(member).Concat(gate.Yes).Distinct() : Needs(member).Except(gate.Yes));
+            member["needs"] = Names(yesPath is null ? Needs(member).Concat(gate.Yes).Distinct() : Needs(member).Except(yesPath));
     });
 
+    private static HashSet<string> BranchStages(JsonObject draft, IEnumerable<string> roots)
+    {
+        var nodes = Nodes(draft).ToArray();
+        var gatewayOutputs = nodes.Where(node => Text(node, "step") == "gateway")
+            .ToDictionary(GroupId, node => NamesAt(node, "then").Concat(NamesAt(node, "else")), StringComparer.Ordinal);
+        var controlled = gatewayOutputs.Values.SelectMany(outputs => outputs).ToHashSet(StringComparer.Ordinal);
+        var children = nodes.Where(node => !controlled.Contains(GroupId(node)))
+            .SelectMany(node => Needs(node).Select(parent => (Parent: parent, Child: GroupId(node))))
+            .ToLookup(edge => edge.Parent, edge => edge.Child, StringComparer.Ordinal);
+        var reachable = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Stack<string>(roots);
+        while (pending.TryPop(out var id))
+        {
+            if (!reachable.Add(id)) continue;
+            foreach (var child in children[id]) pending.Push(child);
+            if (gatewayOutputs.TryGetValue(id, out var outputs))
+                foreach (var child in outputs) pending.Push(child);
+        }
+        return reachable;
+    }
+
+    private static string[] ReferenceFields(JsonObject node) =>
+        Text(node, "step") == "gateway" ? ["needs", "success_of", "then", "else"] : ["needs"];
+
+    private static bool InvalidReferenceList(JsonObject node, string key) =>
+        node.TryGetPropertyValue(key, out var value) &&
+        (value is not JsonArray list || list.Any(item => item is not JsonValue scalar || !scalar.TryGetValue<string>(out _)));
+
     private static string[] NamesAt(JsonObject node, string key) =>
-        (node[key] as JsonArray)?.Select(value => value!.GetValue<string>()).ToArray() ?? [];
+        (node[key] as JsonArray)?.OfType<JsonValue>().Select(value => value.TryGetValue<string>(out var name) ? name : null)
+            .OfType<string>().ToArray() ?? [];
 
     private static GatewayDraft ReadGatewayNode(JsonObject node)
     {
@@ -531,6 +563,9 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         if (!CanEdit) throw new InvalidOperationException("Для изменения схемы нужна конфигурация версии 2.");
         var before = form.ReadValue(path);
         var draft = Expand(before);
+        var invalidField = Nodes(draft).SelectMany(node => ReferenceFields(node).Where(key => InvalidReferenceList(node, key))).FirstOrDefault();
+        if (invalidField is not null)
+            throw new InvalidOperationException(InvalidReferenceListMessage(invalidField));
         var originalDraft = keepLegacy && before is JsonArray ? (JsonObject)draft.DeepClone() : null;
         action(draft);
         JsonNode result = draft;
@@ -636,8 +671,8 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
                 node[VisualBlock] = true;
             }
             foreach (var node in nodes)
-                foreach (var key in Text(node, "step") == "gateway" ? new[] { "needs", "success_of", "then", "else" } : ["needs"])
-                    if (node.ContainsKey(key))
+                foreach (var key in ReferenceFields(node))
+                    if (node.ContainsKey(key) && !InvalidReferenceList(node, key))
                         node[key] = Names(NamesAt(node, key).Select(id => groups.GetValueOrDefault(id, id)).Distinct());
             return copy;
         }
@@ -675,12 +710,13 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             }
             else previous = slot;
             aliases[step] = previous;
-            node["needs"] = Names(parents);
+            if (!InvalidReferenceList(node, "needs")) node["needs"] = Names(parents);
             StepsArray(draft).Add(node);
         }
         if (parallel)
             foreach (var node in Nodes(draft))
-                node["needs"] = Names(Needs(node).Select(id => aliases.GetValueOrDefault(id, id)));
+                if (!InvalidReferenceList(node, "needs"))
+                    node["needs"] = Names(Needs(node).Select(id => aliases.GetValueOrDefault(id, id)));
         return draft;
     }
 
@@ -722,7 +758,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             .ToLookup(GroupId, node => Text(node, "id")!, StringComparer.Ordinal);
         foreach (var node in nodes)
         {
-            foreach (var key in Text(node, "step") == "gateway" ? new[] { "needs", "success_of", "then", "else" } : ["needs"])
+            foreach (var key in ReferenceFields(node))
                 if (node.ContainsKey(key))
                     node[key] = Names(NamesAt(node, key).SelectMany(id => groups.Contains(id) ? groups[id] : [id]).Distinct());
             if (node.Remove(VisualBlock)) node.Remove("block");
@@ -893,6 +929,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     private static string? Text(JsonObject node, string key) => node[key]?.GetValue<string>();
     private static JsonArray StepsArray(JsonObject draft) => draft["steps"] as JsonArray ?? throw new InvalidOperationException("В конвейере отсутствует список этапов.");
     private static IEnumerable<JsonObject> Nodes(JsonObject draft) => StepsArray(draft).OfType<JsonObject>();
-    private static string[] Needs(JsonObject node) => (node["needs"] as JsonArray)?.Select(value => value!.GetValue<string>()).ToArray() ?? [];
+    internal static string InvalidReferenceListMessage(string field) => $"В поле {field} укажите список строковых идентификаторов этапов в YAML.";
+    private static string[] Needs(JsonObject node) => NamesAt(node, "needs");
     private static JsonArray Names(IEnumerable<string> names) => new(names.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray());
 }

@@ -38,11 +38,13 @@ internal static class PipelineSchemeChecks
         foreach (var step in steps)
         {
             var stage = step.Block ?? step.Id;
+            foreach (var field in step.InvalidReferenceLists)
+                issues.Add(new(PipelineDraft.InvalidReferenceListMessage(field), stage));
             if (step.Gateway is { } gateway)
             {
-                if (gateway.Checked.Length == 0)
+                if (gateway.Checked.Length == 0 && !step.InvalidReferenceLists.Contains("success_of") && !step.InvalidReferenceLists.Contains("needs"))
                     issues.Add(new("В свойствах шлюза отметьте хотя бы один вход для проверки.", stage));
-                if (gateway.Yes.Length == 0 && gateway.No.Length == 0)
+                if (gateway.Yes.Length == 0 && gateway.No.Length == 0 && !step.InvalidReferenceLists.Contains("then") && !step.InvalidReferenceLists.Contains("else"))
                     issues.Add(new("В свойствах шлюза выберите цель хотя бы для одного выхода.", stage));
             }
             if (prepare is null && tests.Contains(step))

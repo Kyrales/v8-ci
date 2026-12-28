@@ -194,7 +194,11 @@ impl RecoveryRoutes {
         // The scheduler can skip gateways while it is draining unsafe resources.
         // Resolve routing from saved outcomes without reopening work or changing a handoff.
         for node in plan.nodes() {
-            if matches!(node.payload(), StepPayload::Gateway(_)) && can_reconsider(states.get(node.id())) {
+            let state = states.get(node.id());
+            if (matches!(node.payload(), StepPayload::Gateway(_)) && can_reconsider(state))
+                || (state.is_some_and(StepState::skipped_by_gateway)
+                    && store.latest_completed_attempt(node.id().as_str()).is_none())
+            {
                 states.insert(node.id().clone(), StepState::Pending);
             }
         }
@@ -207,12 +211,13 @@ impl RecoveryRoutes {
                 let state = if node.excluded_by_gateway(
                     |id| states.get(id).is_some_and(StepState::is_terminal),
                     |id| branches.get(id).copied(),
+                    |id| states.get(id).is_some_and(StepState::skipped_by_gateway),
                 ) && store.latest_completed_attempt(node.id().as_str()).is_none()
                 {
                     StepState::Skipped {
                         reason: StateReason::new(ReasonCode::Gateway, "branch excluded during recovery"),
                     }
-                } else if !admits_gateway_route(node, &branches)
+                } else if !admits_gateway_route(node, &states, &branches)
                     || node.dependencies().iter()
                         .flat_map(Dependency::referenced_ids)
                         .any(|id| !states.get(id).is_some_and(StepState::is_terminal))
@@ -249,21 +254,28 @@ impl RecoveryRoutes {
     }
 
     fn admits(&self, node: &PlanNode) -> bool {
-        admits_gateway_route(node, &self.branches)
+        admits_gateway_route(node, &self.states, &self.branches)
     }
 
     fn excludes(&self, node: &PlanNode) -> bool {
         node.excluded_by_gateway(
             |id| self.states.get(id).is_some_and(StepState::is_terminal),
             |id| self.branches.get(id).copied(),
+            |id| self.states.get(id).is_some_and(StepState::skipped_by_gateway),
         )
     }
 }
 
-fn admits_gateway_route(node: &PlanNode, branches: &BTreeMap<StepId, GatewayBranch>) -> bool {
+fn admits_gateway_route(
+    node: &PlanNode,
+    states: &BTreeMap<StepId, StepState>,
+    branches: &BTreeMap<StepId, GatewayBranch>,
+) -> bool {
     node.dependencies().iter().all(|dependency| match dependency {
         Dependency::Gateway { controller, .. } => {
-            dependency.gateway_admits(branches.get(controller).copied())
+            dependency.gateway_admits_with(branches.get(controller).copied(), |id| {
+                states.get(id).is_some_and(StepState::skipped_by_gateway)
+            })
         }
         _ => true,
     })

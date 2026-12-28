@@ -35,9 +35,17 @@ pub enum Dependency {
 
 impl Dependency {
     pub(crate) fn gateway_admits(&self, decision: Option<GatewayBranch>) -> bool {
+        self.gateway_admits_with(decision, |_| false)
+    }
+
+    pub(crate) fn gateway_admits_with(
+        &self,
+        decision: Option<GatewayBranch>,
+        mut excluded: impl FnMut(&StepId) -> bool,
+    ) -> bool {
         match self {
             Self::Gateway { branch, via, .. } =>
-                decision.is_some_and(|actual| actual == *branch || !via.is_empty()),
+                decision.is_some_and(|actual| actual == *branch || via.iter().any(|id| !excluded(id))),
             _ => true,
         }
     }
@@ -59,15 +67,18 @@ impl Dependency {
     pub(crate) fn gateway_branch_reachable(
         roots: &[StepId],
         explicit_needs: &BTreeMap<StepId, Vec<StepId>>,
-        controlled: &BTreeSet<StepId>,
+        controllers: &BTreeMap<&StepId, &StepId>,
     ) -> BTreeSet<StepId> {
         let mut children = BTreeMap::<&StepId, Vec<&StepId>>::new();
         for (child, parents) in explicit_needs {
-            if !controlled.contains(child) {
+            if !controllers.contains_key(child) {
                 for parent in parents {
                     children.entry(parent).or_default().push(child);
                 }
             }
+        }
+        for (&child, &controller) in controllers {
+            children.entry(controller).or_default().push(child);
         }
         let mut reachable = BTreeSet::new();
         let mut pending = roots.iter().collect::<Vec<_>>();
@@ -1215,9 +1226,9 @@ fn validate_expanded_semantics(
             }
         }
     }
-    let controlled = owners.keys().map(|id| (*id).clone()).collect::<BTreeSet<_>>();
+    let controllers = owners.iter().map(|(&id, &(controller, _, _))| (id, controller)).collect();
     // Expanded plans store ordinary YAML needs before generated exec barriers.
-    let explicit_needs = if controlled.is_empty() {
+    let explicit_needs = if owners.is_empty() {
         BTreeMap::new()
     } else {
         let exec_ordinals = exec_ordinals(nodes);
@@ -1323,7 +1334,7 @@ fn validate_expanded_semantics(
                 // Expanded snapshots keep dependency order: built-in waits, YAML needs,
                 // gateway control, then barriers generated for external commands.
                 let reachable = Dependency::gateway_branch_reachable(
-                    gate.targets(branch.opposite()), &explicit_needs, &controlled,
+                    gate.targets(branch.opposite()), &explicit_needs, &controllers,
                 );
                 let expected = node.dependencies[..gateway_index].iter()
                     .skip(usize::from(kind == Some(StepKind::NotifySend)))

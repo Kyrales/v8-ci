@@ -1,4 +1,4 @@
-use super::{Dependency, PlanNode, StepId};
+use super::{Dependency, PlanNode, ReasonCode, StepId, StepState};
 use crate::config::GatewayPhase;
 use serde::{Deserialize, Serialize};
 
@@ -43,11 +43,18 @@ impl PlanNode {
         &self,
         mut terminal: impl FnMut(&StepId) -> bool,
         mut route: impl FnMut(&StepId) -> Option<GatewayBranch>,
+        mut excluded: impl FnMut(&StepId) -> bool,
     ) -> bool {
         self.dependencies().iter().any(|dependency| {
             matches!(dependency, Dependency::Gateway { controller, .. }
-                if terminal(controller) && !dependency.gateway_admits(route(controller)))
+                if terminal(controller) && !dependency.gateway_admits_with(route(controller), &mut excluded))
         })
+    }
+}
+
+impl StepState {
+    pub(crate) fn skipped_by_gateway(&self) -> bool {
+        matches!(self, Self::Skipped { reason } if reason.code == ReasonCode::Gateway)
     }
 }
 
