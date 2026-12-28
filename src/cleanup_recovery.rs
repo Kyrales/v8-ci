@@ -186,10 +186,16 @@ fn gateway_admits(store: &RunStore, node: &PlanNode) -> bool {
 
 fn ensure_report_resolved(store: &RunStore, plan: &Plan) -> Result<(), AppError> {
     store.validate_gateway_decisions(plan).map_err(unavailable)?;
+    let states = store.state_snapshot();
     let has_report = plan
         .nodes()
         .iter()
-        .any(|node| node.payload().built_in_kind() == Some(StepKind::ReportPublish) && gateway_admits(store, node));
+        .any(|node| {
+            node.payload().built_in_kind() == Some(StepKind::ReportPublish)
+                && !(matches!(states.get(node.id()), Some(StepState::Skipped { reason })
+                    if reason.code == crate::domain::ReasonCode::Gateway)
+                    && !gateway_admits(store, node))
+        });
     if has_report
         && !store
             .graph_recovery()
@@ -766,6 +772,64 @@ fn report_fits_handoff(
         size.saturating_add(artifact.size)
     });
     Ok(manifest_size <= policy.max_handoff_file_bytes && total <= policy.max_handoff_bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_waits_until_a_conditional_report_is_actually_excluded() {
+    use crate::domain::{GatewayDecision, ReasonCode, StateReason};
+
+    let raw = serde_yaml::from_str(
+        r#"
+version: 2
+default_pipeline: ci
+infobase: {type: file}
+pipelines:
+  ci:
+    steps:
+      - {id: prep, step: v8.prepare}
+      - {id: unit, step: v8.test.yaxunit, needs: [prep]}
+      - {id: gate, step: gateway, phase: result, needs: [unit], then: [report]}
+      - {id: report, step: report.publish}
+      - {id: cleanup, step: v8.cleanup}
+"#,
+    )
+    .unwrap();
+    let config =
+        crate::config::resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    let plan = crate::planner::Planner::build(&config, "ci").unwrap();
+    let gate_id = StepId::new("gate");
+    let report_id = StepId::new("report");
+    let StepPayload::Gateway(gate) = plan.node(&gate_id).unwrap().payload() else {
+        unreachable!();
+    };
+
+    for (outcome, excluded) in [(StepState::Succeeded, false), (StepState::TestFailed, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        store.write_plan(&plan).unwrap();
+        assert!(ensure_report_resolved(&store, &plan).is_err());
+        for (id, terminal) in [("prep", StepState::Succeeded), ("unit", outcome)] {
+            let id = StepId::new(id);
+            for state in [StepState::Ready, StepState::Running, terminal] {
+                store.transition(&id, state).unwrap();
+            }
+        }
+        assert!(ensure_report_resolved(&store, &plan).is_err());
+        let decision = GatewayDecision::evaluate(gate, &store.state_snapshot()).unwrap();
+        store.transition(&gate_id, StepState::Ready).unwrap();
+        store.begin_stage_log(&gate_id, plan.node(&gate_id).unwrap().ordinal().get()).unwrap();
+        store.activate_stage_log(&gate_id).unwrap();
+        store.prepare_gateway_terminal(&gate_id, decision).unwrap();
+        store.transition(&gate_id, StepState::Succeeded).unwrap();
+        assert!(ensure_report_resolved(&store, &plan).is_err());
+        if excluded {
+            store.transition(&report_id, StepState::Skipped {
+                reason: StateReason::new(ReasonCode::Gateway, "Исключён выход отчёта"),
+            }).unwrap();
+            assert!(ensure_report_resolved(&store, &plan).is_ok());
+        }
+    }
 }
 
 #[cfg(test)]

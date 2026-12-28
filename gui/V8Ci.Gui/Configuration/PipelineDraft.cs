@@ -86,9 +86,10 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         });
     });
 
-    private static void WriteGatewayRoutes(JsonObject draft, string id, GatewayDraft value)
+    private static void WriteGatewayRoutes(JsonObject draft, string id, GatewayDraft value, string? commonTarget = null)
     {
         var targets = value.Yes.Concat(value.No).ToHashSet(StringComparer.Ordinal);
+        if (commonTarget is not null) targets.Add(commonTarget);
         foreach (var node in Nodes(draft).Where(node => Text(node, "step") == "gateway" && Text(node, "id") != id))
         {
             var gate = ReadGatewayNode(node);
@@ -127,7 +128,10 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         var target = FindBlock(draft, targetId);
         if (gate.Yes.Contains(targetId) || gate.Yes.Length == 0)
             throw new InvalidOperationException("Выберите отдельный этап после ветки «Да».");
-        WriteGateway(node, gate with { No = shared ? gate.No.Where(id => id != targetId).ToArray() : [..gate.No.Where(id => id != targetId), targetId] });
+        WriteGatewayRoutes(draft, gateId, gate with
+        {
+            No = shared ? gate.No.Where(id => id != targetId).ToArray() : [..gate.No.Where(id => id != targetId), targetId]
+        }, shared ? targetId : null);
         foreach (var member in target)
             member["needs"] = Names(shared ? Needs(member).Concat(gate.Yes).Distinct() : Needs(member).Except(gate.Yes));
     });

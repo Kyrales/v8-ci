@@ -44,6 +44,51 @@ public sealed class GatewayContractTests
 public sealed class GatewayDraftTests
 {
     [Fact]
+    public async Task NotificationCanChangeGatewaysAndDeletingItClearsTheRoute()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-notify-").FullName;
+        try
+        {
+            var yaml = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(yaml, """
+                version: 2
+                infobase: {type: file}
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: first, step: gateway, phase: result, needs: [prep], then: [other], else: [notify]}
+                      - {id: second, step: gateway, phase: result, needs: [prep], then: [build]}
+                      - {id: other, step: v8.make.cfe}
+                      - {id: build, step: v8.make.cf}
+                      - {id: notify, step: notify.send, needs: [build]}
+                      - {id: cleanup, step: v8.cleanup}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), yaml, CancellationToken.None);
+            var draft = new PipelineDraft(new ConfigurationForm(documents, yaml, "orchestrator"), "ci");
+            draft.SetCommonContinuation("second", "notify", shared: true);
+            Assert.Empty(draft.ReadGateway("first").No);
+            Assert.Empty(draft.ReadGateway("second").No);
+            Assert.Equal(["build"], draft.Steps.Single(step => step.Id == "notify").Needs);
+            draft.Undo();
+            draft.SetCommonContinuation("second", "notify", shared: false);
+            Assert.Empty(draft.ReadGateway("first").No);
+            Assert.Equal(["notify"], draft.ReadGateway("second").No);
+            Assert.Empty(draft.Steps.Single(step => step.Id == "notify").Needs);
+            draft.SetCommonContinuation("second", "notify", shared: true);
+            Assert.Empty(draft.ReadGateway("second").No);
+            Assert.Equal(["build"], draft.Steps.Single(step => step.Id == "notify").Needs);
+            draft.SetCommonContinuation("second", "notify", shared: false);
+            draft.Remove("notify");
+            Assert.Empty(draft.ReadGateway("second").No);
+            Assert.Equal(["build"], draft.ReadGateway("second").Yes);
+            draft.Remove("other");
+            Assert.Empty(draft.ReadGateway("first").Yes);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task MovingSonarAfterYaxunitUpdatesTheRouteToAllure()
     {
         var root = Directory.CreateTempSubdirectory("v8ci-gateway-move-").FullName;
@@ -129,6 +174,43 @@ public sealed class GatewayDraftTests
 
 public sealed class GatewayRunTests
 {
+    [Fact]
+    public Task CanSelectGatewayDirectlyInPartialRun() => Sta.RunAsync(() =>
+    {
+        PlannedStage[] plan =
+        [
+            new("unit", 1, "YAxUnit", ""),
+            new("gate", 2, "Допуск", "")
+            {
+                Gateway = new("result", null, ["unit"], ["unit"], ["build"], []),
+                PredecessorIds = ["unit"], RequiredIds = ["unit"]
+            },
+            new("build", 3, "Сборка CF", "") { Route = new("gate", "yes") }
+        ];
+        var selection = new StageSelectionState(new(new string('a', 64), plan));
+        selection.Clear();
+        var view = new V8Ci.Gui.Views.PipelineGraphView { Plan = plan, Selection = selection };
+        view.Measure(new Size(1080, 360));
+        view.Arrange(new Rect(0, 0, 1080, 360));
+        view.UpdateLayout();
+        var pending = new Queue<DependencyObject>();
+        pending.Enqueue(view);
+        var matches = new List<CheckBox>();
+        while (pending.TryDequeue(out var item))
+        {
+            if (item is CheckBox { Tag: "gate" } check) matches.Add(check);
+            foreach (var child in LogicalTreeHelper.GetChildren(item).OfType<DependencyObject>()) pending.Enqueue(child);
+        }
+        var checkbox = Assert.Single(matches);
+        Assert.Equal(Visibility.Visible, checkbox.Visibility);
+        Assert.True(checkbox.IsEnabled);
+        Assert.IsType<Canvas>(checkbox.Parent);
+        checkbox.IsChecked = true;
+        checkbox.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+        Assert.Equal(["gate", "unit"], selection.SelectedIds);
+        return Task.CompletedTask;
+    });
+
     [Fact]
     public Task RunConnectorsTouchTheGatewayAndBypassTheOtherBranch() => Sta.RunAsync(() =>
     {
