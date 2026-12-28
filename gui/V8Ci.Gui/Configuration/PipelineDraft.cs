@@ -54,16 +54,23 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             var vaIndex = 0;
             return nodes.Select(node =>
             {
-                var id = Text(node, "id")!;
-                var kind = Text(node, "step")!;
-                return new PipelineDraftStep(id, kind, Text(node, "block"), Needs(node),
-                    Text(node, "database"), Text(node, "tag"), Text(node, "untag"))
+                var step = ReadStep(node);
+                return step with
                 {
-                    Gateway = kind == "gateway" ? ReadGatewayNode(node) : null,
-                    ExecutionId = !legacy ? id : kind == "v8.test.va" && groupedVa ? $"v8.test.va.{++vaIndex}" : kind
+                    ExecutionId = !legacy ? step.Id : step.Kind == "v8.test.va" && groupedVa ? $"v8.test.va.{++vaIndex}" : step.Kind
                 };
             }).ToArray();
         }
+    }
+
+    private static PipelineDraftStep ReadStep(JsonObject node)
+    {
+        var kind = Text(node, "step")!;
+        return new(Text(node, "id")!, kind, Text(node, "block"), Needs(node),
+            Text(node, "database"), Text(node, "tag"), Text(node, "untag"))
+        {
+            Gateway = kind == "gateway" ? ReadGatewayNode(node) : null
+        };
     }
 
     internal static int Phase(PipelineDraftStep step) => step.Gateway?.Phase switch
@@ -246,7 +253,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             {
                 var anchor = FindBlock(draft, anchorId);
                 var gates = Nodes(draft).Where(node => Text(node, "step") == "gateway").Select(ReadGatewayNode).ToArray();
-                if (Text(anchor[0], "step") == "gateway" || gates.Any(gate => gate.Needs.Contains(anchorId)))
+                if (!CanAttachOrdinaryStageAfter(GroupId(anchor[0]), Text(anchor[0], "step") == "gateway", gates))
                     throw new InvalidOperationException("Настройте эту связь в свойствах шлюза.");
                 var guarded = gates.SelectMany(gate => gate.Yes.Concat(gate.No)).ToHashSet(StringComparer.Ordinal);
                 var previous = Needs(block[0]);
@@ -270,12 +277,17 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
                     node["needs"] = Names(Needs(node).Where(parent => earlier.Contains(parent) || guarded.Contains(parent))
                         .Append(anchorId).Distinct());
             }
-            else if (afterId == CloneRoot || afterId?.StartsWith(BranchBefore, StringComparison.Ordinal) == true)
+            else if (afterId == CloneRoot)
             {
-                var groups = Nodes(draft).ToLookup(GroupId);
+                foreach (var node in block) node["needs"] = Names([]);
+            }
+            else if (IsCheckStart(afterId))
+            {
+                var steps = Nodes(draft).Select(ReadStep).ToLookup(step => step.Block ?? step.Id, StringComparer.Ordinal);
+                if (!CanMoveToCheckStart(GroupId(block[0]), steps))
+                    throw new InvalidOperationException("Настройте эту связь в свойствах шлюза.");
                 foreach (var node in block)
-                    node["needs"] = Names(Needs(node).Where(parent =>
-                        afterId != CloneRoot && groups[parent].All(item => NodePhase(item) < NodePhase(node))));
+                    node["needs"] = Names(EarlierNeeds(ReadStep(node), steps));
             }
             var position = afterId switch
             {
@@ -298,7 +310,48 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     });
 
     internal static bool IsStageAnchor(string id) =>
-        id is not (CloneRoot or ResultStart or JoinTarget) && !id.StartsWith(BranchBefore, StringComparison.Ordinal);
+        id is not (CloneRoot or ResultStart or JoinTarget) && !IsCheckStart(id);
+
+    internal static bool IsCheckStart(string? target) =>
+        target?.StartsWith(BranchBefore, StringComparison.Ordinal) == true;
+
+    internal static bool CanAttachOrdinaryStageAfter(string anchorId, bool anchorIsGateway, IEnumerable<GatewayDraft> gates) =>
+        !anchorIsGateway && gates.All(gate => !gate.Needs.Contains(anchorId));
+
+    private static IEnumerable<string> EarlierNeeds(PipelineDraftStep step, ILookup<string, PipelineDraftStep> steps) =>
+        step.Needs.Where(parent => steps[parent].All(item => Phase(item) < Phase(step)));
+
+    internal static bool CanMoveToCheckStart(string id, IEnumerable<PipelineDraftStep> steps) =>
+        CanMoveToCheckStart(id, steps.ToLookup(step => step.Block ?? step.Id, StringComparer.Ordinal));
+
+    private static bool CanMoveToCheckStart(string id, ILookup<string, PipelineDraftStep> steps)
+    {
+        var prepare = steps.SelectMany(group => group).FirstOrDefault(step => step.Kind == "v8.prepare");
+        if (prepare is null) return true;
+        var gateways = steps.SelectMany(group => group).Where(step => step.Gateway is not null).ToArray();
+        if (CanAttachOrdinaryStageAfter(prepare.Id, false, gateways.Select(step => step.Gateway!))) return true;
+        var controllers = gateways.SelectMany(step => step.Gateway!.Yes.Concat(step.Gateway.No)
+            .Select(target => (Target: target, Controller: step.Id)))
+            .ToLookup(route => route.Target, route => route.Controller, StringComparer.Ordinal);
+
+        foreach (var step in steps[id].Where(step => Phase(step) == 1))
+        {
+            var retained = EarlierNeeds(step, steps).ToArray();
+            if (!IsTest(step.Kind) && !retained.Contains(prepare.Id)) continue;
+            // The test still consumes preparation. A retained path to preparation keeps that edge indirect.
+            var pending = new Stack<string>(retained.Where(parent => parent != prepare.Id).Concat(controllers[id]));
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            while (pending.TryPop(out var parent))
+            {
+                if (!visited.Add(parent)) continue;
+                if (parent == prepare.Id) break;
+                foreach (var ancestor in steps[parent].SelectMany(item => item.Needs).Concat(controllers[parent]))
+                    pending.Push(ancestor);
+            }
+            if (!visited.Contains(prepare.Id)) return false;
+        }
+        return true;
+    }
 
     private static bool IsTest(string? kind) => kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va";
 
@@ -690,6 +743,12 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     {
         var steps = StepsArray(draft);
         var nodes = Nodes(draft).ToArray();
+        var gates = nodes.Where(node => Text(node, "step") == "gateway").Select(ReadGatewayNode);
+        var prepare = nodes.FirstOrDefault(node => Text(node, "step") == "v8.prepare");
+        if ((after is null || IsCheckStart(after)) && prepare is not null &&
+            !CanAttachOrdinaryStageAfter(GroupId(prepare), false, gates))
+            throw new InvalidOperationException("Настройте эту связь в свойствах шлюза.");
+
         if (after == ResultStart)
         {
             var results = nodes.Where(node => NodePhase(node) == 2).ToArray();
@@ -714,7 +773,6 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             var first = beforeId.Length == 0 ? nodes.FirstOrDefault(node => NodePhase(node) >= 2)
                 : nodes.FirstOrDefault(node => GroupId(node) == beforeId);
             var index = first is null ? steps.Count : steps.IndexOf(first);
-            var prepare = nodes.FirstOrDefault(node => Text(node, "step") == "v8.prepare");
             if (prepare is not null) index = Math.Max(index, steps.IndexOf(prepare) + 1);
             foreach (var item in items)
             {
@@ -729,10 +787,9 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         }
         if (after is null)
         {
-            var anchor = nodes.FirstOrDefault(node => Text(node, "step") == "v8.prepare");
-            var parents = anchor is null ? [] : new[] { GroupId(anchor) };
+            var parents = prepare is null ? [] : new[] { GroupId(prepare) };
             foreach (var item in items) item["needs"] = Names(parents);
-            var position = anchor is null ? 0 : steps.IndexOf(anchor) + 1;
+            var position = prepare is null ? 0 : steps.IndexOf(prepare) + 1;
             foreach (var item in items) steps.Insert(position++, item);
             return;
         }
@@ -754,17 +811,12 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         var anchorId = GroupId(anchorBlock[0]);
         if (Text(anchorBlock[0], "step") == "v8.cleanup")
             throw new InvalidOperationException("Очистка должна завершать конвейер.");
+        if (!CanAttachOrdinaryStageAfter(anchorId, Text(anchorBlock[0], "step") == "gateway", gates))
+            throw new InvalidOperationException("Настройте эту связь в свойствах шлюза.");
         var insert = steps.IndexOf(anchorBlock[^1]) + 1;
         foreach (var node in nodes)
             if (Needs(node).Contains(anchorId))
-            {
-                if (Text(node, "step") == "gateway")
-                {
-                    var gate = ReadGatewayNode(node);
-                    WriteGateway(node, gate with { Needs = [..gate.Needs, identity] });
-                }
-                else node["needs"] = Names(Needs(node).Select(parent => parent == anchorId ? identity : parent));
-            }
+                node["needs"] = Names(Needs(node).Select(parent => parent == anchorId ? identity : parent));
         foreach (var item in items)
         {
             item["needs"] = Names([anchorId]);

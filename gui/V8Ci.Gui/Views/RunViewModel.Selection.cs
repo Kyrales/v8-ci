@@ -29,17 +29,21 @@ public sealed partial class RunViewModel
     private string CatalogInputIdentity => documents.Get(documents.ConfigurationPath).DraftHash + "|" + profile?.Name + "|" + pipeline;
     public void ApplySelectionCatalog(StageSelectionCatalog catalog)
     {
-        if (StageSelection?.Catalog.Fingerprint != catalog.Fingerprint)
+        var selection = new StageSelectionState(catalog);
+        if (StageSelection is { } previous)
         {
-            if (StageSelection is { } previous) previous.Changed -= SelectionChanged;
-            StageSelection = new(catalog); StageSelection.Changed += SelectionChanged;
+            if (previous.Catalog.Fingerprint == catalog.Fingerprint)
+                selection.RestoreExact(previous.SelectedSourceIds);
+            previous.Changed -= SelectionChanged;
         }
+        StageSelection = selection;
+        selection.Changed += SelectionChanged;
         catalogInputs = CatalogInputIdentity;
         if (repeatSelection is { } repeat)
         {
             repeatSelection = null;
             if (repeat.CatalogFingerprint == catalog.Fingerprint)
-            { StageSelection!.RestoreExact(repeat.Ids); SetPartialMode(repeat.Mode == "subset"); }
+            { selection.RestoreExact(repeat.Ids); SetPartialMode(repeat.Mode == "subset"); }
             else { SetPartialMode(false); Error = "Схема конвейера изменилась. Выберите этапы заново и выполните проверку."; }
         }
         Plan.Clear(); foreach (var stage in catalog.Stages) Plan.Add(stage);

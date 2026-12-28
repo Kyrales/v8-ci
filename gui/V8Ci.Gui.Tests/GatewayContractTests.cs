@@ -156,10 +156,11 @@ public sealed class GatewayDraftTests
             Assert.Empty(draft.ReadGateway("gate1").Checked);
             Assert.Contains(FieldValidation.Validate(documents), error => error.ToString().Contains("success_of"));
             draft.Undo();
-            var added = draft.Insert("sonar.scan", "unit");
-            Assert.Contains(added, draft.ReadGateway("gate1").Needs);
+            Assert.Throws<InvalidOperationException>(() => draft.Insert("sonar.scan", "unit"));
+            Assert.Throws<InvalidOperationException>(() => draft.Insert("sonar.scan", "gate1"));
+            Assert.Equal(["unit"], draft.ReadGateway("gate1").Needs);
             Assert.Equal(["unit"], draft.ReadGateway("gate1").Checked);
-            draft.Undo();
+            Assert.False(draft.CanUndo);
             draft.Remove("gate1");
             Assert.Equal(["unit"], draft.Steps.Single(step => step.Id == "va").Needs);
             Assert.Equal(["va"], draft.Steps.Single(step => step.Id == "report").Needs);

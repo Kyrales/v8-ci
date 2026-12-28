@@ -914,9 +914,18 @@ public partial class PipelineDesigner : UserControl
 
     private static bool CanPlaceAt(string kind, string? movingId, string? after, Card[] cards)
     {
-        if (movingId is not null && kind != "gateway" && after is { } anchor && PipelineDraft.IsStageAnchor(anchor) &&
-            cards.Any(card => card.Steps[0].Gateway is { } gate && (card.Id == anchor || gate.Needs.Contains(anchor))))
-            return false;
+        if (kind != "gateway")
+        {
+            if (movingId is not null && PipelineDraft.IsCheckStart(after) &&
+                !PipelineDraft.CanMoveToCheckStart(movingId, cards.SelectMany(card => card.Steps)))
+                return false;
+            var anchor = movingId is null && (after is null || PipelineDraft.IsCheckStart(after))
+                ? cards.FirstOrDefault(card => card.Kind == "v8.prepare")
+                : after is not null && PipelineDraft.IsStageAnchor(after) ? cards.FirstOrDefault(card => card.Id == after) : null;
+            if (anchor is not null && !PipelineDraft.CanAttachOrdinaryStageAfter(anchor.Id, anchor.Kind == "gateway",
+                cards.Select(card => card.Steps[0].Gateway).OfType<GatewayDraft>()))
+                return false;
+        }
         if (kind is not ("release.publish" or "v8.make.cf" or "v8.make.cfe")) return true;
         var results = cards.Where(card => PipelineDraft.Phase(card.Kind) == 2 && card.Id != movingId).ToArray();
         var next = after == PipelineDraft.ResultStart ? 0 : Array.FindIndex(results, card => card.Id == after) + 1;
@@ -1006,22 +1015,29 @@ public partial class PipelineDesigner : UserControl
         var databaseToolbar = new WrapPanel { Margin = new Thickness(0, 7, 0, 9) };
         if (PipelineDraft.Phase(stage.Kind) == 1)
         {
-            var choices = cards.Where(card => card.Id != stage.Id && PipelineDraft.Phase(card.Kind) <= 1)
+            var candidates = cards.Where(card => card.Id != stage.Id && StagePhase(card) <= 1)
                 .Select(card => new KeyValuePair<string, string>(card.Id, StageLabel(card, cards))).ToList();
             var root = cards.FirstOrDefault(card => card.Kind == "v8.prepare")?.Id;
             if (stage.Kind == "sonar.scan" || root is null)
             {
                 root = PipelineDraft.CloneRoot;
-                choices.Insert(0, new(root, "Клонирование репозитория"));
+                candidates.Insert(0, new(root, "Клонирование репозитория"));
             }
             var parent = stage.Parents.Count switch { 0 => root, 1 => stage.Parents[0], _ => null };
+            var choices = candidates.Where(item => CanPlaceAt(stage.Kind, stage.Id, item.Key, cards)).ToList();
+            var selectedParent = parent ?? "";
             if (parent is null)
-                choices.Insert(0, new("", string.Join(", ", choices.Where(item => stage.Parents.Contains(item.Key)).Select(item => item.Value))));
+                choices.Insert(0, new("", string.Join(", ", candidates.Where(item => stage.Parents.Contains(item.Key)).Select(item => item.Value))));
+            else if (!choices.Any(item => item.Key == parent) && candidates.FirstOrDefault(item => item.Key == parent).Value is { } currentParent)
+            {
+                selectedParent = "";
+                choices.Insert(0, new("", currentParent));
+            }
             var after = new ComboBox
             {
                 ItemsSource = choices,
                 DisplayMemberPath = "Value", SelectedValuePath = "Key",
-                SelectedValue = parent ?? "",
+                SelectedValue = selectedParent,
                 MinWidth = 180, MaxWidth = 480, HorizontalAlignment = HorizontalAlignment.Left,
             };
             System.Windows.Automation.AutomationProperties.SetName(after, "Запускать блок после");
