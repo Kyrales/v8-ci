@@ -147,6 +147,20 @@ pub(super) fn layout<E>(
         .zip(&ids)
         .map(|(step, id)| (step.step.as_str(), id))
         .collect::<BTreeMap<_, _>>();
+    let controlled = owners.keys().cloned().collect::<BTreeSet<_>>();
+    let branch_paths = if gateways.is_empty() {
+        BTreeMap::new()
+    } else {
+        let explicit = edges.iter().map(|(id, parents)| (
+            StepId::new(id), parents.iter().map(StepId::new).collect(),
+        )).collect();
+        gateways.iter().flat_map(|(id, gate)| {
+            [crate::domain::GatewayBranch::Yes, crate::domain::GatewayBranch::No].map(|branch| (
+                (id.clone(), branch),
+                Dependency::gateway_branch_reachable(gate.targets(branch), &explicit, &controlled),
+            ))
+        }).collect()
+    };
     let tests = specs
         .iter()
         .zip(&ids)
@@ -254,7 +268,7 @@ pub(super) fn layout<E>(
                 Dependency::gateway_join_inputs(
                     node.step.built_in_kind(),
                     &node.edges,
-                    gateways[controller].targets(branch.opposite()),
+                    &branch_paths[&(controller.clone(), branch.opposite())],
                 )
             };
             node.add_dependency(Dependency::Gateway { controller: controller.clone(), branch: *branch, via }, DependencyOrigin::Gateway);

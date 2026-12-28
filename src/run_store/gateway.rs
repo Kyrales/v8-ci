@@ -1,7 +1,40 @@
-use super::{RunStore, RunStoreError};
+use super::{RunRecord, RunStore, RunStoreError};
 use crate::domain::{GatewayBranch, GatewayDecision, Plan, StepId, StepPayload, StepState};
+use std::collections::BTreeMap;
+
+impl RunRecord {
+    pub(super) fn completed_gateway_branches(
+        &self,
+        plan: &Plan,
+        states: &BTreeMap<StepId, StepState>,
+    ) -> Result<BTreeMap<StepId, GatewayBranch>, RunStoreError> {
+        plan.nodes()
+            .iter()
+            .filter_map(|node| match node.payload() {
+                StepPayload::Gateway(gate) if states.get(node.id()) == Some(&StepState::Succeeded) =>
+                    Some((node.id(), gate)),
+                _ => None,
+            })
+            .map(|(id, gate)| {
+                self.gateway_decisions
+                    .get(id.as_str())
+                    .filter(|saved| GatewayDecision::evaluate(gate, states).as_ref() == Some(*saved))
+                    .map(|saved| (id.clone(), saved.branch))
+                    .ok_or_else(|| RunStoreError::InvalidGatewayDecision { step: id.clone() })
+            })
+            .collect()
+    }
+}
 
 impl RunStore {
+    pub(crate) fn completed_gateway_branches(
+        &self,
+        plan: &Plan,
+        states: &BTreeMap<StepId, StepState>,
+    ) -> Result<BTreeMap<StepId, GatewayBranch>, RunStoreError> {
+        self.record.completed_gateway_branches(plan, states)
+    }
+
     pub fn gateway_branch(&self, id: &StepId) -> Option<GatewayBranch> {
         self.gateway_decision(id).map(|decision| decision.branch)
     }

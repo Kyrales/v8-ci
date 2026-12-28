@@ -1,4 +1,4 @@
-use super::StepId;
+use super::{Dependency, PlanNode, StepId};
 use crate::config::GatewayPhase;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,19 @@ impl GatewayPlan {
             GatewayBranch::Yes => &self.yes,
             GatewayBranch::No => &self.no,
         }
+    }
+}
+
+impl PlanNode {
+    pub(crate) fn excluded_by_gateway(
+        &self,
+        mut terminal: impl FnMut(&StepId) -> bool,
+        mut route: impl FnMut(&StepId) -> Option<GatewayBranch>,
+    ) -> bool {
+        self.dependencies().iter().any(|dependency| {
+            matches!(dependency, Dependency::Gateway { controller, .. }
+                if terminal(controller) && !dependency.gateway_admits(route(controller)))
+        })
     }
 }
 

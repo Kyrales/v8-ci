@@ -45,15 +45,38 @@ impl Dependency {
     pub(crate) fn gateway_join_inputs(
         kind: Option<StepKind>,
         edges: &[super::SelectionEdge],
-        opposite_targets: &[StepId],
+        reachable: &BTreeSet<StepId>,
     ) -> Vec<StepId> {
         let inputs = edges.iter().filter(|edge| {
             edge.origin == DependencyOrigin::ExplicitNeeds ||
                 (kind == Some(StepKind::ReportPublish) &&
                     matches!(edge.dependency, Self::AllSelectedTestsTerminal { .. }))
         }).flat_map(|edge| edge.dependency.referenced_ids());
-        inputs.filter(|id| opposite_targets.contains(id)).cloned()
+        inputs.filter(|id| reachable.contains(*id)).cloned()
             .collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    pub(crate) fn gateway_branch_reachable(
+        roots: &[StepId],
+        explicit_needs: &BTreeMap<StepId, Vec<StepId>>,
+        controlled: &BTreeSet<StepId>,
+    ) -> BTreeSet<StepId> {
+        let mut children = BTreeMap::<&StepId, Vec<&StepId>>::new();
+        for (child, parents) in explicit_needs {
+            if !controlled.contains(child) {
+                for parent in parents {
+                    children.entry(parent).or_default().push(child);
+                }
+            }
+        }
+        let mut reachable = BTreeSet::new();
+        let mut pending = roots.iter().collect::<Vec<_>>();
+        while let Some(node) = pending.pop() {
+            if reachable.insert(node.clone()) && let Some(next) = children.get(node) {
+                pending.extend(next.iter().copied());
+            }
+        }
+        reachable
     }
 
     pub fn artifact(producer: StepId, artifact: ArtifactKind) -> Self {
@@ -587,16 +610,15 @@ impl ExecutablePlanSnapshot {
                 }
                 .into_nodes()?;
                 if v2.execution.expanded {
+                    let exec_ordinals = exec_ordinals(&nodes);
                     for node in &mut nodes {
-                        let first_explicit = usize::from(node.payload.built_in_kind() == Some(StepKind::NotifySend));
-                        let gateway_index = node.dependencies.iter().position(|dependency|
-                            matches!(dependency, Dependency::Gateway { .. }));
+                        let explicit = expanded_yaml_needs_range(node, &exec_ordinals);
                         for (index, dependency) in node.dependencies.iter().enumerate() {
                             node.dependency_origins[index] = match dependency {
                                 Dependency::Gateway { .. } => DependencyOrigin::Gateway,
                                 Dependency::PipelineTerminal { nodes } if
                                     matches!(&node.payload, StepPayload::Gateway(gate) if &gate.inputs == nodes) ||
-                                    gateway_index.is_some_and(|gateway| index >= first_explicit && index < gateway) =>
+                                    explicit.contains(&index) =>
                                         DependencyOrigin::ExplicitNeeds,
                                 _ => node.dependency_origins[index],
                             };
@@ -1109,6 +1131,25 @@ fn validate_group_metadata(nodes: &[PlanNode]) -> Result<(), PlannerError> {
     Ok(())
 }
 
+fn exec_ordinals(nodes: &[PlanNode]) -> Vec<StepOrdinal> {
+    let mut ordinals = nodes.iter().filter(|node| matches!(node.payload, StepPayload::Exec(_)))
+        .map(|node| node.ordinal).collect::<Vec<_>>();
+    ordinals.sort_unstable();
+    ordinals
+}
+
+fn expanded_yaml_needs_range(node: &PlanNode, exec_ordinals: &[StepOrdinal]) -> std::ops::Range<usize> {
+    let generated_first = usize::from(matches!(
+        node.payload.built_in_kind(), Some(StepKind::NotifySend | StepKind::Cleanup)
+    ));
+    let generated_last = match node.payload {
+        StepPayload::Exec(_) => 1,
+        StepPayload::VaBarrier => 0,
+        _ => exec_ordinals.partition_point(|ordinal| *ordinal < node.ordinal),
+    };
+    generated_first..node.dependencies.len().saturating_sub(generated_last)
+}
+
 fn validate_expanded_semantics(
     nodes: &[PlanNode],
     execution: &PlanExecution,
@@ -1174,6 +1215,28 @@ fn validate_expanded_semantics(
             }
         }
     }
+    let controlled = owners.keys().map(|id| (*id).clone()).collect::<BTreeSet<_>>();
+    // Expanded plans store ordinary YAML needs before generated exec barriers.
+    let explicit_needs = if controlled.is_empty() {
+        BTreeMap::new()
+    } else {
+        let exec_ordinals = exec_ordinals(nodes);
+        nodes
+            .iter()
+            .map(|node| {
+                let untyped = expanded_yaml_needs_range(node, &exec_ordinals);
+                let parents = node.dependencies.iter().enumerate()
+                    .filter(|(index, dependency)| {
+                        matches!(dependency, Dependency::PipelineTerminal { .. })
+                            && (node.dependency_origins[*index] == DependencyOrigin::ExplicitNeeds
+                                || (source.is_none() && untyped.contains(index)))
+                    })
+                    .flat_map(|(_, dependency)| dependency.referenced_ids().iter().cloned())
+                    .collect();
+                (node.id.clone(), parents)
+            })
+            .collect()
+    };
     let mut finalized = BTreeSet::new();
     for (position, node) in nodes.iter().enumerate() {
         let barrier = matches!(node.payload, StepPayload::VaBarrier);
@@ -1259,14 +1322,21 @@ fn validate_expanded_semantics(
                 }
                 // Expanded snapshots keep dependency order: built-in waits, YAML needs,
                 // gateway control, then barriers generated for external commands.
+                let reachable = Dependency::gateway_branch_reachable(
+                    gate.targets(branch.opposite()), &explicit_needs, &controlled,
+                );
                 let expected = node.dependencies[..gateway_index].iter()
                     .skip(usize::from(kind == Some(StepKind::NotifySend)))
                     .filter(|dependency| matches!(dependency, Dependency::PipelineTerminal { .. }) ||
                         (kind == Some(StepKind::ReportPublish) && matches!(dependency, Dependency::AllSelectedTestsTerminal { .. })))
                     .flat_map(Dependency::referenced_ids)
-                    .filter(|id| gate.targets(branch.opposite()).contains(id))
+                    .filter(|id| reachable.contains(*id))
                     .cloned().collect::<BTreeSet<_>>();
-                if !via.iter().eq(expected.iter()) {
+                // Older snapshots record only direct inputs. Each recorded input
+                // must still prove a route, even when more routes can be inferred.
+                if via.windows(2).any(|pair| pair[0] >= pair[1])
+                    || via.iter().any(|id| !expected.contains(id))
+                {
                     return Err(invalid());
                 }
             }

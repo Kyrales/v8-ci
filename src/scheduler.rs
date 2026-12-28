@@ -16,6 +16,8 @@ use std::task::Poll;
 use tokio_util::sync::CancellationToken;
 
 mod gateway;
+
+pub(crate) const UNSAFE_RESOURCE_SKIP: &str = "consumer resources are not confirmed quiescent";
 mod graph;
 pub use graph::{GraphStage, GraphStepExecutor, GraphWorkerResult};
 

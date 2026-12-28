@@ -7,7 +7,10 @@ use crate::continuation::{
     GenerationLease, GenerationState, GenerationStore, HandoffArtifact, HandoffError,
     HandoffExporter, HandoffManifestV1, RunIdentity,
 };
-use crate::domain::{AppExitCode, Dependency, Plan, PlanNode, PlanPrefix, StepId, StepPayload, StepState};
+use crate::domain::{
+    AppExitCode, Dependency, GatewayBranch, GatewayDecision, Plan, PlanNode, PlanPrefix,
+    ReasonCode, StateReason, StepId, StepPayload, StepState,
+};
 use crate::executor::{DockerExecutionOptions, DockerExecutor, ExecutorLayout};
 use crate::integrations::allure::{
     AllurePublisher, RecoveryUpload, ReportProgress, git::BranchSource, recovery::AllureMutation,
@@ -17,6 +20,7 @@ use crate::integrations::{
 };
 use crate::run_store::{RECOVERY_HTML_PATH, RecoveryPublication, RunStore};
 use crate::{AppError, ManagedCiEnv, SystemProcessPort};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -115,14 +119,14 @@ pub(crate) fn validate_target(
     match node.payload().built_in_kind() {
         Some(StepKind::Cleanup) if output.is_none() => ensure_report_resolved(store, plan),
         Some(StepKind::ReportPublish) if output.is_some() => {
-            store.validate_gateway_decisions(plan).map_err(unavailable)?;
-            if !gateway_admits(store, node) {
+            let routes = RecoveryRoutes::from_journal(store, plan)?;
+            if !routes.admits(node) {
                 return Err(unavailable("partial report requires a selected gateway route"));
             }
             if prefix.nodes.iter().any(|entry| {
                 entry.id() != prefix.target
                     && !matches!(entry.payload(), StepPayload::VaBarrier)
-                    && !states.get(entry.id()).is_some_and(|state| {
+                    && !routes.states.get(entry.id()).is_some_and(|state| {
                         state.is_terminal()
                             || (*state == StepState::Pending
                                 && store
@@ -177,24 +181,113 @@ pub(crate) fn check_indexed_cleanup(store: &RunStore) -> Result<(), AppError> {
     Ok(())
 }
 
-fn gateway_admits(store: &RunStore, node: &PlanNode) -> bool {
+struct RecoveryRoutes {
+    states: BTreeMap<StepId, StepState>,
+    branches: BTreeMap<StepId, GatewayBranch>,
+}
+
+impl RecoveryRoutes {
+    fn from_journal(store: &RunStore, plan: &Plan) -> Result<Self, AppError> {
+        store.validate_gateway_decisions(plan).map_err(unavailable)?;
+        let mut states = store.state_snapshot();
+        let mut branches = store.completed_gateway_branches(plan, &states).map_err(unavailable)?;
+        // The scheduler can skip gateways while it is draining unsafe resources.
+        // Resolve routing from saved outcomes without reopening work or changing a handoff.
+        for node in plan.nodes() {
+            if matches!(node.payload(), StepPayload::Gateway(_)) && can_reconsider(states.get(node.id())) {
+                states.insert(node.id().clone(), StepState::Pending);
+            }
+        }
+        loop {
+            let mut advanced = false;
+            for node in plan.nodes() {
+                if states.get(node.id()) != Some(&StepState::Pending) {
+                    continue;
+                }
+                let state = if node.excluded_by_gateway(
+                    |id| states.get(id).is_some_and(StepState::is_terminal),
+                    |id| branches.get(id).copied(),
+                ) && store.latest_completed_attempt(node.id().as_str()).is_none()
+                {
+                    StepState::Skipped {
+                        reason: StateReason::new(ReasonCode::Gateway, "branch excluded during recovery"),
+                    }
+                } else if !admits_gateway_route(node, &branches)
+                    || node.dependencies().iter()
+                        .flat_map(Dependency::referenced_ids)
+                        .any(|id| !states.get(id).is_some_and(StepState::is_terminal))
+                {
+                    continue;
+                } else if let StepPayload::Gateway(gate) = node.payload() {
+                    if let Some(decision) = GatewayDecision::evaluate(gate, &states) {
+                        branches.insert(node.id().clone(), decision.branch);
+                        StepState::Succeeded
+                    } else {
+                        StepState::Cancelled {
+                            reason: StateReason::new(ReasonCode::Cancelled, "gateway input was cancelled"),
+                        }
+                    }
+                } else if store.graph_recovery().is_some()
+                    && store.latest_completed_attempt(node.id().as_str()).is_none()
+                {
+                    // This segment cannot execute new work. A pending stage with a closed
+                    // frontier and no attempt contributes a skipped input to recovery gates.
+                    StepState::Skipped {
+                        reason: StateReason::new(ReasonCode::Policy, "stage did not start before recovery"),
+                    }
+                } else {
+                    continue;
+                };
+                states.insert(node.id().clone(), state);
+                advanced = true;
+            }
+            if !advanced {
+                break;
+            }
+        }
+        Ok(Self { states, branches })
+    }
+
+    fn admits(&self, node: &PlanNode) -> bool {
+        admits_gateway_route(node, &self.branches)
+    }
+
+    fn excludes(&self, node: &PlanNode) -> bool {
+        node.excluded_by_gateway(
+            |id| self.states.get(id).is_some_and(StepState::is_terminal),
+            |id| self.branches.get(id).copied(),
+        )
+    }
+}
+
+fn admits_gateway_route(node: &PlanNode, branches: &BTreeMap<StepId, GatewayBranch>) -> bool {
     node.dependencies().iter().all(|dependency| match dependency {
-        Dependency::Gateway { controller, .. } => dependency.gateway_admits(store.gateway_branch(controller)),
+        Dependency::Gateway { controller, .. } => {
+            dependency.gateway_admits(branches.get(controller).copied())
+        }
         _ => true,
     })
 }
 
+fn can_reconsider(state: Option<&StepState>) -> bool {
+    matches!(state, Some(StepState::Pending | StepState::Ready))
+        || matches!(state, Some(StepState::Skipped { reason })
+            if reason.code == ReasonCode::Gateway || (reason.code == ReasonCode::Policy
+                && reason.message == crate::scheduler::UNSAFE_RESOURCE_SKIP))
+}
+
 fn ensure_report_resolved(store: &RunStore, plan: &Plan) -> Result<(), AppError> {
-    store.validate_gateway_decisions(plan).map_err(unavailable)?;
+    let routes = RecoveryRoutes::from_journal(store, plan)?;
     let states = store.state_snapshot();
     let has_report = plan
         .nodes()
         .iter()
         .any(|node| {
             node.payload().built_in_kind() == Some(StepKind::ReportPublish)
-                && !(matches!(states.get(node.id()), Some(StepState::Skipped { reason })
-                    if reason.code == crate::domain::ReasonCode::Gateway)
-                    && !gateway_admits(store, node))
+                && !(routes.excludes(node)
+                    && can_reconsider(states.get(node.id()))
+                    && store.latest_completed_attempt(node.id().as_str()).is_none()
+                    && store.graph_recovery().is_none_or(|recovery| recovery.report.is_none()))
         });
     if has_report
         && !store
@@ -777,8 +870,6 @@ fn report_fits_handoff(
 #[cfg(test)]
 #[test]
 fn cleanup_waits_until_a_conditional_report_is_actually_excluded() {
-    use crate::domain::{GatewayDecision, ReasonCode, StateReason};
-
     let raw = serde_yaml::from_str(
         r#"
 version: 2
@@ -815,14 +906,14 @@ pipelines:
                 store.transition(&id, state).unwrap();
             }
         }
-        assert!(ensure_report_resolved(&store, &plan).is_err());
+        assert_eq!(ensure_report_resolved(&store, &plan).is_ok(), excluded);
         let decision = GatewayDecision::evaluate(gate, &store.state_snapshot()).unwrap();
         store.transition(&gate_id, StepState::Ready).unwrap();
         store.begin_stage_log(&gate_id, plan.node(&gate_id).unwrap().ordinal().get()).unwrap();
         store.activate_stage_log(&gate_id).unwrap();
         store.prepare_gateway_terminal(&gate_id, decision).unwrap();
         store.transition(&gate_id, StepState::Succeeded).unwrap();
-        assert!(ensure_report_resolved(&store, &plan).is_err());
+        assert_eq!(ensure_report_resolved(&store, &plan).is_ok(), excluded);
         if excluded {
             store.transition(&report_id, StepState::Skipped {
                 reason: StateReason::new(ReasonCode::Gateway, "Исключён выход отчёта"),

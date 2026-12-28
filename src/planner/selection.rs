@@ -124,6 +124,7 @@ impl Planner {
             item.database_reference = entry.database_reference.clone();
             shape.push(item);
             nodes.push(PlanNode::new(entry.id.clone(), entry.ordinal, payload, dependencies)
+                .with_dependency_origins(entry.edges.iter().map(|edge| edge.origin).collect())
                 .with_group_metadata(entry.pipeline_ordinal, entry.va_group.clone())
                 .with_database_reference(entry.database_reference.clone()));
         }

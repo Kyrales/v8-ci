@@ -1720,12 +1720,12 @@ async fn continue_pipeline(
             }
         }
     } else {
-        steps::sonar::validate_continuation_checkout(&prefix, &store.state_snapshot())
-            .map_err(|error| AppError::Config(error.to_string()))?;
-        plan.validate_continuation_delta(
-            &prefix,
-            &continuation_completions(&plan, &store.state_snapshot()),
-        ).map_err(|error| AppError::Config(error.to_string()))?;
+        let states = store.state_snapshot();
+        let branches = store
+            .completed_gateway_branches(&plan, &states)
+            .map_err(cleanup_recovery::unavailable)?;
+        let delta = continuation_delta(&prefix, &states, &branches);
+        validate_continuation_inputs(&plan, &delta, &states)?;
     }
     // Reject a conflicting immutable image expectation before claiming the
     // generation, including export-only recovery. A rejected request must not
@@ -1928,19 +1928,6 @@ async fn continue_pipeline(
     let raw = snapshot
         .rehydrate(Box::new(ManagedCiEnv::new(context.clone())))
         .map_err(|error| AppError::Config(error.to_string()))?;
-    let segment_scope = prefix
-        .nodes
-        .iter()
-        .filter(|node| {
-            !states
-                .get(node.id())
-                .is_some_and(domain::StepState::is_terminal)
-        })
-        .filter_map(|node| match node.payload() {
-            domain::StepPayload::BuiltIn { kind, .. } => Some(*kind),
-            domain::StepPayload::Exec(_) | domain::StepPayload::VaBarrier | domain::StepPayload::Gateway(_) => None,
-        })
-        .collect::<Vec<_>>();
     let selection = Selection {
         profile: snapshot.selected_profile.clone(),
         pipeline: Some(snapshot.selected_pipeline.clone()),
@@ -1967,6 +1954,10 @@ async fn continue_pipeline(
     let cumulative = if graph_recovery {
         store.cumulative_outcome()
     } else {
+        let branches = store
+            .completed_gateway_branches(&plan, &states)
+            .map_err(cleanup_recovery::unavailable)?;
+        let segment_scope = continuation_config_scope(&continuation_delta(&prefix, &states, &branches));
         let mut config = config::resolve_config_for_segment(raw, selection, &segment_scope, policy)
             .map_err(config_error)?;
         let pinned_options = if matches!(&config.executor, config::ExecutorConfig::Docker(_)) {
@@ -2109,6 +2100,50 @@ fn adapt_segment_exit(
     } else {
         exit
     }
+}
+
+fn continuation_delta<'a>(
+    prefix: &domain::PlanPrefix<'a>,
+    states: &std::collections::BTreeMap<domain::StepId, domain::StepState>,
+    branches: &std::collections::BTreeMap<domain::StepId, domain::GatewayBranch>,
+) -> domain::PlanPrefix<'a> {
+    let mut excluded = std::collections::BTreeSet::new();
+    loop {
+        let before = excluded.len();
+        for &node in &prefix.nodes {
+            if matches!(states.get(node.id()), None | Some(domain::StepState::Pending))
+                && node.excluded_by_gateway(
+                    |id| excluded.contains(id) || states.get(id).is_some_and(domain::StepState::is_terminal),
+                    |id| branches.get(id).copied(),
+                )
+            {
+                excluded.insert(node.id().clone());
+            }
+        }
+        if excluded.len() == before {
+            break;
+        }
+    }
+    let nodes = prefix.nodes.iter().copied()
+        .filter(|node| !excluded.contains(node.id())
+            && !states.get(node.id()).is_some_and(domain::StepState::is_terminal))
+        .collect();
+    domain::PlanPrefix { target: prefix.target, nodes }
+}
+
+fn continuation_config_scope(delta: &domain::PlanPrefix<'_>) -> Vec<config::StepKind> {
+    delta.nodes.iter().filter_map(|node| node.payload().built_in_kind()).collect()
+}
+
+fn validate_continuation_inputs(
+    plan: &domain::Plan,
+    delta: &domain::PlanPrefix<'_>,
+    states: &std::collections::BTreeMap<domain::StepId, domain::StepState>,
+) -> Result<(), AppError> {
+    steps::sonar::validate_continuation_checkout(delta, states)
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    plan.validate_continuation_delta(delta, &continuation_completions(plan, states))
+        .map_err(|error| AppError::Config(error.to_string()))
 }
 
 fn continuation_completions(
@@ -3095,6 +3130,35 @@ fn write_summary(store: &RunStore, summary: &scheduler::RunSummary) -> std::io::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn continuation_scope_keeps_joined_and_undecided_gateway_targets() {
+        use super::config::StepKind;
+        use super::domain::{Dependency, GatewayBranch, PlanNode, PlanPrefix, StepId, StepOrdinal, StepPayload, StepState};
+        use std::collections::BTreeMap;
+
+        let gate = StepId::new("gate");
+        let target = |kind: StepKind, ordinal, via| {
+            PlanNode::new(
+                StepId::new(kind.identity()),
+                StepOrdinal::new(ordinal),
+                StepPayload::BuiltIn { kind, timeout: None, retry: 0 },
+                vec![Dependency::Gateway { controller: gate.clone(), branch: GatewayBranch::No, via }],
+            )
+        };
+        let sonar = target(StepKind::SonarScan, 0, vec![]);
+        let unit = target(StepKind::Yaxunit, 1, vec![StepId::new("opposite-check")]);
+        let prefix = PlanPrefix { target: unit.id(), nodes: vec![&sonar, &unit] };
+
+        let delta = super::continuation_delta(&prefix, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(super::continuation_config_scope(&delta), [StepKind::SonarScan, StepKind::Yaxunit]);
+
+        let states = BTreeMap::from([(gate.clone(), StepState::Succeeded)]);
+        let branches = BTreeMap::from([(gate, GatewayBranch::Yes)]);
+        let delta = super::continuation_delta(&prefix, &states, &branches);
+        assert_eq!(super::continuation_config_scope(&delta), [StepKind::Yaxunit]);
+        assert!(super::steps::sonar::validate_continuation_checkout(&delta, &states).is_ok());
+    }
+
     #[test]
     fn managed_segment_refuses_incomplete_or_duplicate_database_assignments() {
         for (names, expected) in [

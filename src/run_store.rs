@@ -60,6 +60,7 @@ pub(crate) struct ManagedInspection {
     pub plan: Plan,
     pub snapshot: CanonicalConfigSnapshot,
     pub states: BTreeMap<StepId, StepState>,
+    pub gateway_branches: BTreeMap<StepId, crate::domain::GatewayBranch>,
     pub artifacts: BTreeMap<String, ArtifactMetadata>,
     pub docker_identity: Option<crate::executor::DockerIdentity>,
 }
@@ -643,15 +644,18 @@ impl RunStore {
         ensure_preflight_lease_available(&root, &locator.run_id)?;
         let (_, plan, snapshot, record) =
             read_managed_contents(&dir, policy, locator, expected, context)?;
+        let states = record
+            .states
+            .iter()
+            .map(|(id, state)| (StepId::new(id), state.clone()))
+            .collect();
+        let gateway_branches = record.completed_gateway_branches(&plan, &states)?;
         Ok(ManagedInspection {
             root,
             plan,
             snapshot,
-            states: record
-                .states
-                .into_iter()
-                .map(|(id, state)| (StepId::new(id), state))
-                .collect(),
+            states,
+            gateway_branches,
             artifacts: record.artifacts,
             docker_identity: record.docker_identity,
         })

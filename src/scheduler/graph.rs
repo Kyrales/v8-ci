@@ -114,7 +114,7 @@ impl Scheduler<'_> {
                     StepExecutionOutcome::Skipped {
                         cause: StateReason::new(
                             ReasonCode::Policy,
-                            "consumer resources are not confirmed quiescent",
+                            UNSAFE_RESOURCE_SKIP,
                         ),
                     },
                     &mut statuses,

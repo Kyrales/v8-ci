@@ -909,13 +909,21 @@ pipelines:
 async fn gateway_builds_cf_only_on_yes_and_runs_allure_once_on_both_routes() {
     use v8_ci::domain::{ExecutablePlanSnapshot, GatewayBranch, StepState};
 
-    for (split_checks, failed_test, failed_build) in [
-        (false, false, false),
-        (false, true, false),
-        (false, false, true),
-        (true, false, false),
+    for (split_checks, failed_test, failed_build, second_build) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (true, false, false, false),
+        (false, false, false, true),
+        (false, true, false, true),
     ] {
         let routes = if split_checks { "then: [unit], else: [va]" } else { "then: [unit, va]" };
+        let cfe = if second_build {
+            "      - {id: extension, step: v8.make.cfe, needs: [build]}\n"
+        } else {
+            ""
+        };
+        let predecessor = if second_build { "extension" } else { "build" };
         let yaml = format!(r#"
 version: 2
 default_pipeline: ci
@@ -931,7 +939,7 @@ pipelines:
       - {{id: va-two, step: v8.test.va, block: va}}
       - {{id: gate, step: gateway, phase: result, needs: [unit, va], then: [build], else: [report]}}
       - {{id: build, step: v8.make.cf}}
-      - {{id: report, step: report.publish, needs: [build]}}
+{cfe}      - {{id: report, step: report.publish, needs: [{predecessor}]}}
       - {{id: cleanup, step: v8.cleanup}}
 "#);
         let raw = serde_yaml::from_str(&yaml).unwrap();
@@ -940,6 +948,18 @@ pipelines:
         let snapshot = ExecutablePlanSnapshot::from_plan(&plan);
         let plan = ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&snapshot).unwrap())
             .unwrap().into_plan().unwrap();
+        if second_build {
+            let selection = v8_ci::domain::StageSelection {
+                ids: plan.nodes().iter()
+                    .filter(|node| !matches!(node.payload(), v8_ci::domain::StepPayload::VaBarrier))
+                    .filter(|node| node.id().as_str() != "cleanup")
+                    .map(|node| node.id().clone()).collect(),
+            };
+            let selected = v8_ci::planner::Planner::select(&plan, &selection).unwrap();
+            let snapshot = ExecutablePlanSnapshot::from_plan(&selected);
+            ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&snapshot).unwrap())
+                .unwrap().into_plan().unwrap();
+        }
         let temp = tempfile::tempdir().unwrap();
         let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
         let mut checks = GatewayExecutors { outcomes: Default::default(), executed: Default::default() };
@@ -959,7 +979,47 @@ pipelines:
         let build_position = order.iter().position(|id| id.as_str() == "build");
         assert_eq!(build_position.is_some(), build_runs);
         if let Some(position) = build_position { assert!(position < report_position); }
+        let extension = order.iter().position(|id| id.as_str() == "extension");
+        assert_eq!(extension.is_some(), second_build && build_runs);
+        if let Some(position) = extension { assert!(position < report_position); }
     }
+}
+
+#[test]
+fn gateway_join_through_an_intermediate_gateway_survives_selection_snapshot() {
+    use v8_ci::domain::{Dependency, ExecutablePlanSnapshot, StageSelection, StepPayload};
+    use v8_ci::planner::Planner;
+
+    let raw = serde_yaml::from_str(r#"
+version: 2
+default_pipeline: ci
+infobase: {type: file}
+pipelines:
+  ci:
+    steps:
+      - {id: prep, step: v8.prepare}
+      - {id: unit, step: v8.test.yaxunit, needs: [prep]}
+      - {id: first, step: gateway, phase: result, needs: [unit], then: [build], else: [report]}
+      - {id: build, step: v8.make.cf}
+      - {id: second, step: gateway, phase: result, needs: [build], then: [notify]}
+      - {id: report, step: report.publish, needs: [second]}
+      - {id: notify, step: notify.send}
+      - {id: cleanup, step: v8.cleanup}
+"#).unwrap();
+    let config = v8_ci::config::resolve_config(raw, Selection::default(), &HostPolicy::deny_all()).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    let selection = StageSelection {
+        ids: plan.nodes().iter()
+            .filter(|node| !matches!(node.payload(), StepPayload::VaBarrier))
+            .filter(|node| node.id().as_str() != "cleanup")
+            .map(|node| node.id().clone()).collect(),
+    };
+    let plan = Planner::select(&plan, &selection).unwrap();
+    let snapshot = ExecutablePlanSnapshot::from_plan(&plan);
+    let restored = ExecutablePlanSnapshot::decode_strict(&serde_json::to_vec(&snapshot).unwrap())
+        .unwrap().into_plan().unwrap();
+    assert!(restored.node(&StepId::new("report")).unwrap().dependencies().iter().any(|dependency|
+        matches!(dependency, Dependency::Gateway { via, .. } if via == &[StepId::new("second")])));
 }
 
 #[tokio::test]
