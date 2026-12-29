@@ -9,6 +9,38 @@ namespace V8Ci.Gui.Tests;
 public sealed class UninstallDockerTests
 {
     [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task DockerInventoryReadsStoppedContainersWithoutExposingEnvironment()
+    {
+        var source = DockerRecipeTemplate.Render("project-files-images.py", new Dictionary<string, string>(), false);
+        var harness = "script = " + JsonSerializer.Serialize(source) + "\n" + """
+import base64, contextlib, io, json, subprocess, sys, types
+cid = 'a' * 64
+def run(args, **kw):
+ if args[1]=='info': output='engine'
+ elif args[1:3]==['container','ls']:
+  assert '--all' in args
+  output=cid
+ elif args[1:3]==['container','inspect']:
+  output=json.dumps([dict(Id=cid, Image='sha256:image-a', State=dict(Running=False),
+      Config=dict(Env=['SECRET=private']), Mounts=[dict(Type='volume',Name='data'),dict(Type='bind',Source='/srv/external')],
+      NetworkSettings=dict(Networks=dict(service=dict(NetworkID='network-a'))))])
+ else: raise AssertionError(args)
+ return types.SimpleNamespace(returncode=0,stdout=output,stderr='')
+subprocess.run=run
+sys.argv=['probe',base64.b64encode(json.dumps(dict(Mode='containers',EngineId='engine')).encode()).decode()]
+output=io.StringIO()
+with contextlib.redirect_stdout(output): exec(script,{'__name__':'__main__'})
+assert 'SECRET' not in output.getvalue() and 'private' not in output.getvalue()
+report=json.loads(output.getvalue())
+assert not report['Partial']
+assert report['Containers']==[dict(Id=cid,ImageId='sha256:image-a',Running=False,Volumes=['data'],
+ BindSources=['/srv/external'],Networks=['network-a'],Evidence=None)]
+""";
+        await RunHarnessAsync(harness);
+    }
+
+    [Fact]
     public void StoppedForeignContainerProtectsMountsAndImages()
     {
         var image = new Resource("image", "sha256:image-a", "v8-ci image metadata", [], null);
@@ -42,6 +74,11 @@ assert result.returncode == 0, result.stderr
 data = json.loads(result.stdout)
 assert data['Local'] is False and data['EngineId'] == '' and data['Errors'], data
 """;
+        await RunHarnessAsync(harness);
+    }
+
+    private static async Task RunHarnessAsync(string harness)
+    {
         using var process = Process.Start(new ProcessStartInfo("wsl.exe", "-d Ubuntu --exec python3 -")
         {
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,

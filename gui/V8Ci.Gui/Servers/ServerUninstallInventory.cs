@@ -12,6 +12,42 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
     private const string StorageRoot = "/srv/v8-ci";
 
+    internal async Task<Inventory> ReadAsync(CancellationToken ct)
+    {
+        var storage = await ReadStorageAsync(ct).ConfigureAwait(false);
+        var script = DockerRecipeTemplate.Render("project-files-images.py", new Dictionary<string, string>(), false);
+        try
+        {
+            var images = await ProbeAsync<DockerReport>(new
+            {
+                Mode = "list", RequireLocal = true, Config = profile.DockerConfigPath
+            }, script, ct).ConfigureAwait(false);
+            if (!images.Local || string.IsNullOrWhiteSpace(images.EngineId))
+                return storage with { Errors = [.. storage.Errors, .. images.Errors ?? []] };
+            if (images.Ids is null || images.SharedIds is null || images.Partial)
+                throw new InvalidDataException("Список образов неполный.");
+            var containers = await ProbeAsync<DockerReport>(new
+            {
+                Mode = "containers", RequireLocal = true, Config = profile.DockerConfigPath, images.EngineId
+            }, script, ct).ConfigureAwait(false);
+            if (containers.Containers is null || containers.Partial || !containers.Local
+                || !string.Equals(images.EngineId, containers.EngineId, StringComparison.Ordinal))
+                throw new InvalidDataException("Список контейнеров неполный.");
+            var items = images.Ids.Select(id => new Resource("image", id, "", [],
+                "Принадлежность образа требует дополнительной проверки."));
+            return storage with
+            {
+                EngineId = images.EngineId, Local = true,
+                Items = ServerUninstallDocker.Merge([.. storage.Items, .. items], containers.Containers),
+                Errors = [.. storage.Errors, .. images.Errors ?? [], .. containers.Errors ?? []]
+            };
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or TimeoutException or JsonException)
+        {
+            return storage with { Errors = [.. storage.Errors, "Не удалось полностью обследовать Docker."] };
+        }
+    }
+
     internal async Task<Inventory> ReadStorageAsync(CancellationToken ct)
     {
         var roots = new SortedSet<string>(StringComparer.Ordinal) { StorageRoot };
@@ -105,4 +141,6 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
 
     private sealed record TimerReport(Timer[]? Timers, string[]? Errors);
     private sealed record Timer(string Unit, string Service, string? ScriptPath);
+    private sealed record DockerReport(string EngineId, bool Local, string[]? Ids, string[]? SharedIds,
+        ServerUninstallDocker.Container[]? Containers, bool Partial, string[]? Errors);
 }

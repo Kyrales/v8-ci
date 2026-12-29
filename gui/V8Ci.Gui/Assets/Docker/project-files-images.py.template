@@ -40,7 +40,23 @@ if p.get('RequireLocal'):
   reject('Не удалось проверить локальное подключение к Docker.')
 engine=query(['info','--format','{{.ID}}'])
 if not engine: raise ValueError('Unknown Docker Engine')
-if p['Mode']=='list':
+if p['Mode']=='containers':
+ if engine!=p['EngineId']: raise ValueError('Docker Engine changed')
+ rows=[];partial=False
+ for container in sorted(set(query(['container','ls','--all','--quiet','--no-trunc']).splitlines())):
+  if not re.fullmatch(r'[a-f0-9]{64}',container): raise ValueError('Invalid container identity')
+  try:
+   row=json.loads(query(['container','inspect','--',container]))[0]
+   if row['Id']!=container or not isinstance(row['State']['Running'],bool): raise ValueError('Container changed')
+   mounts=row['Mounts']
+   networks=row['NetworkSettings']['Networks'] or {}
+   rows.append(dict(Id=container,ImageId=row['Image'],Running=row['State']['Running'],
+    Volumes=[mount['Name'] for mount in mounts if mount['Type']=='volume'],
+    BindSources=[mount['Source'] for mount in mounts if mount['Type']=='bind'],
+    Networks=[value['NetworkID'] for value in networks.values()],Evidence=None))
+  except (ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError): partial=True
+ print(json.dumps(dict(EngineId=engine,Local=local,Containers=rows,Partial=partial)))
+elif p['Mode']=='list':
  sizes={}
  for line in query(['image','ls','--no-trunc','--format','{{.ID}}\t{{.Size}}']).splitlines():
   parts=line.split('\t',1)

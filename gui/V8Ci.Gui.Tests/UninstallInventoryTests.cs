@@ -8,6 +8,28 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class UninstallInventoryTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DockerInventoryRejectsChangedEngine(bool changed)
+    {
+        var ssh = new InventorySsh(changed);
+        var profile = new ServerProfile { HostKeyFingerprint = "pinned-host" };
+        var scan = await new ServerUninstallInventory(profile, ssh).ReadAsync(CancellationToken.None);
+        var plan = ServerUninstallPlan.Build(scan);
+        if (changed)
+        {
+            Assert.NotEmpty(plan.Blockers);
+            Assert.Empty(plan.Remove);
+        }
+        else
+        {
+            Assert.Empty(plan.Blockers);
+            Assert.Equal("docker-engine", scan.EngineId);
+            Assert.Contains(plan.Keep, item => item.Id == "foreign-container");
+        }
+    }
+
     [Fact]
     public async Task KnownRootsOnlyAndIncompleteTimerResponse()
     {
@@ -26,7 +48,7 @@ public sealed class UninstallInventoryTests
         Assert.All(ssh.Commands, command => Assert.Contains("python3 -", command));
     }
 
-    private sealed class InventorySsh : IServerSsh
+    private sealed class InventorySsh(bool? changedEngine = null) : IServerSsh
     {
         public List<string> Commands { get; } = [];
 
@@ -38,11 +60,20 @@ public sealed class UninstallInventoryTests
             using (payload)
             {
                 if (!payload.RootElement.TryGetProperty("Mode", out var mode))
-                    return Task.FromResult(new ServerCommandResult(0, """{"Timers":null,"Errors":[]}""", ""));
+                    return Task.FromResult(new ServerCommandResult(0, changedEngine is null
+                        ? """{"Timers":null,"Errors":[]}"""
+                        : """{"Timers":[],"Errors":[]}""", ""));
                 var output = mode.GetString() switch
                 {
                     "policy" => JsonSerializer.Serialize("continuation:\n  managed_state_roots:\n    primary: /data/projects"),
                     "discover" => """{"Nodes":[],"NextOffset":null,"Errors":[]}""",
+                    "list" => """{"Local":true,"EngineId":"docker-engine","Ids":["image"],"SharedIds":[]}""",
+                    "containers" => JsonSerializer.Serialize(new
+                    {
+                        Local = true,
+                        EngineId = changedEngine == true ? "changed-engine" : "docker-engine",
+                        Containers = new[] { new ServerUninstallDocker.Container("foreign-container", "image", false, [], [], [], null) }
+                    }),
                     _ => throw new InvalidOperationException("Unexpected inventory command")
                 };
                 return Task.FromResult(new ServerCommandResult(0, output, ""));
