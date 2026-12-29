@@ -804,6 +804,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         .with_timeout(timeout)
         .with_log(log.clone())
         .with_consumer_stage(StepId::new(&log.stage_id))
+        .with_telegram_diagnostics(self.config.telegram.is_some())
         .execute_with_store_access(
             store,
             TestRequest {

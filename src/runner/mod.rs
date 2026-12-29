@@ -1064,7 +1064,7 @@ struct RunnerIdentityDiagnostic {
     version: String,
 }
 
-fn validate_external_log_chain(root: &Path, relative: &Path) -> std::io::Result<()> {
+pub(crate) fn validate_external_log_chain(root: &Path, relative: &Path) -> std::io::Result<()> {
     if relative.is_absolute()
         || relative
             .components()
@@ -1127,7 +1127,7 @@ fn read_confined_junit(root: &Path, relative: &Path) -> std::io::Result<Vec<u8>>
     Err(invalid())
 }
 
-fn open_external_log_nofollow(dir: &Dir, path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn open_external_log_nofollow(dir: &Dir, path: &Path) -> std::io::Result<fs::File> {
     let mut options = CapOpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     let file = dir.open_with(path, &options)?.into_std();
@@ -1161,12 +1161,12 @@ fn external_file_has_multiple_links(file: &fs::File) -> std::io::Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn external_windows_reparse(_metadata: &fs::Metadata) -> bool {
+pub(crate) fn external_windows_reparse(_metadata: &fs::Metadata) -> bool {
     false
 }
 
 #[cfg(windows)]
-fn external_windows_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn external_windows_reparse(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0

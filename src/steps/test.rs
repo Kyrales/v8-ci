@@ -88,6 +88,7 @@ pub struct TestStepExecutor<'provider, 'executor, 'context> {
     timeout: Duration,
     log: Option<crate::process::ProcessLogContext>,
     consumer_stage: Option<crate::domain::StepId>,
+    telegram_diagnostics: bool,
 }
 
 impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'context> {
@@ -103,6 +104,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             timeout: Duration::from_secs(300),
             log: None,
             consumer_stage: None,
+            telegram_diagnostics: false,
         }
     }
 
@@ -118,6 +120,11 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
 
     pub(crate) fn with_consumer_stage(mut self, stage: crate::domain::StepId) -> Self {
         self.consumer_stage = Some(stage);
+        self
+    }
+
+    pub(crate) fn with_telegram_diagnostics(mut self, enabled: bool) -> Self {
+        self.telegram_diagnostics = enabled;
         self
     }
 
@@ -278,6 +285,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 format!("failed to create JUnit staging directory: {error}"),
             );
         }
+        let va_outputs = config.va_outputs;
         let (runner_outcome, summary, confirmed_empty_selection, resources_quiescent) = {
             let mut runner = RunnerClient::with_store_access(
                 self.executor,
@@ -315,6 +323,21 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 runner.resources_quiescent(),
             )
         };
+        if request.step == TestStep::Vanessa
+            && self.telegram_diagnostics
+            && resources_quiescent
+            && let Err(error) = crate::va_diagnostics::stage_attempt(
+                store.root(),
+                &attempt_root.join("private"),
+                self.consumer_stage.as_ref().map_or(request.id, |stage| stage.as_str()),
+                request.attempt,
+                va_outputs,
+                &self.redactions,
+            )
+            && let Some(log) = &self.log
+        {
+            let _ = log.stage.message("ДИАГНОСТИКА", self.redactions.redact(&error.to_string())).await;
+        }
         let confirmed_va_failure = request.step == TestStep::Vanessa
             && matches!(&runner_outcome, Ok(CommandOutcome::InfraFailed))
             && allure_has_confirmed_failure(&attempt_root);
