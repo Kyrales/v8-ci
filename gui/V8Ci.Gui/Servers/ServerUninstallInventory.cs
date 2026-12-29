@@ -116,7 +116,7 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
             foreach (var timer in report.Timers)
             {
                 var dependencies = new[] { timer.Service, timer.ScriptPath }.OfType<string>().ToArray();
-                items.Add(new("timer", timer.Unit, "", dependencies,
+                items.Add(new("timer", timer.Unit, timer.Evidence ?? "", dependencies,
                     "Расположение и принадлежность службы требуют дополнительной проверки."));
             }
         }
@@ -140,7 +140,7 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
     }
 
     private sealed record TimerReport(Timer[]? Timers, string[]? Errors);
-    private sealed record Timer(string Unit, string Service, string? ScriptPath);
+    private sealed record Timer(string Unit, string Service, string? ScriptPath, string? Evidence);
     private sealed record DockerReport(string EngineId, bool Local, string[]? Ids, string[]? SharedIds,
         ServerUninstallDocker.Container[]? Containers, bool Partial, string[]? Errors);
 }

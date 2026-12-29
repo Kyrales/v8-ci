@@ -1,4 +1,4 @@
-import base64,json,os,pathlib,re,shlex,stat,subprocess,sys
+import base64,hashlib,json,os,pathlib,re,shlex,stat,subprocess,sys
 p=json.loads(base64.b64decode(sys.argv[1]))
 def run(*args):
  return subprocess.run(args,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=4)
@@ -39,9 +39,11 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
   if not active and not strict: continue
   for service in checked('systemctl','show',name,'--property=Triggers','--value').split():
    if not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.service',service): continue
-   commands=directives(checked('systemctl','cat',service,'--no-pager'),'ExecStart')
+   service_content=checked('systemctl','cat',service,'--no-pager')
+   commands=directives(service_content,'ExecStart')
    if not commands: continue
    if len(commands)>1 and directives(checked('systemctl','cat',service,'--no-pager'),'Type')!=['oneshot']: continue
+   matching=[]
    for command in commands:
     args=shlex.split(command);args=[item.replace('$$','$') for item in args]
     args=[part for item in args for part in (item.split('=',1) if item.startswith('--') and '=' in item else [item])]
@@ -65,10 +67,18 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
      script_path=args[1]
     else: continue
     if not retention or not re.fullmatch(r'[1-9][0-9]*(?:h|d| дн\.)',retention): continue
-    calendar='; '.join(directives(checked('systemctl','cat',name,'--no-pager'),'OnCalendar'))
+    timer_content=checked('systemctl','cat',name,'--no-pager')
+    calendar='; '.join(directives(timer_content,'OnCalendar'))
     next_run=checked('systemctl','show',name,'--property=NextElapseUSecRealtime','--value')
     if not strict and not re.search(r'\d{4}-\d{2}-\d{2}',next_run): continue
-    result.append(dict(Unit=name,Service=service,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone,ScriptPath=script_path))
+    row=dict(Unit=name,Service=service,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone,ScriptPath=script_path)
+    if strict:
+     row['Evidence']=hashlib.sha256((timer_content+'\0'+service_content).encode()).hexdigest()
+    matching.append(row)
+   if strict and matching and len(matching)!=len(commands):
+    errors.append('Задание содержит команды вне подтверждённой установки v8-ci: '+name)
+   else:
+    result.extend(matching)
  except (OSError,ValueError,IndexError,subprocess.SubprocessError):
   if strict: errors.append('Не удалось проверить задание '+name)
 print(json.dumps(dict(Timers=result,Errors=errors) if strict else result,ensure_ascii=False))

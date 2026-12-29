@@ -639,6 +639,13 @@ with tempfile.TemporaryDirectory() as temp:
  assert not report['Errors'],report
  assert len(report['Timers'])==2,report
  assert all(not row['Active'] and row['Service']=='v8-ci-clean.service' for row in report['Timers'])
+ assert len({row['Evidence'] for row in report['Timers']})==1
+ assert len(report['Timers'][0]['Evidence'])==64
+ service+='ExecStart=/usr/bin/true\n'
+ output=io.StringIO()
+ with contextlib.redirect_stdout(output):exec(source,{'__name__':'__main__'})
+ report=json.loads(output.getvalue())
+ assert report['Errors'] and not report['Timers'],report
  print('multi-root timer inspected without running cleanup')
 """;
         using var process=Process.Start(new ProcessStartInfo("wsl.exe","-d Ubuntu --exec python3 -")
