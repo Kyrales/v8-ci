@@ -256,6 +256,7 @@ impl RunStore {
                 self.record.cleanup = Some(CleanupOutcome::from_entries(Vec::new(), false));
             }
         }
+        crate::va_diagnostics::clear(self.root());
         self.record.terminal_exit = Some(exit);
         self.record.duration_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

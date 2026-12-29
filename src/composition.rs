@@ -804,6 +804,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         .with_timeout(timeout)
         .with_log(log.clone())
         .with_consumer_stage(StepId::new(&log.stage_id))
+        .with_telegram_diagnostics(self.config.telegram.as_ref().is_some_and(|config| {
+            config.publish_mode != crate::config::PublishMode::Disabled
+        }))
         .execute_with_store_access(
             store,
             TestRequest {
@@ -1766,6 +1769,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
         let Some(config) = &self.config.telegram else {
+            crate::va_diagnostics::clear(store.root());
             return persist_disabled_publication(
                 store,
                 "notify.send",
@@ -1779,7 +1783,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             config.token.expose_secret().to_owned(),
             self.config.redactions.clone(),
             config.request_timeout,
-            45 * 1024 * 1024,
+            crate::va_diagnostics::ZIP_LIMIT as usize,
         ) {
             Ok(notifier) => notifier,
             Err(error) => {
@@ -1792,13 +1796,6 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             Ok(path) => path,
             Err(error) => return infra(&self.config.redactions, "notification.report", error),
         };
-        let notification_root = store
-            .root()
-            .join("staging/notifications")
-            .join(uuid::Uuid::new_v4().to_string());
-        if let Err(error) = std::fs::create_dir_all(&notification_root) {
-            return infra(&self.config.redactions, "notification.archive", error);
-        }
         let steps = match store.notification_steps() {
             Ok(steps) => steps,
             Err(error) => return infra(&self.config.redactions, "notify.steps", error),
@@ -1827,46 +1824,30 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 .collect(),
             cf: self.cf_artifact.clone(),
         };
-        let logs = match store.completed_stage_logs_before(stage_id) {
-            Ok(logs) => logs,
-            Err(error) => return infra(&self.config.redactions, "notification.logs", error),
-        };
-        let source_root = notification_root.join("logs");
-        if let Err(error) = std::fs::create_dir(&source_root) {
-            return infra(&self.config.redactions, "notification.snapshot", error);
-        }
-        let mut sources = Vec::with_capacity(logs.len());
-        for metadata in logs {
-            let step = StepId::new(metadata.step_id);
-            let mut input = match store.open_stage_log_read(&step) {
-                Ok(file) => file,
-                Err(error) => {
-                    return infra(&self.config.redactions, "notification.snapshot", error);
-                }
-            };
-            let destination = source_root.join(metadata.relative_path);
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            let mut output = match options.open(&destination) {
-                Ok(file) => file,
-                Err(error) => {
-                    return infra(&self.config.redactions, "notification.snapshot", error);
-                }
-            };
-            if let Err(error) =
-                std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
+        let bundle_result = (|| {
+            let parent = store.root().join("staging/notifications");
+            if config.publish_mode == crate::config::PublishMode::Live
+                && let Some((id, manifest)) = store.notification_bundle()
             {
-                return infra(&self.config.redactions, "notification.snapshot", error);
+                return reopen_notification_bundle(&parent, id, manifest, report_html.as_deref());
             }
-            sources.push(destination);
-        }
-        let diagnostics_archives = match crate::diagnostics::build_diagnostics_archives(
-            &notification_root,
-            &sources,
-            45 * 1024 * 1024,
-        ) {
-            Ok(archives) => archives,
-            Err(error) => return infra(&self.config.redactions, "notification.archive", error),
+            let id = uuid::Uuid::new_v4();
+            std::fs::create_dir_all(&parent)?;
+            let pending = tempfile::tempdir_in(&parent)?;
+            let parts = self.build_notification_bundle(store, stage_id, pending.path())?;
+            let destination = parent.join(id.to_string());
+            std::fs::rename(pending.path(), &destination)?;
+            let parts = parts.into_iter().map(|path| {
+                destination.join(path.file_name().expect("diagnostics filename"))
+            }).collect();
+            Ok((id, parts))
+        })();
+        let (bundle_id, diagnostics_archives) = match bundle_result {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                crate::va_diagnostics::clear(store.root());
+                return infra(&self.config.redactions, "notification.archive", error);
+            }
         };
         let mut manifest_paths = report_html.iter().cloned().collect::<Vec<_>>();
         manifest_paths.extend(diagnostics_archives.iter().cloned());
@@ -1880,30 +1861,17 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         };
         let rendered_notification = crate::integrations::telegram::render_notification(&state);
         let stable_summary = if config.publish_mode == crate::config::PublishMode::Live {
-            let operation_id = store
-                .root()
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("run")
-                .to_owned();
+            let operation_id = store.root().file_name().and_then(|name| name.to_str()).unwrap_or("run").to_owned();
             let request_sha256 = format!(
                 "{:x}",
-                Sha256::digest(
-                    serde_json::to_vec(&serde_json::json!({
-                        "message": &rendered_notification,
-                        "attachments": &manifest,
-                    }))
-                    .unwrap_or_default()
-                )
+                Sha256::digest(serde_json::to_vec(&serde_json::json!({
+                    "message": &rendered_notification,
+                    "attachments": &manifest,
+                })).unwrap_or_default())
             );
-            let stable = match store.prepare_notification_delivery(
-                ExternalPublicationIntent {
-                    provider: "telegram".into(),
-                    operation_id,
-                    request_sha256,
-                },
-                rendered_notification,
-                manifest,
+            let stable = match store.prepare_notification_bundle(
+                ExternalPublicationIntent { provider: "telegram".into(), operation_id, request_sha256 },
+                rendered_notification, manifest, Some(bundle_id), Some(stage_id),
             ) {
                 Ok(stable) => stable,
                 Err(error) => return infra(&self.config.redactions, "notify.intent", error),
@@ -1911,15 +1879,55 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             if let (_, Some(index)) = store.notification_delivery_checkpoint() {
                 return StepExecutionOutcome::infra(
                     "notification.ambiguous",
-                    format!(
-                        "Telegram batch {index} may already have been delivered; automatic resend stopped"
-                    ),
+                    format!("Telegram batch {index} may already have been delivered; automatic resend stopped"),
                 );
             }
             stable
         } else {
             rendered_notification
         };
+        crate::va_diagnostics::clear(store.root());
+        self.deliver_notification(store, notifier, config, stable_summary, report_html, diagnostics_archives, cancellation).await
+    }
+
+    fn build_notification_bundle(
+        &self,
+        store: &RunStore,
+        stage_id: &StepId,
+        notification_root: &Path,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        let logs = store.completed_stage_logs_before(stage_id).map_err(std::io::Error::other)?;
+        let source_root = notification_root.join("logs");
+        std::fs::create_dir(&source_root)?;
+        let mut sources = Vec::with_capacity(logs.len());
+        for metadata in logs {
+            let step = StepId::new(metadata.step_id);
+            let mut input = store.open_stage_log_read(&step).map_err(std::io::Error::other)?;
+            let destination = source_root.join(metadata.relative_path);
+            let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&destination)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+            sources.push(destination);
+        }
+        let reports = crate::va_diagnostics::reports(store, &self.config.redactions);
+        let parts = crate::diagnostics::build_va_archives(
+            notification_root, &sources, &reports, crate::va_diagnostics::ZIP_LIMIT,
+        ).map_err(std::io::Error::other)?;
+        std::fs::remove_dir_all(source_root)?;
+        Ok(parts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_notification(
+        &self,
+        store: &mut RunStore,
+        notifier: TelegramNotifier,
+        config: &crate::config::TelegramConfig,
+        stable_summary: String,
+        report_html: Option<PathBuf>,
+        diagnostics_archives: Vec<PathBuf>,
+        cancellation: CancellationToken,
+    ) -> StepExecutionOutcome {
         let operation_started = std::time::Instant::now();
         if let Some(log) = self.active_stage_log() {
             let _ = log.message("ОПЕРАЦИЯ", "Отправка Telegram начата").await;
@@ -2017,7 +2025,9 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                 execution.publication.as_ref(),
                 Some(crate::steps::publish::PublishOutcome::Notify(outcome))
                     if notification_intent_completed(outcome)
+                        && !matches!(outcome, NotificationOutcome::Sent)
             )
+            && store.notification_bundle().is_none_or(|(bundle, _)| bundle.is_none())
             && let Err(error) = store.clear_notification_intent()
         {
             return infra(&self.config.redactions, "notify.intent", error);
@@ -2086,6 +2096,52 @@ fn server_cf_staging_path(store: &RunStore) -> PathBuf {
                 .join(uuid::Uuid::new_v4().to_string())
                 .join("release.cf")
         })
+}
+
+fn reopen_notification_bundle(
+    parent: &Path,
+    bundle: Option<uuid::Uuid>,
+    manifest: &[String],
+    report: Option<&Path>,
+) -> std::io::Result<(uuid::Uuid, Vec<PathBuf>)> {
+    let invalid = || std::io::Error::other("stored Telegram attachments are missing or changed");
+    let names = match report {
+        Some(path) if manifest.first() == Some(&notification_manifest_entry(path)?) => &manifest[1..],
+        Some(_) => return Err(invalid()),
+        None => manifest,
+    };
+    let find_parts = |id: uuid::Uuid| -> Option<Vec<PathBuf>> {
+        let directory = parent.join(id.to_string());
+        let mut parts = Vec::new();
+        for expected in names {
+            let (name, _) = expected.split_once(':')?;
+            if name != "diagnostics.zip"
+                && !name.strip_prefix("diagnostics.part-")
+                    .and_then(|suffix| suffix.strip_suffix(".zip"))
+                    .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
+            let path = directory.join(name);
+            crate::runner::validate_external_log_chain(parent, Path::new(&id.to_string()).join(name).as_path()).ok()?;
+            if notification_manifest_entry(&path).ok().as_ref() != Some(expected) {
+                return None;
+            }
+            parts.push(path);
+        }
+        Some(parts)
+    };
+    if let Some(id) = bundle {
+        return find_parts(id).map(|paths| (id, paths)).ok_or_else(invalid);
+    }
+    if names.is_empty() {
+        return Ok((uuid::Uuid::nil(), Vec::new()));
+    }
+    let mut ids: Vec<_> = std::fs::read_dir(parent)?.flatten()
+        .filter_map(|entry| uuid::Uuid::parse_str(entry.file_name().to_str()?).ok())
+        .collect();
+    ids.sort_unstable();
+    ids.into_iter().find_map(|id| find_parts(id).map(|paths| (id, paths))).ok_or_else(invalid)
 }
 
 fn notification_manifest_entry(path: &Path) -> Result<String, std::io::Error> {
@@ -5368,10 +5424,42 @@ mod va_block_tests {
                 let output = private.join("build/out/allure/bdd");
                 fs::create_dir_all(&output).unwrap();
                 fs::write(output.join("shared-result.json"), b"{}").unwrap();
-                if self.mode == 12 {
+                if matches!(self.mode, 12 | 14) {
                     let errors = private.join("build/out/errors");
                     fs::create_dir_all(&errors).unwrap();
                     fs::write(errors.join("same-error.txt"), b"diagnostic").unwrap();
+                }
+                if self.mode == 14 {
+                    let screenshots = private.join("build/out/screenshots");
+                    fs::create_dir_all(&screenshots).unwrap();
+                    fs::write(screenshots.join("same.png"), b"\x89PNG\r\n\x1a\nimage").unwrap();
+                    fs::write(screenshots.join("second.png"), b"\x89PNG\r\n\x1a\nsecond").unwrap();
+                    fs::write(screenshots.join("unrelated.png"), b"\x89PNG\r\n\x1a\nunrelated").unwrap();
+                    let large = screenshots.join("large.png");
+                    fs::write(&large, b"\x89PNG\r\n\x1a\n").unwrap();
+                    fs::OpenOptions::new().write(true).open(large).unwrap()
+                        .set_len(crate::va_diagnostics::ZIP_LIMIT + 1).unwrap();
+                    let error = serde_json::json!({
+                        "ИмяСценария": "Проведение заявки",
+                        "ИмяШага": "Когда я провожу заявку",
+                        "НомерСтрокиВФиче": 212,
+                        "ТекстОшибки": "Форма недоступна",
+                        "ОписаниеОшибкиПодробно": "Стек исключения",
+                        "МассивСкриншотов": [
+                            {"ИмяФайла": "/v8-ci-run/private/screenshots/same.png"},
+                            {"ИмяФайла": "/v8-ci-run/private/screenshots/second.png"},
+                            {"ИмяФайла": "/v8-ci-run/private/screenshots/large.png"}
+                        ]
+                    });
+                    fs::write(private.join("build/out/errors/Error_1.json"), error.to_string()).unwrap();
+                    let runner_output = private.join("runner-work/temp/all/runs/01");
+                    fs::create_dir_all(&runner_output).unwrap();
+                    fs::write(runner_output.join("runner.log"), concat!(
+                        "Фича: /workspace/features/Создание заявки.feature\n",
+                        "ИмяСценария: Проведение заявки\n",
+                        "НомерСтрокиФичи: 212\n",
+                        "ПолныйПутьКФиче: /workspace/features/Создание заявки.feature\n",
+                    )).unwrap();
                 }
                 let initial = config_path.to_string_lossy().contains("attempt-1");
                 if initial && self.mode != 7 {
@@ -5450,6 +5538,10 @@ mod va_block_tests {
         run_workers(12).await;
     }
     #[tokio::test]
+    async fn production_va_screenshots_reach_notification_zip_from_two_groups() {
+        run_workers(14).await;
+    }
+    #[tokio::test]
     async fn production_va_workers_overlap_and_merge_isolated_artifacts() {
         run_workers(0).await;
     }
@@ -5500,13 +5592,19 @@ mod va_block_tests {
         fs::create_dir_all(&project).unwrap();
         let primary = project.join("v8project.yaml");
         fs::write(&primary, "basePath: .\nworkPath: build\ninfobase: {connection: old}\ntests:\n  va:\n    params_path: VAParams.json\n").unwrap();
-        fs::write(project.join("VAParams.json"), "{}").unwrap();
+        let parameters = if mode == 14 {
+            r#"{"КаталогВыгрузкиСкриншотов":"./screenshots","ИмяКаталогаЛогОшибок":"./errors"}"#
+        } else {
+            "{}"
+        };
+        fs::write(project.join("VAParams.json"), parameters).unwrap();
         let seed = project.join("seed.1CD");
         std::fs::write(&seed, b"seed").unwrap();
         let yaml = format!(
             "version: 1\ninfobase: {{ type: file, seed: '{}' }}\npipelines:\n  ci:\n    - v8.prepare\n    - {{ step: v8.test.va, tag: first }}\n    - {{ step: v8.test.va, tag: second }}\n    - report.publish\n",
             seed.display()
         );
+        let yaml = if mode == 14 { format!("{yaml}    - notify.send\n") } else { yaml };
         let mut config = crate::config::resolve_config(
             serde_yaml::from_str(&yaml).unwrap(),
             crate::config::Selection::default(),
@@ -5514,6 +5612,15 @@ mod va_block_tests {
         )
         .unwrap();
         config.project = primary;
+        if mode == 14 {
+            config.telegram = Some(crate::config::TelegramConfig {
+                api_url: "http://127.0.0.1:1".parse().unwrap(),
+                chat_id: "1".into(),
+                token: crate::config::SecretString::new("test-token"),
+                request_timeout: Duration::from_secs(2),
+                publish_mode: crate::config::PublishMode::DryRun,
+            });
+        }
         if mode != 7 {
             config.executor = ExecutorConfig::Docker(crate::config::DockerExecutorConfig {
                 image: "worker-test-image".to_owned(),
@@ -5715,7 +5822,7 @@ mod va_block_tests {
             assert_eq!(port.cleaned.load(std::sync::atomic::Ordering::SeqCst), 2);
         } else {
             assert_eq!(*second, StepExecutionOutcome::Succeeded);
-            if matches!(mode, 0 | 4 | 5 | 7 | 12) {
+            if matches!(mode, 0 | 4 | 5 | 7 | 12 | 14) {
                 assert_eq!(*first, StepExecutionOutcome::Succeeded);
             } else {
                 assert!(
@@ -5795,6 +5902,43 @@ mod va_block_tests {
                 _ => crate::domain::StepState::InfraFailed,
             };
             store.transition(id, state).unwrap();
+        }
+        if mode == 14 {
+            let stage = StepId::new("notify.send");
+            let staging = store.root().join(crate::va_diagnostics::STAGING);
+            for group in ["v8.test.va.1", "v8.test.va.2"] {
+                let attempt = staging.join(group).join("attempt-1");
+                assert!(attempt.join("omitted.json").is_file());
+                assert_eq!(fs::read_dir(attempt.join("screenshots")).unwrap().count(), 2);
+            }
+            let outcome = executor.notify(&mut store, &stage, CancellationToken::new()).await;
+            assert_eq!(outcome, StepExecutionOutcome::Succeeded);
+            assert!(!store.root().join(crate::va_diagnostics::STAGING).exists());
+            let parent = store.root().join("staging/notifications");
+            let folder = fs::read_dir(&parent).unwrap().next().unwrap().unwrap().path();
+            let artifact = folder.join("diagnostics.zip");
+            let mut archive = zip::ZipArchive::new(fs::File::open(&artifact).unwrap()).unwrap();
+            for group in ["va-1", "va-2"] {
+                for index in 1..=2 {
+                    let name = format!("screenshots/{group}/СозданиеЗаявки_212_ПроведениеЗаявки_{index:02}.png");
+                    assert!(archive.by_name(&name).is_ok(), "{name}");
+                }
+                let markdown = std::io::read_to_string(
+                    archive.by_name(&format!("screenshots/{group}/errors.md")).unwrap()
+                ).unwrap();
+                assert!(markdown.contains("Форма недоступна"));
+                assert!(markdown.contains("Стек исключения"));
+                assert!(markdown.contains("Скриншот 3 — превышает лимит ZIP."));
+                assert!(!markdown.contains("unrelated.png"));
+            }
+            assert_eq!(archive.file_names().filter(|name| name.ends_with(".png")).count(), 4);
+            assert!(!store.root().join("steps/v8.test.va.1/attempt-1/private").exists());
+            drop(archive);
+            let bundle_id = uuid::Uuid::parse_str(folder.file_name().unwrap().to_str().unwrap()).unwrap();
+            let manifest = vec![notification_manifest_entry(&artifact).unwrap()];
+            assert_eq!(reopen_notification_bundle(&parent, Some(bundle_id), &manifest, None).unwrap().1.len(), 1);
+            fs::write(artifact, b"modified").unwrap();
+            assert!(reopen_notification_bundle(&parent, Some(bundle_id), &manifest, None).is_err());
         }
         let barrier = plan
             .nodes()
