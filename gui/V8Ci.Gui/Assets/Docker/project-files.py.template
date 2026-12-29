@@ -184,6 +184,15 @@ def discover():
      except (OSError,ValueError,TypeError,AttributeError):
       unavailable(path+'/'+marker)
       if not strict and field=='identity': owners=[item['Owner'] for item in p['Projects'] if item['LegacyDirect']==path]
+     if not owners and strict and field=='identity':
+      try:
+       identity=record(path+'/'+marker,info.st_uid).get('identity')
+       if isinstance(identity,str) and re.match(r'^(?:[A-Z]:[\\/]|/|\\\\)',identity) and name==hashlib.sha256(identity.encode()).hexdigest():
+        row=node(path,info,0)
+        row['Evidence']='direct-project:'+name
+        result.append(row)
+      except FileNotFoundError: pass
+      except (OSError,ValueError,TypeError,AttributeError): unavailable(path+'/'+marker)
      if len(set(owners))!=1: continue
      row=node(path,info,0);row['Owner']=owners[0];row['Description']='Исходные файлы для образа проекта' if field=='inputs' else 'Операции сборки проекта' if field=='Scope' else 'Запуски проекта по SSH'
      result.append(row)

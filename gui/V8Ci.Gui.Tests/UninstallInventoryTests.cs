@@ -59,7 +59,7 @@ public sealed class UninstallInventoryTests
     {
         var source = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string, string>(), false);
         var harness = "script = " + JsonSerializer.Serialize(source) + "\n" + """
-import base64, json, pathlib, subprocess, sys, tempfile
+import base64, hashlib, json, pathlib, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory() as temporary:
  root = pathlib.Path(temporary)
  direct = root / 'direct'
@@ -72,6 +72,19 @@ with tempfile.TemporaryDirectory() as temporary:
  assert scan()['Errors'] == []
  direct.symlink_to(root, target_is_directory=True)
  assert scan()['Errors'], 'A redirected root must make the scan incomplete'
+ direct.unlink()
+ direct.mkdir()
+ identity = 'C:/PROJECTS/RETIRED'
+ project = direct / hashlib.sha256(identity.encode()).hexdigest()
+ project.mkdir()
+ (project / '.project.json').write_text(json.dumps({'identity': identity}))
+ foreign = direct / 'foreign'
+ foreign.mkdir()
+ (foreign / '.project.json').write_text(json.dumps({'identity': identity}))
+ report = scan()
+ assert not report['Errors'], report
+ assert [row['Path'] for row in report['Nodes']] == [str(project)], report
+ assert report['Nodes'][0]['Evidence'], report
 """;
         using var process = Process.Start(new ProcessStartInfo("wsl.exe", "-d Ubuntu --exec python3 -")
         {
