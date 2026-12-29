@@ -14,9 +14,18 @@ public partial class ServersView
             () => DiscoverInstallationAsync(profile, transport, ct, hasUnsavedPaths));
         discover.ToolTip = "Найти v8-ci на сервере и сравнить пути с настройками профиля";
         ToolTipService.SetShowsToolTipOnKeyboardFocus(discover, true);
+        var actions = new StackPanel();
+        actions.Children.Add(Buttons(discover));
+        actions.Children.Add(Buttons(
+            SystemMaintenanceButton("Обновить пакеты на сервере",
+                "Установить системные обновления через пакетный менеджер дистрибутивов",
+                () => RunSystemMaintenanceAsync(profile, transport, ct, update: true)),
+            SystemMaintenanceButton("Перезагрузить сервер",
+                "Перезагрузить сервер. Соединение прервётся, работающие процессы будут остановлены.",
+                () => RunSystemMaintenanceAsync(profile, transport, ct, update: false))));
         ContentPanel.Children.Add(new Expander
         {
-            Header = "Управление", Content = Buttons(discover), Margin = new Thickness(0, 0, 0, 8)
+            Header = "Управление", Content = actions, Margin = new Thickness(0, 0, 0, 8)
         });
     }
 

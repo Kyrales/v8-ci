@@ -150,4 +150,59 @@ public sealed class UninstallInventoryLiveTests
         internal ServerProfileStore Store => new(Root.FullName);
         public void Dispose() => Root.Delete(recursive: true);
     }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task CanCancelSystemMaintenanceOnPinnedServer()
+    {
+        var (profile, ssh) = OpenProfile();
+        await Sta.RunAsync(async () =>
+        {
+            var view = new ServersView();
+            var owner = new Window { Content = view, ShowInTaskbar = false };
+            owner.Show();
+            try
+            {
+                var open = typeof(ServersView).GetMethod("RunSystemMaintenanceAsync",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                foreach (var update in new[] { true, false })
+                {
+                    var observer = CancelDialogAsync(update);
+                    await (Task)open.Invoke(view, [profile, ssh, CancellationToken.None, update])!;
+                    await observer;
+                }
+
+                async Task CancelDialogAsync(bool update)
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                    try
+                    {
+                        while (true)
+                        {
+                            if (owner.OwnedWindows.OfType<Window>().SingleOrDefault(window => window.IsVisible)
+                                is { Content: StackPanel panel } dialog
+                                && panel.Children.OfType<Panel>().SelectMany(row => row.Children.OfType<Button>())
+                                    .FirstOrDefault(button => button.IsCancel) is { } cancel)
+                            {
+                                Assert.Contains(panel.Children.OfType<TextBlock>(), label => label.Text ==
+                                    (update ? "Обновить пакеты на сервере?" : "Перезагрузить сервер?"));
+                                Assert.Contains(panel.Children.OfType<TextBlock>(), label => label.Text.Contains(profile.Host));
+                                Assert.Empty(panel.Children.OfType<ProgressBar>());
+                                Assert.True(cancel.IsCancel);
+                                dialog.Close();
+                                return;
+                            }
+                            await Task.Delay(50, timeout.Token);
+                        }
+                    }
+                    finally
+                    {
+                        foreach (var dialog in owner.OwnedWindows.OfType<Window>().ToArray())
+                            dialog.Close();
+                    }
+                }
+            }
+            finally { owner.Close(); }
+        });
+    }
 }

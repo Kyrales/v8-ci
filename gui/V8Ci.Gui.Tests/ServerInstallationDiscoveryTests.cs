@@ -21,8 +21,13 @@ public sealed class ServerInstallationDiscoveryTests
             var menu = Assert.Single(panel.Children.OfType<Expander>());
             Assert.Equal("Управление", menu.Header);
             Assert.False(menu.IsExpanded);
-            var button = Assert.Single(Assert.IsAssignableFrom<Panel>(menu.Content).Children.OfType<Button>());
+            var buttons = Assert.IsAssignableFrom<Panel>(menu.Content).Children.OfType<Panel>()
+                .SelectMany(row => row.Children.OfType<Button>()).ToArray();
+            Assert.Equal(3, buttons.Length);
+            var button = buttons[0];
             Assert.Equal("Обнаружить существующую установку v8-ci", button.Content);
+            Assert.Equal("Обновить пакеты на сервере", buttons[1].Content);
+            Assert.Equal("Перезагрузить сервер", buttons[2].Content);
             Assert.Equal(0, ssh.Reads);
             return Task.CompletedTask;
         });
