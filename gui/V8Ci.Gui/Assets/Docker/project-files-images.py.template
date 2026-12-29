@@ -1,4 +1,4 @@
-import base64,hashlib,json,os,pathlib,re,stat,subprocess,sys
+import base64,hashlib,json,os,pathlib,re,socket,stat,struct,subprocess,sys
 p=json.loads(base64.b64decode(sys.argv[1]))
 docker=['docker']+(['--config',p['Config']] if p.get('Config') else [])
 def query(args):
@@ -11,6 +11,33 @@ def physical(path):
   current=current/part
   if current.is_symlink(): return False
  return True
+local=False
+if p.get('RequireLocal'):
+ def reject(reason):
+  print(json.dumps(dict(Local=False,EngineId='',Errors=[reason])))
+  sys.exit(0)
+ try:
+  endpoint=os.environ.get('DOCKER_HOST')
+  if os.environ.get('DOCKER_CONTEXT') or not endpoint:
+   context=query(['context','show'])
+   endpoint=query(['context','inspect','--format','{{.Endpoints.docker.Host}}','--',context])
+  if not endpoint.startswith('unix:///'):
+   reject('Docker настроен на удалённый движок.')
+  path=endpoint.removeprefix('unix://')
+  if os.path.realpath(path) not in ('/run/docker.sock','/var/run/docker.sock'):
+   reject('Локальный сокет Docker не подтверждён.')
+  with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as peer:
+   peer.settimeout(3)
+   peer.connect(path)
+   pid,uid,gid=struct.unpack('3i',peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
+   command=os.readlink('/proc/'+str(pid)+'/exe')
+   if uid!=0 or os.path.basename(command) not in ('dockerd','systemd'):
+    reject('Локальный процесс Docker не подтверждён.')
+  os.environ.pop('DOCKER_CONTEXT',None)
+  docker+=['--host',endpoint]
+  local=True
+ except (OSError,ValueError,subprocess.SubprocessError):
+  reject('Не удалось проверить локальное подключение к Docker.')
 engine=query(['info','--format','{{.ID}}'])
 if not engine: raise ValueError('Unknown Docker Engine')
 if p['Mode']=='list':
@@ -38,7 +65,7 @@ if p['Mode']=='list':
    scanner=json.loads(query(['image','inspect','--','sonarsource/sonar-scanner-cli:latest']))[0]
    if scanner['Id'] in ids: shared.append(scanner['Id'])
   except (ValueError,KeyError,IndexError,subprocess.SubprocessError): pass
- print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=False,ListedSizes=sizes)))
+ print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=False,ListedSizes=sizes,Local=local)))
 else:
  if engine!=p['EngineId']: raise ValueError('Docker Engine changed')
  rows=[];partial=False
@@ -53,4 +80,4 @@ else:
    projected['Config']={'Labels':{key:labels[key] for key in ['v8-ci.project','v8-ci.offline-recipe'] if isinstance(labels.get(key),str) and len(labels[key])<=256}}
    rows.append(projected)
   except (ValueError,KeyError,IndexError,subprocess.SubprocessError): partial=True
- print(json.dumps(dict(EngineId=engine,Ids=p['Ids'],SharedIds=[],Images=rows,Partial=partial)))
+ print(json.dumps(dict(EngineId=engine,Ids=p['Ids'],SharedIds=[],Images=rows,Partial=partial,Local=local)))
