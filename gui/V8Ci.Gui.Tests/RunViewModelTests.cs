@@ -85,6 +85,51 @@ public sealed class RunViewModelTests
         });
     }
     [Fact]
+    public async Task CatalogRefreshMasksNewSecretsAndPreservesTheExactSubset()
+    {
+        await WithRun(async (fixture, documents, root) =>
+        {
+            const string gateId = "token-value";
+            const string targetId = "build";
+            var catalogFile = Path.Combine(root, "catalog.json");
+            object[] nodes =
+            [
+                new { id = "prepare", ordinal = 0, step = new { type = "built-in", kind = "v8.prepare" },
+                    va_group = (object?)null, edges = Array.Empty<object>(), required_ids = Array.Empty<string>() },
+                new { id = gateId, ordinal = 1, step = new { type = "gateway", phase = "result", name = "Check " + gateId,
+                    inputs = new[] { "prepare" }, @checked = new[] { "prepare" }, yes = new[] { targetId }, no = Array.Empty<string>() },
+                    va_group = (object?)null, edges = Array.Empty<object>(), required_ids = new[] { "prepare" } },
+                new { id = targetId, ordinal = 2, step = new { type = "built-in", kind = "v8.make.cf" },
+                    va_group = (object?)null, edges = new[] { new { dependency = new { gateway = new { controller = gateId, branch = "yes" } } } },
+                    required_ids = new[] { "prepare", gateId } },
+                new { id = "cleanup", ordinal = 3, step = new { type = "built-in", kind = "v8.cleanup" },
+                    va_group = (object?)null, edges = Array.Empty<object>(), required_ids = Array.Empty<string>() }
+            ];
+            await File.WriteAllTextAsync(catalogFile, System.Text.Json.JsonSerializer.Serialize(new
+                { selection_catalog = new { fingerprint = new string('a', 64), nodes } }));
+            using var model = new RunViewModel(documents, fixture.EnvironmentSettings, fixture.ExecutablePath,
+                inheritedEnvironment: () => new Dictionary<string, string> { ["V8CI_TEST_PLAN_FILE"] = catalogFile });
+            model.IsPartialPipeline = true;
+            Assert.True(await model.ShowPlanAsync(CancellationToken.None, true), model.Error);
+            Assert.Contains(gateId, model.GraphSelectedIds!);
+            model.StageSelection!.SetChecked("cleanup", false);
+
+            model.EnvironmentSettings.SetProtectedSecret("CATALOG_TEST_TOKEN", gateId);
+            Assert.True((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(
+                documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.True(await model.ShowPlanAsync(CancellationToken.None, true), model.Error);
+
+            var gate = Assert.Single(model.GraphPlan, stage => stage.Gateway is not null);
+            Assert.Equal("[скрыто]", gate.Id);
+            Assert.Equal("Check [скрыто]", gate.Gateway!.Name);
+            Assert.Equal(gate.Id, model.GraphPlan.Single(stage => stage.Id == targetId).Route?.Controller);
+            Assert.DoesNotContain(gateId, System.Text.Json.JsonSerializer.Serialize(model.GraphPlan));
+            Assert.Equal(new[] { "[скрыто]", "build", "prepare" }, model.GraphSelectedIds);
+            Assert.Equal(new[] { "build", "prepare", gateId }, model.StageSelection!.SelectedSourceIds);
+        });
+    }
+
+    [Fact]
     public async Task SegmentContextSourcesCannotConflict()
     {
         await WithRun((model, _, _) =>

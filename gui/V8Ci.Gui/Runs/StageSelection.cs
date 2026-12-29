@@ -20,12 +20,14 @@ public sealed record StageSelectionCatalog(string Fingerprint, IReadOnlyList<Pla
             database_reference = node.TryGetProperty("database_reference", out var reference) ? reference : (JsonElement?)null,
             dependencies = node.GetProperty("edges").EnumerateArray().Select(edge => edge.GetProperty("dependency")).ToArray()
         }).ToArray();
-        var stages = CliPlan.Parse(JsonSerializer.Serialize(new { nodes = descriptors }), secrets);
+        var stages = CliPlan.Parse(JsonSerializer.Serialize(new { nodes = descriptors }));
         var required = catalog.GetProperty("nodes").EnumerateArray().ToDictionary(node => node.GetProperty("id").GetString()!, node =>
             node.GetProperty("required_ids").EnumerateArray().Select(id => id.GetString() ?? throw new JsonException()).ToArray(), StringComparer.Ordinal);
         var ids = stages.Where(stage => !stage.IsVaBarrier).Select(stage => stage.Id).ToHashSet(StringComparer.Ordinal);
         if (required.Values.SelectMany(value => value).Any(id => !ids.Contains(id))) throw new JsonException("Неизвестная зависимость выбора.");
-        return new(fingerprint, Array.AsReadOnly(stages.Select(stage => stage with { RequiredIds = Array.AsReadOnly(required[stage.Id]) }).ToArray()));
+        var mask = new StageIdentityMask(stages.Select(stage => stage.Id), secrets ?? []);
+        return new(fingerprint, Array.AsReadOnly(stages.Select(stage =>
+            mask.Stage(stage with { RequiredIds = Array.AsReadOnly(required[stage.Id]) })).ToArray()));
     }
 }
 
@@ -51,6 +53,8 @@ public sealed class StageSelectionState
     public StageSelectionState(StageSelectionCatalog catalog)
     { Catalog = catalog; stages = catalog.Stages.ToDictionary(stage => stage.Id, StringComparer.Ordinal); SelectAll(); }
     public IReadOnlyList<string> SelectedIds => Array.AsReadOnly(selected.Order(StringComparer.Ordinal).ToArray());
+    internal IReadOnlyList<string> SelectedSourceIds => Array.AsReadOnly(selected.Select(id => stages[id].SourceId)
+        .Order(StringComparer.Ordinal).ToArray());
     public bool IsChecked(string id) => selected.Contains(id);
     public string? ValidationError
     {
@@ -71,8 +75,9 @@ public sealed class StageSelectionState
     public void Clear() { selected.Clear(); Changed?.Invoke(this, EventArgs.Empty); }
     public void RestoreExact(IEnumerable<string> ids)
     {
-        var restored = ids.ToArray();
-        if (restored.Any(id => !stages.TryGetValue(id, out var stage) || stage.IsVaBarrier)) throw new ArgumentException("Выбор содержит неизвестный этап.");
+        var sourceStages = stages.Values.Where(stage => !stage.IsVaBarrier).ToDictionary(stage => stage.SourceId, StringComparer.Ordinal);
+        var restored = ids.Select(id => sourceStages.TryGetValue(id, out var stage) ? stage.Id
+            : throw new ArgumentException("Выбор содержит неизвестный этап.")).ToArray();
         selected.Clear(); selected.UnionWith(restored); Changed?.Invoke(this, EventArgs.Empty);
     }
     public void SetChecked(string id, bool value)

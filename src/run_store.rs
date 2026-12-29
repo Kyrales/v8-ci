@@ -1,4 +1,5 @@
 mod access;
+mod gateway;
 mod ownership;
 pub use access::{RunStoreAccess, SharedRunStore};
 
@@ -59,6 +60,7 @@ pub(crate) struct ManagedInspection {
     pub plan: Plan,
     pub snapshot: CanonicalConfigSnapshot,
     pub states: BTreeMap<StepId, StepState>,
+    pub gateway_branches: BTreeMap<StepId, crate::domain::GatewayBranch>,
     pub artifacts: BTreeMap<String, ArtifactMetadata>,
     pub docker_identity: Option<crate::executor::DockerIdentity>,
 }
@@ -642,15 +644,18 @@ impl RunStore {
         ensure_preflight_lease_available(&root, &locator.run_id)?;
         let (_, plan, snapshot, record) =
             read_managed_contents(&dir, policy, locator, expected, context)?;
+        let states = record
+            .states
+            .iter()
+            .map(|(id, state)| (StepId::new(id), state.clone()))
+            .collect();
+        let gateway_branches = record.completed_gateway_branches(&plan, &states)?;
         Ok(ManagedInspection {
             root,
             plan,
             snapshot,
-            states: record
-                .states
-                .into_iter()
-                .map(|(id, state)| (StepId::new(id), state))
-                .collect(),
+            states,
+            gateway_branches,
             artifacts: record.artifacts,
             docker_identity: record.docker_identity,
         })
@@ -2011,8 +2016,13 @@ impl RunStore {
     pub fn prepare_stage_log_terminal(
         &mut self,
         step: &StepId,
-        mut state: StepState,
+        state: StepState,
     ) -> Result<(), RunStoreError> {
+        self.prepare_terminal_state(step, state)?;
+        self.persist()
+    }
+
+    fn prepare_terminal_state(&mut self, step: &StepId, mut state: StepState) -> Result<(), RunStoreError> {
         self.ensure_running("prepare stage log terminal state")?;
         if !state.is_terminal() {
             return Err(RunStoreError::InvalidStageLogLifecycle { step: step.clone() });
@@ -2039,7 +2049,7 @@ impl RunStore {
             return Err(RunStoreError::InvalidStageLogLifecycle { step: step.clone() });
         }
         entry.pending_terminal_state = Some(state);
-        self.persist()
+        Ok(())
     }
 
     pub fn complete_stage_log(&mut self, step: &StepId) -> Result<(), RunStoreError> {
@@ -4454,6 +4464,8 @@ enum CleanupIntent {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunRecord {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    gateway_decisions: BTreeMap<String, crate::domain::GatewayDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     final_segment_without_export: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -4685,6 +4697,8 @@ impl PersistedModernRunner {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunStoreError {
+    #[error("invalid persisted gateway decision for {step}")]
+    InvalidGatewayDecision { step: StepId },
     #[error("the graph was interrupted before cleanup-pending was saved; automatic recovery is unavailable and resources were retained")]
     GraphCleanupInterrupted,
     #[error("use managed continuation to recover this graph before deleting its resources")]

@@ -20,6 +20,12 @@ public sealed record SyntaxDiagnostics(long Original, long Excluded, long Remain
 }
 public sealed record ObservedStage(string Id, string State, IReadOnlyList<StageAttempt> Attempts, TestCounters? Counters)
 {
+    public GatewayResult? GatewayDecision { get; init; }
+    public string? SkipReason { get; init; }
+    internal static string? ReadSkipReason(JsonElement value) =>
+        value.TryGetProperty("reason", out var reason) && reason.ValueKind != JsonValueKind.Null &&
+        reason.TryGetProperty("message", out var message)
+            ? message.GetString() : null;
     public IReadOnlyList<VaGroupExecution> Executions { get; init; } = [];
     public SyntaxDiagnostics? Syntax { get; init; }
 }
@@ -117,7 +123,7 @@ public sealed class RunReader
                         }
                     }
                     if (executions.Count > 0 && executions[^1].EmptySelection && counters is not null && counters.Total > 0) throw new JsonException();
-                    stages.Add(new(entry.Name, state, attempts.AsReadOnly(), counters) {Executions = executions.AsReadOnly()});
+                    stages.Add(new(entry.Name, state, attempts.AsReadOnly(), counters) {Executions = executions.AsReadOnly(), GatewayDecision = GatewayResult.Read(run, entry.Name, state), SkipReason = ObservedStage.ReadSkipReason(entry.Value)});
                 }
                 var preflightFailure = phase == "terminal" && stages.Count == 0 &&
                     run.TryGetProperty("plan_written", out var written) && written.ValueKind == JsonValueKind.False &&
@@ -153,6 +159,12 @@ public sealed class RunReader
                     if (executionMode is not ("legacy" or "graph") || maxParallel == 0) throw new JsonException();
                 }
                 if (stages.Any(stage => !executablePlan.Any(node => node.Id == stage.Id))) throw new JsonException();
+                foreach (var stage in stages)
+                {
+                    var gate = executablePlan.First(item => item.Id == stage.Id).Gateway;
+                    if (stage.GatewayDecision is { } result) result.Validate(gate ?? throw new JsonException());
+                    else if (gate is not null && stage.State == "succeeded") throw new JsonException();
+                }
                 var logs = new List<ObservedStageLog>();
                 if (run.TryGetProperty("stage_logs", out var logMetadata))
                     foreach (var entry in logMetadata.EnumerateObject())

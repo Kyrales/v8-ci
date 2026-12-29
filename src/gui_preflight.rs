@@ -463,8 +463,7 @@ async fn validate_continuation(
         .boundary
         .prefix(&inspected.plan)
         .map_err(|error| AppError::Config(error.to_string()))?;
-    crate::steps::sonar::validate_continuation_checkout(&prefix, &inspected.states)
-        .map_err(|error| AppError::Config(error.to_string()))?;
+    let delta = crate::continuation_delta(&prefix, &inspected.states, &inspected.gateway_branches);
     if let continuation::RecoveryAction::ExportOnly {
         pending_export_sha256,
         ..
@@ -541,28 +540,9 @@ async fn validate_continuation(
         if request.handoff_out.is_some() || prefix.nodes.len() != inspected.plan.nodes().len() {
             validate_new_output(request, policy.continuation())?;
         }
-        inspected
-            .plan
-            .validate_continuation_delta(
-                &prefix,
-                &crate::continuation_completions(&inspected.plan, &inspected.states),
-            )
-            .map_err(|error| AppError::Config(error.to_string()))?;
+        crate::validate_continuation_inputs(&inspected.plan, &delta, &inspected.states)?;
     }
-    let scope = prefix
-        .nodes
-        .iter()
-        .filter(|node| {
-            !inspected
-                .states
-                .get(node.id())
-                .is_some_and(crate::domain::StepState::is_terminal)
-        })
-        .filter_map(|node| match node.payload() {
-            crate::domain::StepPayload::BuiltIn { kind, .. } => Some(*kind),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let scope = crate::continuation_config_scope(&delta);
     let raw = inspected
         .snapshot
         .rehydrate(Box::new(crate::ManagedCiEnv::new(context.clone())))

@@ -40,6 +40,7 @@ impl StateReason {
 pub enum ReasonCode {
     Cancelled,
     Dependency,
+    Gateway,
     Policy,
     Other,
 }

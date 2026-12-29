@@ -16,7 +16,7 @@ pub fn resolve_config(
     request: Selection,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    resolve_config_with_scope(raw, request, None, None, policy)
+    resolve_config_with_scope(raw, request, None, None, policy, true)
 }
 
 /// Resolves provider credentials and prepare-only inputs consumed by the segment.
@@ -28,7 +28,16 @@ pub fn resolve_config_for_segment(
     segment_steps: &[StepKind],
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    resolve_config_with_scope(raw, request, Some(segment_steps), None, policy)
+    resolve_config_with_scope(raw, request, Some(segment_steps), None, policy, true)
+}
+
+pub(crate) fn resolve_config_for_segment_plan(
+    raw: RawConfig,
+    request: Selection,
+    segment_steps: &[StepKind],
+    policy: &HostPolicy,
+) -> Result<ResolvedConfig, ConfigError> {
+    resolve_config_with_scope(raw, request, Some(segment_steps), None, policy, false)
 }
 
 pub fn resolve_config_for_selection(
@@ -90,6 +99,7 @@ pub fn resolve_config_for_selection(
         Some(&kinds.into_iter().collect::<Vec<_>>()),
         Some(scope),
         policy,
+        true,
     )
 }
 
@@ -99,6 +109,7 @@ fn resolve_config_with_scope(
     segment_steps: Option<&[StepKind]>,
     scope: Option<ExecutionScope>,
     policy: &HostPolicy,
+    resolve_sonar_credentials: bool,
 ) -> Result<ResolvedConfig, ConfigError> {
     let mut raw = raw.into_normalized();
     if scope
@@ -184,31 +195,24 @@ fn resolve_config_with_scope(
             })
             .collect::<Vec<_>>()
     };
-    // Preserve legacy validation outside the new standalone analysis scenario.
-    let standalone_sonar = selected_kinds.contains(&StepKind::SonarScan)
-        && !selected_kinds.iter().any(|kind| {
-            matches!(
-                kind,
-                StepKind::Prepare
-                    | StepKind::Syntax
-                    | StepKind::Yaxunit
-                    | StepKind::Va
-                    | StepKind::MakeCf
-                    | StepKind::MakeCfe
-            )
+    let uses_base = |kind: &StepKind| matches!(
+        kind,
+        StepKind::Prepare | StepKind::Syntax | StepKind::Yaxunit | StepKind::Va
+            | StepKind::MakeCf | StepKind::MakeCfe
+    );
+    let analysis_continuation = segment_steps.is_some()
+        && selected_pipeline.and_then(|pipeline| raw.pipelines.get(pipeline)).is_some_and(|definition| {
+            let identities = definition.steps.iter().map(|step| match step {
+                RawStepSpec::Short(name) => name.as_str(),
+                RawStepSpec::Extended(step) => step.step.as_str(),
+            }).collect::<BTreeSet<_>>();
+            identities.contains("gateway") && identities.contains("sonar.scan")
+                && !identities.iter().filter_map(|identity| StepKind::from_identity(identity)).any(|kind| uses_base(&kind))
         });
+    let standalone_sonar = (selected_kinds.contains(&StepKind::SonarScan) || analysis_continuation)
+        && !selected_kinds.iter().any(uses_base);
     let uses_infobase = scope.as_ref().map_or(!standalone_sonar, |scope| {
-        scope.kinds.iter().any(|kind| {
-            matches!(
-                kind,
-                StepKind::Prepare
-                    | StepKind::Syntax
-                    | StepKind::Yaxunit
-                    | StepKind::Va
-                    | StepKind::MakeCf
-                    | StepKind::MakeCfe
-            )
-        })
+        scope.kinds.iter().any(uses_base)
     });
     let uses_executor = uses_infobase
         || scope.as_ref().map_or_else(
@@ -390,7 +394,7 @@ fn resolve_config_with_scope(
         request.pipeline.as_deref(),
         StepKind::SonarScan,
     );
-    let sonar = if sonar_required {
+    let sonar = if sonar_required && resolve_sonar_credentials {
         Some(
             raw.sonar
                 .as_ref()
@@ -875,6 +879,9 @@ pub(super) fn parse_pipeline_form<E>(
                 va_selection: None,
                 extensions: None,
             }),
+            RawStepSpec::Extended(spec) if expanded && spec.step == "gateway" => {
+                super::gateway::gateway_spec(spec).map(StepSpec::Gateway)
+            }
             RawStepSpec::Extended(spec) if spec.step == "exec" => {
                 if (!expanded && spec.needs.is_present())
                     || spec.retry.is_present()
@@ -1683,7 +1690,7 @@ pub fn validate_static(config: &ResolvedConfig) -> Result<(), ConfigError> {
             .iter()
             .filter_map(|step| match step {
                 StepSpec::BuiltIn { step, .. } => Some(*step),
-                StepSpec::Exec(_) => None,
+                StepSpec::Exec(_) | StepSpec::Gateway(_) => None,
             })
             .collect();
         for kind in &kinds {
@@ -1729,7 +1736,7 @@ fn validate_v2_pipeline(pipeline: &PipelineConfig, require_cleanup: bool) -> Res
         .enumerate()
         .filter_map(|(position, step)| match step {
             StepSpec::BuiltIn { step, .. } => Some((position, *step)),
-            StepSpec::Exec(_) => None,
+            StepSpec::Exec(_) | StepSpec::Gateway(_) => None,
         })
         .collect::<Vec<_>>();
     if let Some((publish, _)) = positions

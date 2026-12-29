@@ -44,6 +44,7 @@ impl Scheduler<'_> {
         } else {
             self.store.reconcile_stage_logs()?;
         }
+        self.store.validate_gateway_decisions(plan)?;
         self.prepare_stage_logs(plan)?;
         let selected = prefix.map(|p| {
             p.nodes
@@ -113,13 +114,22 @@ impl Scheduler<'_> {
                     StepExecutionOutcome::Skipped {
                         cause: StateReason::new(
                             ReasonCode::Policy,
-                            "consumer resources are not confirmed quiescent",
+                            UNSAFE_RESOURCE_SKIP,
                         ),
                     },
                     &mut statuses,
                     &mut outcomes,
                 )
                 .await?;
+                continue;
+            }
+            if let StepPayload::Gateway(gate) = node.payload() {
+                ready.pop_first();
+                let writer = self.open_stage_writer(&id).await?;
+                let outcome = gateway::evaluate(&mut RunStoreAccess::new(self.store), node, gate, writer).await?;
+                statuses.insert(id.clone(), NodeStatus::Terminal);
+                outcomes.insert(id.clone(), outcome);
+                start_order.push(id);
                 continue;
             }
             if is_worker(node) {
@@ -307,16 +317,22 @@ async fn run_epoch(
                     if statuses.get(node.id()) != Some(&NodeStatus::Pending) {
                         continue;
                     }
-                    match dependency_status(node, statuses, outcomes) {
+                    match dependency_status(node, statuses, outcomes, |id| store.with(|store| store.gateway_branch(id))) {
                         DependencyStatus::Waiting => {}
                         DependencyStatus::Ready => {
                             store.with(|store| store.transition(node.id(), StepState::Ready))?;
                             statuses.insert(node.id().clone(), NodeStatus::Ready);
                             ready.insert((node.ordinal(), node.id().clone()));
                         }
-                        DependencyStatus::Blocked(producer) => {
-                            let outcome = StepExecutionOutcome::Skipped {
-                                cause: dependency_skip_reason(&producer, outcomes.get(&producer)),
+                        blocked @ (DependencyStatus::Blocked(_) | DependencyStatus::Excluded { .. }) => {
+                            let outcome = match blocked {
+                                DependencyStatus::Blocked(producer) => StepExecutionOutcome::Skipped {
+                                    cause: dependency_skip_reason(&producer, outcomes.get(&producer)),
+                                },
+                                DependencyStatus::Excluded { controller, branch, via } => store.with(|store| {
+                                    gateway::excluded(store, plan, &controller, branch, &via, outcomes)
+                                }),
+                                _ => unreachable!(),
                             };
                             let writer = open_writer(&mut store, node.id()).await?;
                             finish_stage(&mut store, node.id(), &outcome, writer, progress).await?;
@@ -325,16 +341,32 @@ async fn run_epoch(
                         }
                     }
                 }
-                while active.len() < plan.execution().max_parallel {
+                loop {
                     if stop.is_cancelled() {
                         break;
                     }
-                    let Some((_, id)) = ready.first().cloned() else {
+                    let Some(entry) = ready.iter().find(|(_, id)| plan.node(id)
+                        .is_some_and(|node| matches!(node.payload(), StepPayload::Gateway(_))))
+                        .or_else(|| ready.first()).cloned() else {
                         break;
                     };
+                    let id = entry.1.clone();
                     let node = plan
                         .node(&id)
                         .ok_or_else(|| SchedulerError::MissingNode { step: id.clone() })?;
+                    if let StepPayload::Gateway(gate) = node.payload() {
+                        ready.remove(&entry);
+                        let writer = open_writer(&mut store, &id).await?;
+                        let outcome = gateway::evaluate(&mut store, node, gate, writer).await?;
+                        statuses.insert(id.clone(), NodeStatus::Terminal);
+                        outcomes.insert(id.clone(), outcome);
+                        start_order.push(id);
+                        advanced_barrier = true;
+                        break;
+                    }
+                    if active.len() >= plan.execution().max_parallel {
+                        break;
+                    }
                     if matches!(node.payload(), StepPayload::VaBarrier) {
                         ready.pop_first();
                         let writer = open_writer(&mut store, &id).await?;

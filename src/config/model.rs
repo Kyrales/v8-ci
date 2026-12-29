@@ -604,6 +604,16 @@ pub struct RawExtendedStep {
     pub legacy_va_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
     pub needs: Presence<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub phase: Presence<super::GatewayPhase>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub name: Presence<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_missing")]
+    pub success_of: Presence<Vec<String>>,
+    #[serde(rename = "then", default, skip_serializing_if = "Presence::is_missing")]
+    pub then_ids: Presence<Vec<String>>,
+    #[serde(rename = "else", default, skip_serializing_if = "Presence::is_missing")]
+    pub else_ids: Presence<Vec<String>>,
     pub step: String,
     #[serde(default, skip_serializing_if = "Presence::is_missing")]
     pub extensions: Presence<Vec<String>>,
@@ -1503,6 +1513,7 @@ pub enum StepSpec<E = ExecSpec> {
         retry: u8,
     },
     Exec(E),
+    Gateway(super::GatewaySpec),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

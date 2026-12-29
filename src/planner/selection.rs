@@ -47,7 +47,7 @@ impl Planner {
                     }
                 }
                 StageDescriptor::Exec => steps.push(StepSpec::Exec(())),
-                StageDescriptor::VaBarrier => return Err(super::PlannerError::InvalidVaGroup),
+                StageDescriptor::Gateway(_) | StageDescriptor::VaBarrier => return Err(super::PlannerError::InvalidVaGroup),
             }
         }
         let version = if steps.iter().any(|step| {
@@ -104,11 +104,12 @@ impl Planner {
         let mut shape = Vec::new();
         let mut nodes = Vec::new();
         for entry in &catalog.nodes {
-            let (kind, payload) = match entry.step {
+            let (kind, payload) = match &entry.step {
                 StageDescriptor::BuiltIn { kind } => (
-                    ShapePayload::BuiltIn { kind },
-                    StepPayload::BuiltIn { kind, timeout: None, retry: 0 },
+                    ShapePayload::BuiltIn { kind: *kind },
+                    StepPayload::BuiltIn { kind: *kind, timeout: None, retry: 0 },
                 ),
+                StageDescriptor::Gateway(gate) => (ShapePayload::Gateway(gate.clone()), StepPayload::Gateway(gate.clone())),
                 StageDescriptor::VaBarrier => (ShapePayload::VaBarrier, StepPayload::VaBarrier),
                 StageDescriptor::Exec => (ShapePayload::Exec, StepPayload::Exec(ExecSpec {
                     command: Default::default(), args: Vec::new(), cwd: Default::default(),
@@ -123,6 +124,7 @@ impl Planner {
             item.database_reference = entry.database_reference.clone();
             shape.push(item);
             nodes.push(PlanNode::new(entry.id.clone(), entry.ordinal, payload, dependencies)
+                .with_dependency_origins(entry.edges.iter().map(|edge| edge.origin).collect())
                 .with_group_metadata(entry.pipeline_ordinal, entry.va_group.clone())
                 .with_database_reference(entry.database_reference.clone()));
         }
@@ -194,6 +196,10 @@ impl Planner {
                         },
                         extensions.clone(),
                     ),
+                    crate::config::StepSpec::Gateway(_) => match &shape.step {
+                        crate::domain::StageDescriptor::Gateway(gate) => (StepPayload::Gateway(gate.clone()), None),
+                        _ => return Err(SelectionError::InvalidPlan(super::PlannerError::InvalidExecution)),
+                    },
                     crate::config::StepSpec::Exec(spec) => (StepPayload::Exec(spec.clone()), None),
                 }
             } else {
@@ -238,6 +244,7 @@ impl Planner {
                     match node.payload() {
                         StepPayload::BuiltIn { kind, .. } => ShapePayload::BuiltIn { kind: *kind },
                         StepPayload::Exec(_) => ShapePayload::Exec,
+                        StepPayload::Gateway(gate) => ShapePayload::Gateway(gate.clone()),
                         StepPayload::VaBarrier => ShapePayload::VaBarrier,
                     },
                     Vec::new(),

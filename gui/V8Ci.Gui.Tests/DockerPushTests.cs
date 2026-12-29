@@ -195,16 +195,30 @@ public sealed class DockerPushTests
             var output = new List<string>();
             operation.Output += line => { output.Add(line.Text); if (line.Text.StartsWith("push output") && scenario is "tag" or "context") Write(true); };
             operation.Changed += () => { if (scenario == "before-launch" && operation.ActiveOperationId is not null) Write(true); };
-            var pending = operation.PushAsync(owner, "desktop-linux", scenario == "invalid" ? "local-image:latest" : Reference, CancellationToken.None,
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            var pending = operation.PushAsync(owner, "desktop-linux", scenario == "invalid" ? "local-image:latest" : Reference, timeout.Token,
                 expectedImageId:scenario=="expected-id"?"sha256:"+new string('b',64):null);
-            if (scenario == "cancel")
+            DockerOperationResult result;
+            try
             {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                while (!File.Exists(marker)) await Task.Delay(10, timeout.Token);
-                Assert.True(operation.IsBusy);
-                await operation.CancelAsync();
+                if (scenario == "cancel")
+                {
+                    while (!File.Exists(marker)) await Task.Delay(10, timeout.Token);
+                    Assert.True(operation.IsBusy);
+                    await operation.CancelAsync();
+                }
+                result = await pending;
+                timeout.Token.ThrowIfCancellationRequested();
             }
-            var result = await pending.WaitAsync(TimeSpan.FromSeconds(20));
+            finally
+            {
+                // Docker processes use the temporary directory as their working directory.
+                if (!pending.IsCompleted)
+                {
+                    await timeout.CancelAsync();
+                    await pending;
+                }
+            }
             Assert.Equal(scenario == "success", result.Succeeded);
             Assert.False(operation.IsBusy);
             Assert.DoesNotContain(output, line => line.Contains("private-project-canary"));

@@ -136,11 +136,31 @@ pub(super) fn layout<E>(
         .iter()
         .map(|step| StepId::new(step.id.as_deref().unwrap()))
         .collect::<Vec<_>>();
+    let (gateways, owners) = super::gateway::compile(&specs, pipeline.steps.iter().zip(&ids).filter_map(|(spec, id)| {
+        match spec {
+            StepSpec::Gateway(gate) => Some((id.clone(), gate.clone())),
+            _ => None,
+        }
+    }))?;
     let canonical = specs
         .iter()
         .zip(&ids)
         .map(|(step, id)| (step.step.as_str(), id))
         .collect::<BTreeMap<_, _>>();
+    let controllers = owners.iter().map(|(target, (controller, _))| (target, controller)).collect();
+    let branch_paths = if gateways.is_empty() {
+        BTreeMap::new()
+    } else {
+        let explicit = edges.iter().map(|(id, parents)| (
+            StepId::new(id), parents.iter().map(StepId::new).collect(),
+        )).collect();
+        gateways.iter().flat_map(|(id, gate)| {
+            [crate::domain::GatewayBranch::Yes, crate::domain::GatewayBranch::No].map(|branch| (
+                (id.clone(), branch),
+                Dependency::gateway_branch_reachable(gate.targets(branch), &explicit, &controllers),
+            ))
+        }).collect()
+    };
     let tests = specs
         .iter()
         .zip(&ids)
@@ -163,6 +183,8 @@ pub(super) fn layout<E>(
         let same_edges = |other: &str| {
             edges[other].iter().collect::<BTreeSet<_>>() == edges[name].iter().collect::<BTreeSet<_>>()
                 && consumers[other] == consumers[name]
+                && owners.get(&StepId::new(other)) == owners.get(id)
+                && gateways.values().all(|gate| gate.checked.contains(id) == gate.checked.contains(&StepId::new(other)))
         };
         let block = step.block.as_deref().unwrap_or_else(|| {
             previous.filter(|(other, _)| same_edges(other)).map_or(name, |(_, group)| group)
@@ -214,8 +236,13 @@ pub(super) fn layout<E>(
                 )
             }
             StepSpec::Exec(_) => (ShapePayload::Exec, Vec::new()),
+            StepSpec::Gateway(_) => (ShapePayload::Gateway(gateways[&id].clone()), Vec::new()),
         };
+        let owner = owners.get(&id);
         for dependency in &mut dependencies {
+            if owner.is_some() && let Dependency::AllSelectedTestsSucceeded { tests } = dependency {
+                *dependency = Dependency::all_selected_tests_terminal(tests.clone());
+            }
             if let Dependency::Artifact { producer, .. } = dependency
                 && let Some(actual) = canonical.get(producer.as_str())
             {
@@ -233,6 +260,18 @@ pub(super) fn layout<E>(
                 Dependency::pipeline_terminal(parents),
                 DependencyOrigin::ExplicitNeeds,
             );
+        }
+        if let Some((controller, branch)) = owner {
+            let via = if matches!(node.step, ShapePayload::Gateway(_)) {
+                Vec::new()
+            } else {
+                Dependency::gateway_join_inputs(
+                    node.step.built_in_kind(),
+                    &node.edges,
+                    &branch_paths[&(controller.clone(), branch.opposite())],
+                )
+            };
+            node.add_dependency(Dependency::Gateway { controller: controller.clone(), branch: *branch, via }, DependencyOrigin::Gateway);
         }
         nodes.push(node);
         if let Some(block) = membership.get(id.as_str()).copied()
@@ -256,6 +295,62 @@ pub(super) fn layout<E>(
     }
     super::add_exec_barriers(&mut nodes);
     let mut layout = Layout::try_new(nodes, PipelineExecutionMode::Graph, max_parallel)?;
+    if !gateways.is_empty() {
+        validate_outgoing_routes(&layout.nodes, &membership)?;
+    }
     layout.execution.expanded = true;
     Ok(layout)
+}
+
+fn validate_outgoing_routes(
+    nodes: &[super::LayoutNode],
+    va_blocks: &BTreeMap<String, &str>,
+) -> Result<(), PlannerError> {
+    let stage_id = |id: &StepId| {
+        va_blocks.get(id.as_str()).copied().unwrap_or(id.as_str()).to_owned()
+    };
+    let stages = nodes.iter().filter(|node| node.source_position.is_some());
+    let visible_ids = stages.clone().map(|node| &node.id).collect::<BTreeSet<_>>();
+    let gateways = stages.clone()
+        .filter_map(|node| {
+            let super::ShapePayload::Gateway(gate) = &node.step else { return None };
+            Some((stage_id(&node.id), gate.inputs.iter().map(stage_id).collect::<BTreeSet<_>>()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut inputs = BTreeMap::<String, BTreeSet<String>>::new();
+    for node in stages {
+        let target = stage_id(&node.id);
+        let parents = node.edges.iter()
+            .flat_map(|edge| edge.dependency.referenced_ids())
+            .filter(|parent| visible_ids.contains(parent))
+            .map(stage_id)
+            .filter(|parent| *parent != target);
+        inputs.entry(target.clone()).or_default().extend(parents);
+    }
+
+    let mut outputs = BTreeMap::<&str, Vec<&str>>::new();
+    for (target, parents) in &inputs {
+        // A dependency already reached through another predecessor is not a separate flow.
+        // Each declared gateway input is a direct connection regardless of other inputs.
+        let mut indirect = BTreeSet::new();
+        let mut pending = parents.iter().flat_map(|parent| &inputs[parent]).collect::<Vec<_>>();
+        while let Some(ancestor) = pending.pop() {
+            if indirect.insert(ancestor) {
+                pending.extend(&inputs[ancestor]);
+            }
+        }
+        for parent in parents.iter().filter(|parent| {
+            let gateway_input = gateways.get(target).is_some_and(|inputs| inputs.contains(*parent));
+            (gateway_input || !indirect.contains(parent)) && !gateways.contains_key(*parent)
+        }) {
+            outputs.entry(parent).or_default().push(target);
+        }
+    }
+    if let Some((stage, targets)) = outputs.into_iter().find(|(_, targets)| targets.len() > 1) {
+        return Err(PlannerError::MultipleOutgoingRoutes {
+            stage: stage.to_owned(),
+            targets: targets.join(", "),
+        });
+    }
+    Ok(())
 }

@@ -1,9 +1,11 @@
+mod gateway;
 mod plan;
 mod selection;
 mod state;
 mod step;
 pub(crate) use plan::project_dependency;
 
+pub use gateway::{GatewayBranch, GatewayDecision, GatewayInputState, GatewayPlan};
 pub use plan::{
     Completion, Dependency, ExecutablePlanSnapshot, ExecutablePlanSnapshotError,
     ExecutablePlanSnapshotV1, Plan, PlanExecution, PlanNode, PlanPrefix, PlannerError, VaGroup,

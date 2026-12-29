@@ -55,7 +55,10 @@ public sealed partial class ConfigurationFormView : UserControl
         if (mutating) return;
         typeDrafts.Clear();
         if (Section == "Конвейер" && pipelineDesigner is { } designer && designer.IsPointerPressed())
+        {
+            designer.InvalidateSchemeCheckIfChanged();
             designer.AfterPointerRelease(Rebuild);
+        }
         else
             _ = Dispatcher.BeginInvoke(new Action(Rebuild));
     }
@@ -477,6 +480,13 @@ public sealed partial class ConfigurationFormView : UserControl
         var mapping = value as JsonObject;
         var scalar = (mapping?["step"] ?? value) as JsonValue;
         var kind = scalar is not null && scalar.TryGetValue<string>(out var name) ? name : "";
+        if (kind == "gateway")
+        {
+            panel.Children.Add(new TextBlock { Text = "Шлюз" });
+            foreach (var key in new[] { "phase", "name", "needs", "success_of", "then", "else" })
+                panel.Children.Add(Row(form, [.. keys, key], depth + 1));
+            return panel;
+        }
         var choice = new ComboBox { ItemsSource = PipelineEditor.Kinds, SelectedItem = kind, ToolTip = "Этап pipeline" };
         System.Windows.Automation.AutomationProperties.SetName(choice, "Этап pipeline: " + FieldValidation.Pointer(keys));
         choice.SelectionChanged += (_, _) => { if (choice.SelectedItem is string selected) Apply(() => PipelineEditor.SetKind(form, keys, selected), true); };

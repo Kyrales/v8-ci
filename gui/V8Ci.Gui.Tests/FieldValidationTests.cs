@@ -6,6 +6,35 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class FieldValidationTests
 {
+    [Theory]
+    [InlineData("", "phase")]
+    [InlineData("phase: unknown", "phase")]
+    [InlineData("phase: result, name: \"Bad\\tName\"", "name")]
+    [InlineData("phase: result, success_of: [other]", "success_of")]
+    [InlineData("phase: result, success_of: [unit, unit]", "success_of")]
+    [InlineData("phase: result, else: [build]", "else")]
+    public async Task InvalidGatewayFieldsBlockSave(string fields, string field)
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-fields-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            const string original = "version: 2\ninfobase: {type: file}\npipelines: {ci: [v8.prepare]}\n";
+            await File.WriteAllTextAsync(path, original);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            var extra = fields.Length == 0 ? "" : ", " + fields;
+            documents.SetDraft(path, "version: 2\ninfobase: {type: file}\npipelines:\n  ci:\n    steps:\n" +
+                "      - {id: unit, step: v8.prepare}\n" +
+                "      - {id: gate, step: gateway, needs: [unit], then: [build]" + extra + "}\n" +
+                "      - {id: build, step: v8.make.cf}\n");
+            Assert.Contains(FieldValidation.ValidateDetailed(documents), issue => issue.Pointer == "/pipelines/ci/steps/1/" + field);
+            Assert.False((await new SaveCoordinator(Path.Combine(root, "backups")).SaveAsync(
+                documents, new HashSet<string>(), CancellationToken.None)).Success);
+            Assert.Equal(original, await File.ReadAllTextAsync(path));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task OptionalNullsAndSerdeDefaultsRemainValid()
     {

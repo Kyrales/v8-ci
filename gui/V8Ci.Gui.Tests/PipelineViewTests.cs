@@ -460,10 +460,10 @@ public sealed class PipelineDesignerViewTests
                       - {id: cleanup, step: v8.cleanup}
                 """;
             await File.WriteAllTextAsync(path, yaml);
-            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
-            var environment = await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
             await Sta.RunAsync(async () =>
             {
+                var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+                var environment = await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
                 using var run = new V8Ci.Gui.Views.RunViewModel(documents, environment, binary);
                 var view = new ConfigurationFormView { RunContext = run, Documents = documents, Section = "Конвейер" };
                 view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
@@ -473,8 +473,12 @@ public sealed class PipelineDesignerViewTests
                 {
                     window.Show();
                     await Check("Схема корректна. План выполнения построен");
+                    var designer = Descendants(view).OfType<PipelineDesigner>().Single();
+                    var pointerPressed = true;
+                    designer.IsPointerPressed = () => pointerPressed;
                     environment.Set("SCHEME_TEST_VALUE", V8Ci.Gui.Security.EnvValueKind.Value, "first");
                     await WaitFor(() => HasText("Схема изменена. Проверьте ещё раз"));
+                    pointerPressed = false;
                     await Check("Схема корректна. План выполнения построен");
                     FindButton("Проверить схему").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     environment.Set("SCHEME_TEST_VALUE", V8Ci.Gui.Security.EnvValueKind.Value, "second");
@@ -508,6 +512,27 @@ public sealed class PipelineDesignerViewTests
                     if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } profileOutput)
                         RunDesignReviewTests.Capture(view, profileOutput, "scheme-check-missing-infobase", (int)view.ActualWidth, 1);
 
+                    documents.SetDraft(path, """
+                        version: 2
+                        infobase: {type: file}
+                        pipelines:
+                          ci:
+                            steps:
+                              - {id: prep, step: v8.prepare}
+                              - {id: unit, step: v8.test.yaxunit, needs: [prep]}
+                              - {id: report, step: report.publish}
+                              - {id: gate, step: gateway, phase: result, name: "Допуск к сборке", needs: [unit, report], then: [build]}
+                              - {id: build, step: v8.make.cf}
+                              - {id: cleanup, step: v8.cleanup}
+                        """);
+                    await Check("У этапа «YAxUnit» несколько выходов");
+                    Assert.True(HasText("«Допуск к сборке», «Отчёты Allure»"));
+                    Assert.NotNull(FindButton("Перейти к этапу YAxUnit"));
+                    pointerPressed = true;
+                    documents.SetDraft(path, "pipelines: [");
+                    await WaitFor(() => HasText("Схема изменена. Проверьте ещё раз"));
+                    pointerPressed = false;
+                    await WaitFor(() => HasText("Исправьте YAML в редакторе файла"));
                     Assert.Equal(yaml, File.ReadAllText(path));
                 }
                 finally { window.Close(); }
@@ -666,6 +691,13 @@ public sealed class PipelineDesignerViewTests
                 Assert.Equal(start.X, report.X);
                 Assert.Equal(new[] { "Подготовка", "Проверки", "Результат", "Завершение" },
                     canvas.Children.OfType<TextBlock>().Where(text => text.Text != "Нет блоков").Select(text => text.Text));
+                var gateway = Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "gateway"));
+                var palette = Assert.IsType<StackPanel>(gateway.Parent);
+                var preparation = palette.Children.OfType<TextBlock>().Single(text => text.Text == "Подготовка");
+                Assert.True(palette.Children.IndexOf(gateway) < palette.Children.IndexOf(preparation));
+                var gatewayIcon = Assert.Single(Descendants(gateway).OfType<Viewbox>());
+                Assert.Equal(19d, gatewayIcon.Width);
+                Assert.Equal(2, Assert.IsType<Grid>(gatewayIcon.Child).Children.OfType<System.Windows.Shapes.Path>().Count());
                 Assert.Contains(Descendants(view).OfType<TextBlock>(), text => text.Text == "Клонирование репозитория");
                 Assert.DoesNotContain(canvas.Children.OfType<System.Windows.Shapes.Polyline>(),
                     line => line.Points.Any(point => point.Y > cleanup.Y + 54));
@@ -1019,6 +1051,497 @@ public sealed class PipelineDesignerViewTests
             });
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task GatewayLinksStaySeparateAndInputsStayCompact()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-layout-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, """
+                version: 2
+                infobase: {type: file}
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: syntax, step: v8.syntax, needs: [prep]}
+                      - {id: check, step: gateway, phase: checks, name: "Проверка синтаксиса", needs: [syntax], then: [unit], else: [va]}
+                      - {id: unit, step: v8.test.yaxunit}
+                      - {id: va1, step: v8.test.va, block: va}
+                      - {id: va2, step: v8.test.va, block: va}
+                      - {id: sonar, step: sonar.scan}
+                      - {id: report, step: report.publish}
+                      - {id: build-gate, step: gateway, phase: result, name: "Допуск к сборке CF", needs: [report], then: [build]}
+                      - {id: build, step: v8.make.cf, needs: [report]}
+                      - {id: cleanup, step: v8.cleanup}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var view = new PipelineDesigner(new ConfigurationForm(documents, path, "orchestrator"));
+                var window = new Window { Content = view, Width = 1280, Height = 1200, Left = -10000, Top = -10000, ShowInTaskbar = false };
+                foreach (var theme in new[] { "Colors", "Controls" })
+                    window.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri($"/v8-ci_gui;component/Theme/{theme}.xaml", UriKind.Relative) });
+                window.SetResourceReference(Control.ForegroundProperty, "TextBrush");
+                try
+                {
+                    window.Show();
+                    var canvas = Descendants(view).OfType<Canvas>().Single(item => item.Children.OfType<Button>().Any());
+                    var gate = canvas.Children.OfType<Button>().Single(button => Equals(button.Tag, "build-gate"));
+                    gate.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    foreach (var width in new[] { 1280, 1920 })
+                    {
+                        window.Width = width;
+                        window.UpdateLayout();
+                        canvas = Descendants(view).OfType<Canvas>().Single(item => item.Children.OfType<Button>().Any());
+                        var lines = canvas.Children.OfType<System.Windows.Shapes.Polyline>().Select(line => line.Points.ToArray()).ToArray();
+                        Assert.True(lines.Length >= 10);
+                        var tiles = canvas.Children.OfType<Button>().Where(button => button.Tag is string)
+                            .Select(button => new Rect(Canvas.GetLeft(button), Canvas.GetTop(button), button.Width, button.Height)).ToArray();
+                        for (var index = 0; index < lines.Length; index++)
+                        {
+                            foreach (var (a, b) in Segments(lines[index]))
+                            {
+                                Assert.DoesNotContain(tiles, rect => a.X == b.X
+                                    ? a.X > rect.Left && a.X < rect.Right && Overlap(a.Y, b.Y, rect.Top, rect.Bottom)
+                                    : a.Y > rect.Top && a.Y < rect.Bottom && Overlap(a.X, b.X, rect.Left, rect.Right));
+                                Assert.DoesNotContain(lines.Skip(index + 1).SelectMany(Segments), other =>
+                                    (a.X == b.X && other.A.X == other.B.X && a.X == other.A.X && Overlap(a.Y, b.Y, other.A.Y, other.B.Y)) ||
+                                    (a.Y == b.Y && other.A.Y == other.B.Y && a.Y == other.A.Y && Overlap(a.X, b.X, other.A.X, other.B.X)));
+                            }
+                        }
+                        var checkbox = Descendants(view).OfType<CheckBox>().Single(box =>
+                            System.Windows.Automation.AutomationProperties.GetName(box) == "Дождаться — Подготовка базы");
+                        var row = Assert.IsType<Grid>(checkbox.Parent);
+                        Assert.InRange(row.ColumnDefinitions[0].ActualWidth, 60, 300);
+                        if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } output)
+                            RunDesignReviewTests.Capture(view, output, $"gateway-designer-links-{width}", (int)view.ActualWidth, 1);
+                    }
+
+                    var draft = new PipelineDraft(new ConfigurationForm(documents, path, "orchestrator"), "ci");
+                    draft.SetGatewayTarget("check", false, "report");
+                    view.SelectStage("build-gate");
+                    canvas = Descendants(view).OfType<Canvas>().Single(item => item.Children.OfType<Button>().Any());
+                    gate = canvas.Children.OfType<Button>().Single(button => Equals(button.Tag, "build-gate"));
+                    var move = gate.ContextMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Переместить…"));
+                    move.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    var start = Descendants(view).OfType<Button>().Single(button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == "В начало группы");
+                    var moveLink = new DataObject("V8Ci.Pipeline.Stage", "build-gate");
+                    Assert.Equal(DragDropEffects.Move, RaiseDrag(start, moveLink, DragDrop.DragOverEvent).Effects);
+                    Assert.True(RaiseDrag(start, moveLink, DragDrop.DropEvent).Handled);
+                    Assert.Empty(draft.ReadGateway("build-gate").Needs);
+                    Assert.Empty(draft.ReadGateway("build-gate").Checked);
+                    Assert.Equal(["build"], draft.ReadGateway("build-gate").Yes);
+                    Assert.True(Array.FindIndex(draft.Steps.ToArray(), step => step.Id == "build-gate") <
+                        Array.FindIndex(draft.Steps.ToArray(), step => step.Id == "report"));
+
+                    canvas = Descendants(view).OfType<Canvas>().Single(item => item.Children.OfType<Button>().Any());
+                    var report = canvas.Children.OfType<Button>().Single(button => Equals(button.Tag, "report"));
+                    var link = new DataObject("V8Ci.Pipeline.GatewayPort", ("build-gate", false));
+                    var drop = RaiseDrag(report, link, DragDrop.DropEvent);
+                    Assert.True(drop.Handled);
+                    Assert.Equal(DragDropEffects.Link, drop.Effects);
+                    Assert.Equal(["report"], draft.ReadGateway("build-gate").No);
+                    Assert.Equal(["va"], draft.ReadGateway("check").No);
+
+                    // The same target transfer must work through the property panel.
+                    draft.SetGatewayTarget("check", false, "report");
+                    view.SelectStage("build-gate");
+                    var requireUnit = Descendants(view).OfType<CheckBox>().Single(box =>
+                        System.Windows.Automation.AutomationProperties.GetName(box) == "Дождаться — YAxUnit");
+                    requireUnit.IsChecked = true;
+                    var requireVa = Descendants(view).OfType<CheckBox>().Single(box =>
+                        System.Windows.Automation.AutomationProperties.GetName(box) == "Дождаться — Vanessa 1");
+                    requireVa.IsChecked = true;
+                    var noReport = Descendants(view).OfType<CheckBox>().Single(box =>
+                        System.Windows.Automation.AutomationProperties.GetName(box) == "Нет → Отчеты Allure");
+                    noReport.IsChecked = true;
+                    Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Content, "Применить")));
+                    Assert.Equal(["unit", "va"], draft.ReadGateway("build-gate").Checked);
+                    Assert.Equal(["report"], draft.ReadGateway("build-gate").No);
+                    Assert.Equal(["va"], draft.ReadGateway("check").No);
+                    canvas = Descendants(view).OfType<Canvas>().Single(item => item.Children.OfType<Button>().Any());
+                    report = canvas.Children.OfType<Button>().Single(button => Equals(button.Tag, "report"));
+                    report.ContextMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Переместить…"))
+                        .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    var afterBuild = Descendants(view).OfType<Button>().Single(button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == "↓ После Сборка CF");
+                    var reportDrag = new DataObject("V8Ci.Pipeline.Stage", "report");
+                    Assert.Equal(DragDropEffects.Move, RaiseDrag(afterBuild, reportDrag, DragDrop.DragOverEvent).Effects);
+                    Assert.True(RaiseDrag(afterBuild, reportDrag, DragDrop.DropEvent).Handled);
+                    Assert.Contains("build", draft.Steps.Single(step => step.Id == "report").Needs);
+                    Assert.DoesNotContain("report", draft.Steps.Single(step => step.Id == "build").Needs);
+                    if (Environment.GetEnvironmentVariable("V8CI_RUN_DESIGN_REVIEW") is { } resultOutput)
+                    {
+                        view.SelectStage("build-gate");
+                        window.UpdateLayout();
+                        RunDesignReviewTests.Capture(view, resultOutput, "gateway-cf-then-allure", (int)view.ActualWidth, 1);
+                    }
+                    canvas = Descendants(view).OfType<Canvas>().Single(item => item.Children.OfType<Button>().Any());
+                    report = canvas.Children.OfType<Button>().Single(button => Equals(button.Tag, "report"));
+                    report.ContextMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Переместить…"))
+                        .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    var resultStart = Descendants(view).OfType<Button>().Single(button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == "В начало результата");
+                    Assert.True(RaiseDrag(resultStart, reportDrag, DragDrop.DropEvent).Handled);
+                    Assert.DoesNotContain("build", draft.Steps.Single(step => step.Id == "report").Needs);
+                    Assert.Equal(["report"], draft.ReadGateway("build-gate").No);
+                }
+                finally { window.Close(); }
+            });
+        }
+        finally { Directory.Delete(root, true); }
+
+        static IEnumerable<(Point A, Point B)> Segments(Point[] points) => points.Zip(points.Skip(1)).Where(pair => pair.First != pair.Second);
+        static bool Overlap(double a, double b, double c, double d) =>
+            Math.Max(Math.Min(a, b), Math.Min(c, d)) < Math.Min(Math.Max(a, b), Math.Max(c, d));
+    }
+
+    [Fact]
+    public async Task GatewayCanBeAddedRenamedConnectedMovedDeletedAndRestored()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-editor-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, """
+                version: 2
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: unit, step: v8.test.yaxunit, needs: [prep]}
+                      - {id: cf, step: v8.make.cf, needs: [unit]}
+                      - {id: cfe, step: v8.make.cfe, needs: [unit]}
+                      - {id: notify, step: notify.send}
+                      - {id: cleanup, step: v8.cleanup}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var draft = new PipelineDraft(form, "ci");
+                var view = new PipelineDesigner(form);
+                var window = new Window { Content = view, Width = 1170, Height = 930, Left = -10000, Top = -10000, ShowInTaskbar = false };
+                try
+                {
+                    window.Show();
+                    Click(GatewayInPalette());
+                    Assert.Empty(window.OwnedWindows);
+                    Assert.DoesNotContain(draft.Steps, item => item.Kind == "gateway");
+                    Named<Button>(view, "↓ После Подготовка базы");
+                    Named<Button>(view, "↓ После YAxUnit");
+                    Assert.DoesNotContain(Descendants(view).OfType<Button>(), button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == "↓ После Очистка после сборки");
+
+                    var target = Named<Button>(view, "↓ После Сборка CF");
+                    var drag = new DataObject("V8Ci.Pipeline.Kind", "gateway");
+                    Assert.Equal(DragDropEffects.Move, RaiseDrag(target, drag, DragDrop.DragOverEvent).Effects);
+                    Assert.True(RaiseDrag(target, drag, DragDrop.DropEvent).Handled);
+
+                    var gate = draft.Steps.Single(stage => stage.Kind == "gateway").Id;
+                    var initial = draft.ReadGateway(gate);
+                    Assert.Equal(["cf"], initial.Needs);
+                    Assert.Equal(["cf"], initial.Checked);
+                    Assert.Empty(initial.Yes);
+                    Assert.Empty(initial.No);
+                    var wait = Named<CheckBox>(view, "Дождаться — Сборка CF");
+                    var requireSuccess = Named<CheckBox>(view, "Требовать успеха — Сборка CF");
+                    Assert.True(wait.IsChecked);
+                    Assert.True(requireSuccess.IsChecked);
+                    requireSuccess.IsChecked = false;
+                    Assert.True(wait.IsChecked);
+                    requireSuccess.IsChecked = true;
+                    Assert.False(Named<CheckBox>(view, "Да → Сборка CF").IsEnabled);
+                    Assert.Contains(FieldValidation.Validate(documents), error => error.ToString().Contains("цель хотя бы для одного выхода"));
+                    Assert.Contains(PipelineSchemeChecks.Inspect(form, draft), issue => issue.Stage == gate && !issue.Warning);
+
+                    const string renamed = "Успешность сборки CF";
+                    Named<TextBox>(view, "Название шлюза").Text = renamed;
+                    Named<CheckBox>(view, "Да → Уведомление").IsChecked = true;
+                    Click(Labeled(view, "Применить"));
+                    Assert.Equal(renamed, draft.ReadGateway(gate).Name);
+                    Assert.Equal(initial.Checked, draft.ReadGateway(gate).Checked);
+                    Assert.Equal(["notify"], draft.ReadGateway(gate).Yes);
+                    var card = StageCard(gate);
+                    Assert.Equal(renamed, System.Windows.Automation.AutomationProperties.GetName(card));
+                    var paletteIcon = Assert.Single(Descendants(GatewayInPalette()).OfType<Viewbox>());
+                    var cardIcon = Assert.Single(Descendants(card).OfType<Viewbox>());
+                    var palettePaths = Assert.IsType<Grid>(paletteIcon.Child).Children.Cast<System.Windows.Shapes.Path>();
+                    var cardPaths = Assert.IsType<Grid>(cardIcon.Child).Children.Cast<System.Windows.Shapes.Path>();
+                    Assert.Equal(palettePaths.Select(path => path.Data), cardPaths.Select(path => path.Data));
+                    Click(Labeled(card, "Нет"));
+                    Click(StageCard("notify"));
+                    Assert.Equal(["notify"], draft.ReadGateway(gate).Yes);
+                    Assert.Empty(draft.ReadGateway(gate).No);
+                    var noLink = new DataObject("V8Ci.Pipeline.GatewayPort", (gate, false));
+                    Assert.Equal(DragDropEffects.None, RaiseDrag(StageCard("prep"), noLink, DragDrop.DragOverEvent).Effects);
+                    Assert.Equal(DragDropEffects.Link, RaiseDrag(StageCard("notify"), noLink, DragDrop.DragOverEvent).Effects);
+                    Assert.True(RaiseDrag(StageCard("notify"), noLink, DragDrop.DropEvent).Handled);
+                    Assert.Empty(draft.ReadGateway(gate).Yes);
+                    Assert.Equal(["notify"], draft.ReadGateway(gate).No);
+
+                    card = StageCard(gate);
+                    var move = card.ContextMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Переместить…"));
+                    move.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    Assert.DoesNotContain(Descendants(view).OfType<Button>(), button =>
+                        System.Windows.Automation.AutomationProperties.GetName(button) == "↓ После Уведомление");
+                    Click(Named<Button>(view, "↓ После Сборка CFE"));
+                    Assert.Equal(["cf", "cfe"], draft.ReadGateway(gate).Needs);
+                    Assert.Equal(["cf", "cfe"], draft.ReadGateway(gate).Checked);
+                    Assert.Equal(["notify"], draft.ReadGateway(gate).No);
+
+                    Click(StageCard(gate));
+                    var remove = Labeled(view, "Удалить этап");
+                    Assert.Equal(Dock.Right, DockPanel.GetDock(remove));
+                    Assert.Equal("PipelineStageHeader", System.Windows.Automation.AutomationProperties.GetAutomationId(remove.Parent));
+                    Click(remove);
+                    Assert.DoesNotContain(draft.Steps, stage => stage.Id == gate);
+                    Assert.Contains("cf", draft.Steps.Single(stage => stage.Id == "notify").Needs);
+                    Assert.Contains("cfe", draft.Steps.Single(stage => stage.Id == "notify").Needs);
+                    Click(StageCard("notify"));
+                    Assert.DoesNotContain(Descendants(view).OfType<TextBlock>(), text => text.Text == "Этап не найден.");
+                    Click(Labeled(view, "↶"));
+                    Assert.Equal(renamed, draft.ReadGateway(gate).Name);
+                    Assert.Equal(["notify"], draft.ReadGateway(gate).No);
+
+                    Click(GatewayInPalette());
+                    Click(Named<Button>(view, "↓ После YAxUnit"));
+                    var added = draft.Steps.Single(stage => stage.Kind == "gateway" && stage.Id != gate).Gateway!;
+                    Assert.Equal("checks", added.Phase);
+                    Assert.Equal(["unit"], added.Needs);
+                    Assert.Empty(added.Yes);
+                    Assert.Empty(added.No);
+                }
+                finally { window.Close(); }
+
+                Button StageCard(string id) => Descendants(view).OfType<Canvas>()
+                    .SelectMany(canvas => canvas.Children.OfType<Button>()).Single(button => Equals(button.Tag, id));
+
+                Button GatewayInPalette() => Descendants(view).OfType<Button>()
+                    .Single(button => Equals(button.Tag, "gateway") && button.Parent is StackPanel);
+            });
+        }
+        finally { Directory.Delete(root, true); }
+
+        static Button Labeled(DependencyObject root, string caption) =>
+            Descendants(root).OfType<Button>().Single(button => Equals(button.Content, caption));
+
+        static T Named<T>(DependencyObject root, string caption) where T : DependencyObject =>
+            Descendants(root).OfType<T>().Single(item => System.Windows.Automation.AutomationProperties.GetName(item) == caption);
+
+    }
+
+    [Fact]
+    public async Task GatewayInputIsUnavailableInThePaletteAndDependencySelector()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-stage-placement-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            await File.WriteAllTextAsync(path, """
+                version: 2
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: syntax, step: v8.syntax, needs: [prep]}
+                      - {id: gate, step: gateway, phase: checks, needs: [syntax], then: [unit]}
+                      - {id: unit, step: v8.test.yaxunit}
+                      - {id: sonar, step: sonar.scan}
+                      - {id: cleanup, step: v8.cleanup}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var view = new PipelineDesigner(form);
+                var stage = Descendants(view).OfType<Canvas>().SelectMany(canvas => canvas.Children.OfType<Button>())
+                    .Single(button => Equals(button.Tag, "sonar"));
+                Click(stage);
+                var parentSelector = Descendants(view).OfType<ComboBox>().Single(box =>
+                    System.Windows.Automation.AutomationProperties.GetName(box) == "Запускать блок после");
+                var choices = parentSelector.Items.Cast<KeyValuePair<string, string>>().Select(choice => choice.Key).ToArray();
+                Assert.DoesNotContain("syntax", choices);
+                Assert.DoesNotContain("gate", choices);
+                Assert.Contains("unit", choices);
+
+                var paletteItem = Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "v8.test.va"));
+                Click(paletteItem);
+                var targets = Descendants(view).OfType<Button>().ToArray();
+                Assert.Contains(targets, button => Equals(button.ToolTip, "Вставить рядом как параллельную проверку"));
+                Assert.DoesNotContain(targets, button => Equals(button.Content, "↓ После Синтаксис"));
+                Assert.DoesNotContain(targets, button => Equals(button.Content, "↓ После gate"));
+                var allowed = Assert.Single(targets, button => Equals(button.Content, "↓ После YAxUnit"));
+                var data = new DataObject("V8Ci.Pipeline.Kind", "v8.test.va");
+                Assert.Equal(DragDropEffects.Move, RaiseDrag(allowed, data, DragDrop.DragOverEvent).Effects);
+                Click(allowed);
+                var draft = new PipelineDraft(form, "ci");
+                Assert.Equal("unit", draft.Predecessor(draft.Steps.Single(step => step.Kind == "v8.test.va").Id));
+                Assert.Equal(["syntax"], draft.ReadGateway("gate").Needs);
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task ParallelInsertionCannotSplitPreparationThatFeedsAGateway()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-preparation-placement-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            var original = """
+                version: 2
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: gate, step: gateway, phase: checks, needs: [prep], then: [unit]}
+                      - {id: unit, step: v8.test.yaxunit}
+                      - {id: cleanup, step: v8.cleanup}
+                """;
+            await File.WriteAllTextAsync(path, original);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var draft = new PipelineDraft(form, "ci");
+                foreach (var target in new[] { null, PipelineDraft.BranchBefore, PipelineDraft.BranchBefore + "unit" })
+                    Assert.Throws<InvalidOperationException>(() => draft.Insert("v8.test.va", target));
+                Assert.Equal(original, form.Document.Draft);
+                Assert.False(draft.CanUndo);
+
+                var view = new PipelineDesigner(form);
+                Click(Descendants(view).OfType<Button>().Single(button => Equals(button.Tag, "v8.test.va")));
+                var targets = Descendants(view).OfType<Button>().ToArray();
+                Assert.DoesNotContain(targets, button => Equals(button.ToolTip, "Вставить рядом как параллельную проверку"));
+                Assert.Contains(targets, button => Equals(button.Content, "↓ После YAxUnit"));
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task MovingAParallelCheckKeepsThePreparationRouteThroughTheGateway()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-check-move-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            var original = """
+                version: 2
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: gate, step: gateway, phase: checks, needs: [prep], then: [unit]}
+                      - {id: unit, step: v8.test.yaxunit}
+                      - {id: syntax, step: v8.syntax, needs: [unit]}
+                      - {id: cleanup, step: v8.cleanup}
+                """;
+            await File.WriteAllTextAsync(path, original);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var draft = new PipelineDraft(form, "ci");
+                Assert.Throws<InvalidOperationException>(() => draft.Move("syntax", PipelineDraft.BranchBefore));
+                Assert.Throws<InvalidOperationException>(() => draft.Move("syntax", PipelineDraft.BranchBefore + "unit"));
+                Assert.Equal(original, form.Document.Draft);
+                Assert.False(draft.CanUndo);
+
+                var view = new PipelineDesigner(form);
+                PreviewMove("syntax");
+                Assert.Empty(ParallelTargets());
+                PreviewMove("unit");
+                var target = ParallelTargets().First();
+                var data = new DataObject("V8Ci.Pipeline.Stage", "unit");
+                Assert.Equal(DragDropEffects.Move, RaiseDrag(target, data, DragDrop.DragOverEvent).Effects);
+                Click(target);
+                Assert.True(form.Document.IsDirty);
+                Assert.Equal(["prep"], draft.ReadGateway("gate").Needs);
+                Assert.Equal(["unit"], draft.ReadGateway("gate").Yes);
+                Assert.Equal("unit", draft.Predecessor("syntax"));
+
+                void PreviewMove(string id)
+                {
+                    var stage = Descendants(view).OfType<Canvas>().SelectMany(canvas => canvas.Children.OfType<Button>())
+                        .Single(button => Equals(button.Tag, id));
+                    var move = stage.ContextMenu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Переместить…"));
+                    move.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                }
+
+                IEnumerable<Button> ParallelTargets() => Descendants(view).OfType<Button>()
+                    .Where(button => Equals(button.ToolTip, "Вставить рядом как параллельную проверку"));
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("success_of", "[null]")]
+    [InlineData("then", "[42]")]
+    [InlineData("else", "[{wrong: target}]")]
+    [InlineData("needs", "[false]")]
+    [InlineData("phase", "42")]
+    [InlineData("name", "false")]
+    [InlineData("name", "{wrong: label}")]
+    public async Task InvalidGatewayFieldKeepsTheDraftAndShowsTheDiagnostic(string field, string invalid)
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-invalid-references-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            var extra = field switch { "needs" => "then: [unit]", "then" => "needs: [prep]", _ => "needs: [prep], then: [unit]" };
+            if (field != "phase") extra = "phase: checks, " + extra;
+            var original = $$"""
+                version: 2
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: gate, step: gateway, {{extra}}, {{field}}: {{invalid}}}
+                      - {id: unit, step: v8.test.yaxunit}
+                      - {id: cleanup, step: v8.cleanup}
+                """;
+            await File.WriteAllTextAsync(path, original);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+            Sta.Run(() =>
+            {
+                var form = new ConfigurationForm(documents, path, "orchestrator");
+                var draft = new PipelineDraft(form, "ci");
+                Assert.Equal([field], draft.Steps.Single(step => step.Id == "gate").InvalidFields);
+                Assert.Contains(PipelineSchemeChecks.Inspect(form, draft),
+                    issue => issue.Stage == "gate" && !issue.Warning && issue.Message.Contains(field));
+
+                var view = new PipelineDesigner(form);
+                var gate = Descendants(view).OfType<Canvas>().SelectMany(canvas => canvas.Children.OfType<Button>())
+                    .Single(button => Equals(button.Tag, "gate"));
+                Click(gate);
+                Assert.Contains(Descendants(view).OfType<TextBlock>(),
+                    text => text.Text == PipelineDraft.InvalidFieldMessage(field));
+                Assert.Throws<InvalidOperationException>(() => draft.SetDescription("Другая схема"));
+                Assert.Equal(original, form.Document.Draft);
+                Assert.Equal(original, File.ReadAllText(path));
+            });
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static DragEventArgs RaiseDrag(Button target, IDataObject data, RoutedEvent routedEvent)
+    {
+        var constructor = typeof(DragEventArgs).GetConstructor(
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic, null,
+            [typeof(IDataObject), typeof(DragDropKeyStates), typeof(DragDropEffects), typeof(DependencyObject), typeof(Point)], null)!;
+        var args = (DragEventArgs)constructor.Invoke([data, DragDropKeyStates.LeftMouseButton, DragDropEffects.Move, target, new Point()]);
+        args.RoutedEvent = routedEvent;
+        target.RaiseEvent(args);
+        return args;
     }
 
     private static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));

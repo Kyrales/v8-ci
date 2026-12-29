@@ -182,6 +182,232 @@ fn cli_cleanup_pending_publishes_partial_report_and_blocks_unverified_cleanup() 
 }
 
 #[test]
+fn cli_gateway_recovers_partial_report_or_cleanup_after_unsafe_resource_skip() {
+    for (route, report_selected, unstarted_build, skipped_nested_build) in [
+        ("then", true, false, false), ("else", false, false, false),
+        ("else", true, true, false), ("then", false, true, false),
+        ("then", true, false, true), ("else", false, false, true),
+    ] {
+        let routing = if unstarted_build {
+            format!("
+      - {{id: gate, step: gateway, phase: result, needs: [build], {route}: [report]}}
+      - {{id: build, step: v8.make.cf, needs: [unit]}}")
+        } else if skipped_nested_build {
+            format!("
+      - {{id: nested, step: gateway, phase: result, needs: [gate], {route}: [build]}}
+      - {{id: gate, step: gateway, phase: result, needs: [unit], then: [nested], else: [report]}}
+      - {{id: build, step: v8.make.cf}}")
+        } else {
+            format!("
+      - {{id: nested, step: gateway, phase: result, needs: [gate], {route}: [report]}}
+      - {{id: gate, step: gateway, phase: result, needs: [unit], then: [nested]}}")
+        };
+        let report_needs = if skipped_nested_build { ", needs: [build]" } else { "" };
+        let yaml = format!(
+            r#"
+      - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}
+{routing}
+      - {{id: report, step: report.publish{report_needs}}}
+      - {{id: cleanup, step: v8.cleanup}}
+"#
+        );
+        let GatewayContinuationFixture { temp, binary, policy, context, first, runner } =
+            gateway_continuation_fixture(&yaml, "unit");
+        let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+        let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+        assert_eq!(state["states"]["gate"]["state"], "pending");
+        state["lifecycle"] = serde_json::json!({"phase": "cleanup-pending"});
+        state["graph_recovery"] = serde_json::json!({"exit": "infra", "report": null, "cleanup": null});
+        state["cumulative_exit"] = "infra".into();
+        if unstarted_build {
+            assert_eq!(state["states"]["build"]["state"], "pending");
+        } else {
+            state["states"]["gate"] = serde_json::json!({
+                "state": "skipped", "reason": {
+                    "code": "policy", "message": "consumer resources are not confirmed quiescent"
+                }
+            });
+            state["states"]["report"] = serde_json::json!({
+                "state": "skipped", "reason": {
+                    "code": "gateway", "message": "gateway did not choose an output"
+                }
+            });
+            state["states"]["nested"] = state["states"]["report"].clone();
+            if skipped_nested_build {
+                state["states"]["build"] = state["states"]["report"].clone();
+            }
+        }
+        let docker_identity = serde_json::json!({
+            "context": "fake-context", "endpoint": "tcp://unsupported:2375", "image_id": "sha256:fake"
+        });
+        state["docker_identity"] = docker_identity.clone();
+        state["cleanup_blockers"] = serde_json::json!([{
+            "step": "unit", "attempt": 1, "consumer": null, "docker_test": true
+        }]);
+        state["container_observations"] = serde_json::json!([{
+            "stage": "unit", "attempt": 1, "operation": uuid::Uuid::new_v4(),
+            "id": "", "name": "owned-test-container", "docker": docker_identity,
+            "step_label": "v8-test-yaxunit-attempt-1",
+        }]);
+        fs::write(&run, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        let docker = fake_docker(&temp);
+        let marker = temp.path().join("recoverable-container");
+        let run_id = run.parent().unwrap().file_name().unwrap().to_string_lossy();
+        fs::write(
+            &marker,
+            format!("{}|/owned-test-container|{run_id}|v8-test-yaxunit-attempt-1", "a".repeat(64)),
+        ).unwrap();
+
+        let command = |target: &str| {
+            let mut command = Command::new(&binary);
+            command.env("V8_CI_RUNNER", &runner).env("V8_CI_DOCKER", &docker).args([
+                "--policy", policy.to_str().unwrap(), "continue",
+                "--context", context.to_str().unwrap(), "--through", target,
+            ]);
+            command
+        };
+        if report_selected {
+            let rejected = command("v8.cleanup").assert().code(3);
+            let stderr = String::from_utf8_lossy(&rejected.get_output().stderr);
+            assert!(stderr.contains("publish the partial report"), "{stderr}");
+        }
+        let next = temp.path().join("exports/next");
+        let report = || command("report.publish")
+            .args(["--handoff", first.to_str().unwrap(), "--handoff-out", next.to_str().unwrap()])
+            .assert()
+            .code(3);
+        if unstarted_build && report_selected {
+            for started in ["ready", "running", "pending"] {
+                let mut interrupted = state.clone();
+                interrupted["states"]["build"] = serde_json::json!({"state": started});
+                if started == "pending" {
+                    interrupted["attempt_history"]["build"] = serde_json::json!([
+                        {"attempt": 1, "outcome": "infra-failed", "duration_ms": 1}
+                    ]);
+                }
+                fs::write(&run, serde_json::to_vec_pretty(&interrupted).unwrap()).unwrap();
+                let rejected = report();
+                let stderr = String::from_utf8_lossy(&rejected.get_output().stderr);
+                assert!(stderr.contains("requires a selected gateway route"), "{stderr}");
+                assert!(!next.exists());
+            }
+            fs::write(&run, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        }
+        let report = report();
+        if report_selected {
+            assert!(next.join("handoff.json").exists(), "{:?}", report.get_output());
+        } else {
+            let stderr = String::from_utf8_lossy(&report.get_output().stderr);
+            assert!(stderr.contains("requires a selected gateway route"), "{stderr}");
+            assert!(!next.exists());
+        }
+        let cleanup = command("v8.cleanup").assert().code(3);
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+        assert_eq!(state["lifecycle"]["phase"], "terminal", "{:?}", cleanup.get_output());
+        assert!(!marker.exists());
+        assert_eq!(state["states"]["gate"]["state"], if unstarted_build { "pending" } else { "skipped" });
+        if unstarted_build {
+            assert_eq!(state["states"]["build"]["state"], "pending");
+        }
+        if skipped_nested_build {
+            assert_eq!(state["states"]["build"]["state"], "skipped");
+        }
+        assert_eq!(state["graph_recovery"]["report"]["state"] == "complete", report_selected);
+    }
+}
+
+#[test]
+fn cli_gateway_continuation_and_preflight_ignore_only_the_saved_excluded_route() {
+    let yaml = "
+      - {id: syntax, step: v8.syntax, needs: [prep]}
+      - {id: gate, step: gateway, phase: checks, needs: [syntax], else: [unit]}
+      - {id: unit, step: v8.test.yaxunit, needs: [prep]}
+      - {id: cleanup, step: v8.cleanup}
+";
+    for frontier in ["syntax", "gate"] {
+        let GatewayContinuationFixture { temp, binary, policy, context, first, runner } =
+            gateway_continuation_fixture(yaml, frontier);
+        let run = find_file_option(&temp.path().join("state"), "run.json").unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+        assert_eq!(state["states"]["unit"]["state"], "pending");
+        let saved_yes = frontier == "gate";
+        assert_eq!(state["gateway_decisions"]["gate"]["branch"] == "yes", saved_yes);
+        for (action, input) in [
+            (&["validate", "--staged"][..], "--handoff-in"),
+            (&["continue"][..], "--handoff"),
+        ] {
+            let invocation = Command::new(&binary)
+                .env("V8_CI_RUNNER", &runner)
+                .args(["--policy", policy.to_str().unwrap()])
+                .args(action)
+                .args([
+                    "--context", context.to_str().unwrap(), "--through", "v8.cleanup",
+                    input, first.to_str().unwrap(),
+                ])
+                .assert();
+            if saved_yes {
+                invocation.success();
+            } else {
+                let rejected = invocation.code(2);
+                let stderr = String::from_utf8_lossy(&rejected.get_output().stderr);
+                assert!(stderr.contains("unit"), "{stderr}");
+            }
+        }
+        if saved_yes {
+            let state: serde_json::Value = serde_json::from_slice(&fs::read(&run).unwrap()).unwrap();
+            assert_eq!(state["states"]["unit"]["reason"]["code"], "gateway");
+            assert_eq!(state["lifecycle"]["phase"], "terminal");
+        }
+    }
+}
+
+struct GatewayContinuationFixture {
+    temp: tempfile::TempDir,
+    binary: std::path::PathBuf,
+    policy: std::path::PathBuf,
+    context: std::path::PathBuf,
+    first: std::path::PathBuf,
+    runner: std::path::PathBuf,
+}
+
+fn gateway_continuation_fixture(steps: &str, frontier: &str) -> GatewayContinuationFixture {
+    let temp = tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    for dir in ["workspace/src", "state", "exports", "locks", "tools"] {
+        fs::create_dir_all(temp.path().join(dir)).unwrap();
+    }
+    let binary = temp.path().join("tools")
+        .join(if cfg!(windows) { "v8-ci.exe" } else { "v8-ci" });
+    fs::copy(Command::cargo_bin("v8-ci").unwrap().get_program(), &binary).unwrap();
+    let runner = fake_runner(&temp, "success");
+    fs::write(workspace.join("seed.1CD"), b"seed").unwrap();
+    fs::write(workspace.join("v8project.yaml"), "format: EDT\nworkPath: build\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\n").unwrap();
+    let config = workspace.join("v8ci.yaml");
+    fs::write(&config, format!(
+        "version: 2\ndefault_pipeline: ci\nscheduling: {{max_parallel: 2}}\ninfobase: {{type: file, seed: seed.1CD}}\npipelines:\n  ci:\n    steps:\n      - {{id: prep, step: v8.prepare}}\n{steps}"
+    )).unwrap();
+    let policy = temp.path().join("policy.yaml");
+    let slash = |name| temp.path().join(name).to_string_lossy().replace('\\', "/");
+    fs::write(&policy, format!(
+        "continuation:\n  managed_state_roots: {{default: '{}'}}\n  ci_export_roots: ['{}']\n  durable_lock_root: '{}'\n  runner_instance_id: gateway-test\n  process_lease: 30s\n  max_handoff_bytes: 1048576\n  max_handoff_files: 64\n  max_handoff_file_bytes: 524288\n  trusted_tool_roots: ['{}']\n",
+        slash("state"), slash("exports"), slash("locks"), slash("tools")
+    )).unwrap();
+    let context = temp.path().join("context.json");
+    fs::write(&context, r#"{"provider":"gitflic","project":"https://gitflic.ru/company/gateway-test","pipeline_id":"42","commit_sha":"0123456789abcdef","ref_name":"main","ref_kind":"branch"}"#).unwrap();
+    let first = temp.path().join("exports/first");
+    Command::new(&binary)
+        .env("V8_CI_RUNNER", &runner)
+        .args([
+            "--config", config.to_str().unwrap(), "--policy", policy.to_str().unwrap(),
+            "run", "ci", "--context", context.to_str().unwrap(), "--through", frontier,
+            "--handoff-out", first.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    GatewayContinuationFixture { temp, binary, policy, context, first, runner }
+}
+
+#[test]
 fn cli_cleanup_recovers_when_docker_removes_the_container_before_inspect() {
     graph_segment_then_report("--before", "report.publish", "cleanup-pending-vanished");
 }

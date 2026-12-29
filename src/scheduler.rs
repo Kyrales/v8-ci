@@ -1,5 +1,5 @@
 use crate::domain::{
-    AppExitCode, Dependency, Plan, PlanNode, PlanPrefix, ReasonCode, StateReason, StepId,
+    AppExitCode, Dependency, GatewayBranch, Plan, PlanNode, PlanPrefix, ReasonCode, StateReason, StepId,
     StepOrdinal, StepPayload, StepState, aggregate_exit,
 };
 use crate::progress::{ProgressLevel, ProgressReporter, format_duration};
@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use tokio_util::sync::CancellationToken;
 
+mod gateway;
+
+pub(crate) const UNSAFE_RESOURCE_SKIP: &str = "consumer resources are not confirmed quiescent";
 mod graph;
 pub use graph::{GraphStage, GraphStepExecutor, GraphWorkerResult};
 
@@ -934,12 +937,18 @@ impl<'store> Scheduler<'store> {
                 if statuses.get(node.id()) != Some(&NodeStatus::Pending) {
                     continue;
                 }
-                match dependency_status(node, statuses, outcomes) {
+                match dependency_status(node, statuses, outcomes, |id| self.store.gateway_branch(id)) {
                     DependencyStatus::Waiting => {}
                     DependencyStatus::Ready => {
                         self.store.transition(node.id(), StepState::Ready)?;
                         statuses.insert(node.id().clone(), NodeStatus::Ready);
                         ready.insert((node.ordinal(), node.id().clone()));
+                        changed = true;
+                    }
+                    DependencyStatus::Excluded { controller, branch, via } => {
+                        let outcome =
+                            gateway::excluded(self.store, plan, &controller, branch, &via, outcomes);
+                        self.terminalize_without_execution(node.id(), outcome, statuses, outcomes).await?;
                         changed = true;
                     }
                     DependencyStatus::Blocked(producer) => {
@@ -1027,6 +1036,11 @@ enum DependencyStatus {
     Waiting,
     Ready,
     Blocked(StepId),
+    Excluded {
+        controller: StepId,
+        branch: GatewayBranch,
+        via: Vec<StepId>,
+    },
 }
 
 fn dependency_skip_reason(
@@ -1054,9 +1068,28 @@ fn dependency_status(
     node: &PlanNode,
     statuses: &BTreeMap<StepId, NodeStatus>,
     outcomes: &BTreeMap<StepId, StepExecutionOutcome>,
+    mut route: impl FnMut(&StepId) -> Option<GatewayBranch>,
 ) -> DependencyStatus {
     for dependency in node.dependencies() {
+        if let Dependency::Gateway { controller, branch, via } = dependency {
+            if !statuses.get(controller).is_some_and(NodeStatus::is_terminal) {
+                return DependencyStatus::Waiting;
+            }
+            if !dependency.gateway_admits_with(route(controller), |id| {
+                matches!(outcomes.get(id), Some(StepExecutionOutcome::Skipped { cause })
+                    if cause.code == ReasonCode::Gateway)
+            }) {
+                return DependencyStatus::Excluded {
+                    controller: controller.clone(),
+                    branch: *branch,
+                    via: via.clone(),
+                };
+            }
+        }
+    }
+    for dependency in node.dependencies() {
         match dependency {
+            Dependency::Gateway { .. } => {}
             Dependency::Artifact { producer, .. } => match statuses.get(producer) {
                 Some(NodeStatus::Terminal)
                     if outcomes.get(producer) == Some(&StepExecutionOutcome::Succeeded) => {}
@@ -1139,7 +1172,7 @@ fn execute_with_retry<'a>(
     Box::pin(async move {
         let retries = match node.payload() {
             StepPayload::BuiltIn { kind, retry, .. } if kind.is_test() => *retry,
-            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier => 0,
+            StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier | StepPayload::Gateway(_) => 0,
         };
         let mut retries_left = retries;
         let mut attempts = Vec::new();
@@ -1267,7 +1300,7 @@ async fn execute_with_retry_store(
 ) -> StepExecutionOutcome {
     let retries = match node.payload() {
         StepPayload::BuiltIn { kind, retry, .. } if kind.is_test() => *retry,
-        StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier => 0,
+        StepPayload::BuiltIn { .. } | StepPayload::Exec(_) | StepPayload::VaBarrier | StepPayload::Gateway(_) => 0,
     };
     let mut retries_left = retries;
     let mut attempt = 0;
@@ -1576,7 +1609,9 @@ async fn finish_stage(
             }
         }
         progress.emit(
-            if name == "succeeded" {
+            if name == "succeeded"
+                || matches!(outcome, StepExecutionOutcome::Skipped { cause } if cause.code == ReasonCode::Gateway)
+            {
                 ProgressLevel::Info
             } else {
                 ProgressLevel::Error

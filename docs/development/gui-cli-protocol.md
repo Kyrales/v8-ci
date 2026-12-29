@@ -145,3 +145,5 @@ lease availability and current candidate eligibility; its actions are a point
 in time preview. Actual deletion performs a fresh scan, acquires each run lease
 and rechecks its eligibility and confinement. It never consumes a cached preview
 as deletion authorization. Example fixture: `tests/fixtures/gui/clean-preview.json`.
+
+В графе со шлюзами `step.type: gateway` содержит `phase`, `name`, `inputs`, `checked`, `yes` и `no`. Зависимость `gateway` задаёт `controller` и ожидаемый `branch` со значением `yes` или `no`. В `run.json` необязательный объект `gateway_decisions` сопоставляет id шлюза с `branch`, `inputs` (состояния по id) и `targets`. Для исключённого шлюза решение отсутствует.

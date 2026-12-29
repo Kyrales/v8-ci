@@ -1479,7 +1479,7 @@ fn retains_explicit_exec_payload_with_unique_identity_and_no_dependencies() {
             assert_eq!(spec.cwd, PathBuf::from("project/subdir"));
             assert_eq!(spec.timeout, None);
         }
-        StepPayload::BuiltIn { .. } | StepPayload::VaBarrier => {
+        StepPayload::BuiltIn { .. } | StepPayload::VaBarrier | StepPayload::Gateway(_) => {
             panic!("expected retained exec payload")
         }
     }
@@ -1799,4 +1799,60 @@ fn expanded_scoped_snapshot_keeps_its_va_barrier() {
     let encoded = serde_json::to_vec(&ExecutablePlanSnapshot::from_plan(&plan)).unwrap();
     let restored = ExecutablePlanSnapshot::decode_strict(&encoded).unwrap().into_plan().unwrap();
     assert_eq!(serde_json::to_value(restored).unwrap(), serde_json::to_value(plan).unwrap());
+}
+
+#[test]
+fn gateway_plan_edges() {
+    let source = format!("{}\ninfobase: {{type: file}}\n", include_str!("fixtures/config/pipeline-gateway.yaml"));
+    let structure = selection_structure(&source).unwrap();
+    let catalog = Planner::catalog(&structure).unwrap();
+    let va = catalog.nodes.iter().find(|node| node.id == id("va")).unwrap();
+    assert!(va.required_ids.contains(&id("gate1")));
+    assert!(va.required_ids.contains(&id("unit")));
+    let raw = serde_yaml::from_str(&source).unwrap();
+    let config = v8_ci::config::resolve_config_for_selection(
+        raw,
+        Selection::default(),
+        &catalog,
+        &only(&["prep", "unit", "gate1", "va"]),
+        &HostPolicy::deny_all(),
+    ).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    let gate = plan.node(&id("gate1")).unwrap();
+    let StepPayload::Gateway(definition) = gate.payload() else { panic!("expected gateway") };
+    assert_eq!(definition.checked, [id("unit")]);
+    let completions = [Completion::artifact_succeeded(id("prep")), Completion::succeeded(id("unit")), Completion::succeeded(id("gate1"))];
+    assert!(!plan.ready_after(&completions).contains(&id("va")));
+    assert!(plan.ready_after_with_routes(&completions, &BTreeMap::from([(id("gate1"), v8_ci::domain::GatewayBranch::Yes)])).contains(&id("va")));
+    v8_ci::domain::ExecutablePlanSnapshot::from_plan(&plan).into_plan().unwrap();
+    for invalid in [
+        source.replace("then: [va]", "then: [prep]"),
+        source.replace("then: [va]", "then: [report]").replace("needs: [unit]", "needs: [report]"),
+    ] {
+        assert!(selection_structure(&invalid).and_then(|topology| Planner::catalog(&topology).map_err(|error|
+            v8_ci::config::ConfigError::InvalidGraphInput { step: "gate1".into(), required: error.to_string() }
+        )).is_err());
+    }
+}
+
+#[test]
+fn gateway_end_to_end_continuation_without_infobase() {
+    let source = r#"
+version: 2
+default_pipeline: ci
+pipelines:
+  ci:
+    steps:
+      - {id: sonar, step: sonar.scan}
+      - {id: gate, step: gateway, phase: result, needs: [sonar], then: [notify]}
+      - {id: notify, step: notify.send}
+"#;
+    let config = v8_ci::config::resolve_config_for_segment(
+        serde_yaml::from_str(source).unwrap(),
+        Selection::default(),
+        &[StepKind::NotifySend],
+        &HostPolicy::deny_all(),
+    ).unwrap();
+    let plan = Planner::build(&config, "ci").unwrap();
+    assert!(plan.node(&id("gate")).is_some());
 }

@@ -17,6 +17,7 @@ public partial class PipelineDesigner : UserControl
 {
     private static readonly (string Kind, string Label, string Icon, string Category)[] Palette =
     [
+        ("gateway", "Шлюз", "gateway", ""),
         ("v8.prepare", "Подготовка базы", "prep", "Подготовка"),
         ("v8.syntax", "Синтаксис", "syntax", "Проверки"),
         ("v8.test.yaxunit", "YAxUnit", "unit", "Проверки"),
@@ -452,7 +453,9 @@ public partial class PipelineDesigner : UserControl
         string? group = null;
         foreach (var (kind, label, icon, category) in Palette)
         {
-            if (group != category)
+            var isGateway = kind == "gateway";
+            if (isGateway && draft?.CanEdit != true) continue;
+            if (category.Length > 0 && group != category)
             {
                 group = category;
                 var caption = new TextBlock { Text = category, Margin = new Thickness(0, 14, 0, 5), FontSize = 12 };
@@ -460,7 +463,7 @@ public partial class PipelineDesigner : UserControl
                 list.Children.Add(caption);
             }
             var exists = cards.Any(card => card.Kind == kind);
-            var canAdd = !exists || kind is "v8.test.va" or "exec";
+            var canAdd = !exists || kind is "gateway" or "v8.test.va" or "exec";
             var row = new DockPanel();
             var sign = new TextBlock { Text = canAdd ? "+" : "✓", Margin = new Thickness(4, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
             DockPanel.SetDock(sign, Dock.Right);
@@ -512,6 +515,13 @@ public partial class PipelineDesigner : UserControl
 
     private FrameworkElement Scheme(Card[] cards)
     {
+        var gatewayMode = cards.Any(card => card.Kind == "gateway");
+        var routes = new Dictionary<string, (string Source, bool Yes)>(StringComparer.Ordinal);
+        foreach (var gate in cards.Where(card => card.Steps[0].Gateway is not null))
+        {
+            foreach (var target in gate.Steps[0].Gateway!.Yes) routes.TryAdd(target, (gate.Id, true));
+            foreach (var target in gate.Steps[0].Gateway!.No) routes.TryAdd(target, (gate.Id, false));
+        }
         var prepare = cards.FirstOrDefault(card => card.Kind == "v8.prepare");
         var tests = cards.Where(card => card.Kind is "v8.syntax" or "v8.test.yaxunit" or "v8.test.va").Select(card => card.Id).ToArray();
         var effective = cards.Select((card, index) =>
@@ -528,7 +538,7 @@ public partial class PipelineDesigner : UserControl
             };
             return card with
             {
-                Parents = card.Parents.Concat(required).Concat(preceding.Where(item => item.Kind == "exec").Select(item => item.Id))
+                Parents = card.Parents.Concat(required).Concat(routes.TryGetValue(card.Id, out var route) ? [route.Source] : []).Concat(preceding.Where(item => item.Kind == "exec").Select(item => item.Id))
                     .Distinct(StringComparer.Ordinal).ToArray()
             };
         }).ToArray();
@@ -542,17 +552,29 @@ public partial class PipelineDesigner : UserControl
             while (remainingParents.TryPop(out var parent))
                 if (indirect.Add(parent) && parentsById.TryGetValue(parent, out var ancestors))
                     foreach (var ancestor in ancestors) remainingParents.Push(ancestor);
-            return card with { Parents = card.Parents.Where(parent => !indirect.Contains(parent)).ToArray() };
+            return card with { Parents = card.Parents.Where(parent =>
+            {
+                if (!indirect.Contains(parent)) return true;
+                if (card.Steps[0].Gateway is { } inputGate && inputGate.Needs.Contains(parent)) return true;
+                if (!routes.TryGetValue(card.Id, out var route) || route.Source != parent) return false;
+                var gate = effective.First(item => item.Id == parent).Steps[0].Gateway!;
+                var siblings = route.Yes ? gate.Yes : gate.No;
+                return !siblings.Any(sibling => sibling != card.Id &&
+                    (card.Parents.Contains(sibling) || indirect.Contains(sibling)));
+            }).ToArray() };
         }).ToArray();
-        var activeKind = insertion ?? cards.FirstOrDefault(card => card.Id == moving)?.Kind;
+        var movingCard = cards.FirstOrDefault(card => card.Id == moving);
+        var movingGateway = movingCard?.Steps[0].Gateway;
+        var placingGateway = insertion == "gateway" || movingGateway is not null;
+        var activeKind = insertion ?? movingCard?.Kind;
         var activePhase = activeKind is not null && CanPlace(activeKind, cards) ? PipelineDraft.Phase(activeKind) : -1;
         var singleWorker = form!.ReadValue(["scheduling", "max_parallel"])?.ToString() == "1";
         // The CLI runs result stages one at a time, picking the earliest ready stage.
-        bool IsSequential(int phase) => phase == 2 || phase == 1 && singleWorker;
+        bool IsSequential(int phase) => !gatewayMode && (phase == 2 || phase == 1 && singleWorker);
         const double nodeWidth = 176, nodeHeight = 54, phaseLeft = 32, phaseGap = 18;
         var zones = PhaseNames.Select((_, phase) =>
         {
-            var remaining = cards.Where(card => PipelineDraft.Phase(card.Kind) == phase).ToList();
+            var remaining = cards.Where(card => StagePhase(card) == phase).ToList();
             var ids = remaining.Select(card => card.Id).ToHashSet(StringComparer.Ordinal);
             var drawn = new HashSet<string>(StringComparer.Ordinal);
             var rows = new List<Card[]>();
@@ -581,16 +603,18 @@ public partial class PipelineDesigner : UserControl
         clone.Padding = new Thickness(10, 5, 10, 5);
         Put(clone, (width - clone.Width) / 2, 8);
 
+        var graphPoints = new Dictionary<string, Point>(StringComparer.Ordinal);
         var y = 55d;
         Line(new Point(width / 2, 36), new Point(width / 2, y));
         for (var phase = 0; phase < zones.Length; phase++)
         {
             var rows = zones[phase];
             var zoneCards = rows.SelectMany(row => row).ToArray();
-            var armed = activePhase == phase;
+            var armed = movingGateway is not null ? GatewayCanMoveTo(movingCard!, phase, cards)
+                : placingGateway ? phase < 3 : activePhase == phase;
             var pitch = armed ? 92 : 73;
-            var headSlot = armed && phase == 2 ? 35 : 0;
-            var height = rows.Count == 0 ? 56 : 16 + headSlot + rows.Count * pitch;
+            var headSlot = armed && (phase == 2 || placingGateway) ? 35 : 0;
+            var height = rows.Count == 0 ? 56 + headSlot : 16 + headSlot + rows.Count * pitch;
             var outline = new Border
             {
                 Width = width - phaseLeft * 2, Height = height, CornerRadius = new CornerRadius(8),
@@ -630,14 +654,21 @@ public partial class PipelineDesigner : UserControl
             var tailY = y + height - 11;
             if (zoneCards.Length > 0)
             {
-                Line(new Point(width / 2, y), new Point(width / 2, rootY));
-                if (phase < zones.Length - 1)
+                if (!gatewayMode || phase == 0) Line(new Point(width / 2, y), new Point(width / 2, rootY));
+                if (!gatewayMode && phase < zones.Length - 1)
                     Line(new Point(width / 2, tailY), new Point(width / 2, y + height));
             }
             var internalParents = localLinks.Values.SelectMany(parents => parents).ToHashSet(StringComparer.Ordinal);
             foreach (var card in zoneCards)
             {
                 var end = points[card.Id];
+                graphPoints[card.Id] = end;
+                if (gatewayMode)
+                {
+                    if (card.Parents.Count == 0 && card.Kind == "v8.prepare")
+                        Line(new Point(width / 2, rootY), new Point(end.X, rootY), end);
+                    continue;
+                }
                 var parents = localLinks[card.Id].Select(id => points[id]).Where(parent => parent.Y < end.Y).ToArray();
                 if (parents.Length == 0) Line(new Point(width / 2, rootY), new Point(end.X, rootY), end);
                 foreach (var parent in parents)
@@ -656,17 +687,73 @@ public partial class PipelineDesigner : UserControl
                 var caption = card.Kind == "v8.test.va" ? $"{count} {(count == 1 ? "поток" : count < 5 ? "потока" : "потоков")}" :
                     phase == 3 ? null : timeout is { Length: > 1 } && timeout.EndsWith('m') && int.TryParse(timeout[..^1], out _)
                         ? timeout[..^1] + " мин" : timeout;
-                var tile = Button(CardBody(icon, title, caption), () => SelectStage(card.Id));
+                var tile = Button(card.Kind == "gateway" ? GatewayTile(card) : CardBody(icon, title, caption),
+                    () => SelectStage(card.Id));
+                if (gatewayMode)
+                {
+                    tile.AllowDrop = true;
+                    tile.DragOver += (_, args) =>
+                    {
+                        if (args.Data.GetData(GatewayPort) is ValueTuple<string, bool> port)
+                        {
+                            args.Effects = CanConnectGateway(port.Item1, card, cards) ? DragDropEffects.Link : DragDropEffects.None;
+                            args.Handled = true;
+                        }
+                        else if (args.Data.GetData(GatewayContinuation) is string)
+                        {
+                            args.Effects = card.Kind is "notify.send" or "v8.cleanup" ? DragDropEffects.Link : DragDropEffects.None;
+                            args.Handled = true;
+                        }
+                    };
+                    tile.Drop += (_, args) =>
+                    {
+                        if (args.Data.GetData(GatewayPort) is ValueTuple<string, bool> port)
+                        {
+                            var allowed = CanConnectGateway(port.Item1, card, cards);
+                            args.Effects = allowed ? DragDropEffects.Link : DragDropEffects.None;
+                            args.Handled = true;
+                            if (allowed) Change(() => ConnectGateway(port.Item1, port.Item2, card.Id));
+                        }
+                        else if (args.Data.GetData(GatewayContinuation) is string controller &&
+                            cards.FirstOrDefault(item => item.Kind == "notify.send") is { } notify &&
+                            card.Kind is "notify.send" or "v8.cleanup")
+                        {
+                            Change(() => draft!.SetCommonContinuation(controller, notify.Id, card.Kind == "notify.send"));
+                            args.Handled = true;
+                        }
+                    };
+                    if (card.Kind == "notify.send")
+                    {
+                        var menu = new ContextMenu();
+                        foreach (var gate in cards.Where(item => item.Steps[0].Gateway is { Yes.Length: > 0 } value && !value.Yes.Contains(card.Id)))
+                        {
+                            var current = gate.Steps[0].Gateway!;
+                            var shared = current.No.Contains(card.Id);
+                            var item = new MenuItem { Header = (shared ? "Сделать общим после " : "Только выход «Нет» от ") + StageLabel(gate, cards) };
+                            item.Click += (_, _) => Change(() => draft!.SetCommonContinuation(gate.Id, card.Id, shared));
+                            menu.Items.Add(item);
+                        }
+                        if (menu.Items.Count > 0) tile.ContextMenu = menu;
+                    }
+                }
                 System.Windows.Automation.AutomationProperties.SetName(tile, title);
                 tile.Width = phase == 3 ? 198 : nodeWidth;
                 tile.Height = nodeHeight;
                 tile.Tag = card.Id;
                 tile.HorizontalContentAlignment = HorizontalAlignment.Left;
-                stageTiles[card.Id] = tile;
-                UpdateStageTile(tile, card.Id);
-                if (phase is 1 or 2)
+                if (card.Kind == "gateway")
                 {
-                    var menu = new ContextMenu();
+                    tile.Padding = new Thickness(5, 2, 5, 2);
+                    tile.HorizontalContentAlignment = HorizontalAlignment.Center;
+                    tile.Cursor = Cursors.SizeAll;
+                }
+                stageTiles[card.Id] = tile;
+                UpdateStageTile(tile, card.Id, card.Kind == "gateway");
+                if (cards.FirstOrDefault(item => item.Id == selected)?.Steps[0].Gateway?.Checked.Contains(card.Id) == true)
+                    tile.BorderBrush = Brushes.SkyBlue;
+                if (phase is 1 or 2 || card.Kind == "gateway")
+                {
+                    var menu = tile.ContextMenu ?? new ContextMenu();
                     var move = new MenuItem { Header = "Переместить…" };
                     move.Click += (_, _) => PreviewInsertion(StageDrag, card.Id, dragging: false);
                     menu.Items.Add(move);
@@ -675,13 +762,18 @@ public partial class PipelineDesigner : UserControl
                 if (phase is 1 or 2 || CanRemove(card, cards)) EnableDrag(tile, StageDrag, card.Id);
                 var point = points[card.Id];
                 Put(tile, point.X - tile.Width / 2, point.Y);
-                if (armed && phase is 1 or 2 && card.Id != moving)
+                if (armed && (phase is 1 or 2 || placingGateway) && card.Id != moving)
                     AddTarget("↓ После " + title, card.Id, phase, point.X, point.Y + nodeHeight + 3);
             }
 
             if (armed)
             {
-                if (phase == 1 && rows.Count > 0)
+                if (placingGateway)
+                {
+                    if (phase > 0 || !zoneCards.Any(card => card.Kind == "v8.prepare"))
+                        AddTarget("В начало группы", null, phase, width / 2, y + 15);
+                }
+                else if (phase == 1 && rows.Count > 0)
                 {
                     var first = rows[0].Where(card => card.Id != moving).ToArray();
                     for (var i = 0; i <= first.Length; i++)
@@ -712,9 +804,56 @@ public partial class PipelineDesigner : UserControl
                 Put(empty, (width - empty.Width) / 2, y + 20);
             }
 
-            if (phase < zones.Length - 1)
+            if (!gatewayMode && phase < zones.Length - 1)
                 Line(new Point(width / 2, y + height), new Point(width / 2, y + height + phaseGap));
             y += height + phaseGap;
+        }
+        if (gatewayMode)
+        {
+            var links = new List<(string Source, string Target, bool? Yes)>();
+            foreach (var card in cards)
+                foreach (var parent in card.Parents.Where(graphPoints.ContainsKey))
+                    links.Add((parent, card.Id, routes.TryGetValue(card.Id, out var route) && route.Source == parent ? route.Yes : null));
+            var exits = links.ToLookup(link => (link.Source, link.Yes));
+            var entrances = links.ToLookup(link => link.Target);
+            var router = new PipelineLinkRouter(stageTiles.Values.Select(tile =>
+                new Rect(Canvas.GetLeft(tile), Canvas.GetTop(tile), tile.Width, tile.Height)).ToArray(), width);
+            foreach (var link in links.OrderBy(link => graphPoints[link.Target].Y - graphPoints[link.Source].Y))
+            {
+                var source = graphPoints[link.Source];
+                var target = graphPoints[link.Target];
+                var from = exits[(link.Source, link.Yes)].OrderBy(item => graphPoints[item.Target].X).ToArray();
+                var to = entrances[link.Target].OrderBy(item => graphPoints[item.Source].X).ThenBy(item => item.Yes).ToArray();
+                var port = link.Yes is { } yes ? (yes ? -GatewayPortOffset : GatewayPortOffset) : 0;
+                var start = new Point(source.X + port + PortOffset(Array.IndexOf(from, link), from.Length, link.Yes.HasValue ? 38 : 142),
+                    source.Y + nodeHeight);
+                var end = new Point(target.X + PortOffset(Array.IndexOf(to, link), to.Length, 142), target.Y);
+                var points = router.Route(start, end);
+                var ink = link.Yes switch { true => Brushes.MediumAquamarine, false => Brushes.LightCoral, _ => connector };
+                var line = new Polyline { Points = new PointCollection(points), Stroke = ink, StrokeThickness = 1.5, IsHitTestVisible = false };
+                var arrow = new Polygon { Points = new PointCollection([end, new Point(end.X - 4, end.Y - 7), new Point(end.X + 4, end.Y - 7)]),
+                    Fill = ink, IsHitTestVisible = false };
+                drawing.Children.Add(line); Panel.SetZIndex(line, 1);
+                drawing.Children.Add(arrow); Panel.SetZIndex(arrow, 1);
+            }
+            foreach (var card in stageTiles.Values) Panel.SetZIndex(card, 2);
+            var notification = cards.FirstOrDefault(card => card.Kind == "notify.send");
+            var cleanup = cards.FirstOrDefault(card => card.Kind == "v8.cleanup");
+            if (notification is not null)
+            {
+                foreach (var card in cards.Where(card => card.Steps[0].Gateway is { Yes.Length: > 0 } gate &&
+                    !gate.Yes.Contains(notification.Id) &&
+                    gate.Yes.All(id => cards.Any(target => target.Id == id && target.Kind is "v8.make.cf" or "v8.make.cfe"))))
+                {
+                    var gate = card.Steps[0].Gateway!;
+                    var target = gate.No.Contains(notification.Id) ? cleanup : notification;
+                    if (target is null || !gate.Yes.Any(target.Parents.Contains)) continue;
+                    var point = graphPoints[target.Id];
+                    var handle = ContinuationHandle(card.Id);
+                    Put(handle, point.X - 6, point.Y - 16);
+                    Panel.SetZIndex(handle, 3);
+                }
+            }
         }
         drawing.Height = y;
         if (graphSurface is not null) graphSurface.Child = null;
@@ -723,6 +862,9 @@ public partial class PipelineDesigner : UserControl
         graphSurface = Chrome(graphViewport, "BackgroundBrush");
         graphSurface.Background = DotBackground();
         return graphSurface;
+
+        static double PortOffset(int index, int count, double width) =>
+            (index - (count - 1) / 2d) * Math.Min(14, width / Math.Max(1, count - 1));
 
         void Put(UIElement element, double x, double top)
         {
@@ -739,8 +881,10 @@ public partial class PipelineDesigner : UserControl
         void AddTarget(string label, string? target, int phase, double x, double top, bool side = false)
         {
             if (activeKind is null || !CanPlaceAt(activeKind, moving, target, cards)) return;
-            var drop = Button(label, () => ApplyInsertion(target));
-            drop.Width = side ? 30 : 170;
+            if (movingGateway is not null && !GatewayCanMoveAfter(movingCard!, target, phase, cards)) return;
+            object content = placingGateway ? new TextBlock { Text = label, TextTrimming = TextTrimming.CharacterEllipsis } : label;
+            var drop = Button(content, () => ApplyInsertion(target, phase));
+            drop.Width = side ? 30 : placingGateway ? 190 : 170;
             drop.Height = side ? 54 : 26;
             drop.ToolTip = side ? "Вставить рядом как параллельную проверку" : label;
             System.Windows.Automation.AutomationProperties.SetName(drop, side ? "Вставить рядом как параллельную проверку" : label);
@@ -748,6 +892,7 @@ public partial class PipelineDesigner : UserControl
             drop.BorderBrush = new SolidColorBrush(Color.FromRgb(107, 170, 225));
             SetDrop(drop, target, phase, cards);
             Put(drop, x - drop.Width / 2, top);
+            if (placingGateway) Panel.SetZIndex(drop, 3);
         }
     }
 
@@ -769,6 +914,21 @@ public partial class PipelineDesigner : UserControl
 
     private static bool CanPlaceAt(string kind, string? movingId, string? after, Card[] cards)
     {
+        if (kind != "gateway")
+        {
+            if (movingId is null && after == PipelineDraft.ResultStart &&
+                !PipelineDraft.CanInsertAtResultStart(cards.SelectMany(card => card.Steps)))
+                return false;
+            if (movingId is not null && PipelineDraft.IsCheckStart(after) &&
+                !PipelineDraft.CanMoveToCheckStart(movingId, cards.SelectMany(card => card.Steps)))
+                return false;
+            var anchor = movingId is null && (after is null || PipelineDraft.IsCheckStart(after))
+                ? cards.FirstOrDefault(card => card.Kind == "v8.prepare")
+                : after is not null && PipelineDraft.IsStageAnchor(after) ? cards.FirstOrDefault(card => card.Id == after) : null;
+            if (anchor is not null && !PipelineDraft.CanAttachOrdinaryStageAfter(anchor.Id, anchor.Kind == "gateway",
+                cards.Select(card => card.Steps[0].Gateway).OfType<GatewayDraft>()))
+                return false;
+        }
         if (kind is not ("release.publish" or "v8.make.cf" or "v8.make.cfe")) return true;
         var results = cards.Where(card => PipelineDraft.Phase(card.Kind) == 2 && card.Id != movingId).ToArray();
         var next = after == PipelineDraft.ResultStart ? 0 : Array.FindIndex(results, card => card.Id == after) + 1;
@@ -782,11 +942,13 @@ public partial class PipelineDesigner : UserControl
     private static bool HasStepTimeout(string kind) => kind is "v8.prepare" or "v8.syntax" or "v8.test.yaxunit"
         or "v8.test.va" or "sonar.scan" or "v8.make.cf" or "v8.make.cfe" or "exec";
 
-    private void UpdateStageTile(Button tile, string id)
+    private void UpdateStageTile(Button tile, string id, bool isGateway)
     {
         var invalid = CurrentIssues.Any(issue => !issue.Warning && issue.Stage == id);
         if (invalid) tile.SetResourceReference(BorderBrushProperty, "ErrorBrush");
         else if (id == selected) tile.SetResourceReference(BorderBrushProperty, "AccentBrush");
+        else if (isGateway)
+            tile.BorderBrush = Brushes.SandyBrown;
         else tile.ClearValue(BorderBrushProperty);
         if (invalid) tile.BorderThickness = new Thickness(2);
         else tile.ClearValue(BorderThicknessProperty);
@@ -800,11 +962,12 @@ public partial class PipelineDesigner : UserControl
         System.Windows.Automation.AutomationProperties.SetAutomationId(line, "PipelineStageHeader");
         var remove = Button("Удалить этап", () => Change(() => draft!.Remove(stage.Id)));
         remove.IsEnabled = CanRemove(stage, cards);
+        remove.VerticalAlignment = VerticalAlignment.Center;
         remove.SetResourceReference(ForegroundProperty, "ErrorBrush");
         DockPanel.SetDock(remove, Dock.Right);
         line.Children.Add(remove);
         var identity = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
-        identity.Children.Add(CardBody(icon, StageLabel(stage, cards), null));
+        identity.Children.Add(CardBody(icon, StageLabel(stage, cards), null, stage.Kind == "gateway" ? 205 : null));
         var code = new TextBlock { Text = stage.Kind, FontFamily = new FontFamily("Consolas"),
             FontSize = 12, Margin = new Thickness(10, 0, 4, 0), Padding = new Thickness(5, 2, 5, 2),
             VerticalAlignment = VerticalAlignment.Center, ToolTip = "Имя этапа в YAML" };
@@ -836,6 +999,17 @@ public partial class PipelineDesigner : UserControl
         }
         identity.Children.Add(feedback);
         line.Children.Add(identity);
+        if (stage.Kind == "gateway")
+        {
+            panel.Children.Add(GatewayEditor(cards, stage.Id, value =>
+            {
+                draft!.SetGateway(stage.Id, value);
+                error = null;
+                Render();
+            }, out var actions));
+            actions.Margin = new Thickness(12, 4, 12, 8);
+            return FinishSettings(actions);
+        }
         var profiles = draft!.ServerProfiles();
         var preferredProfile = form!.ReadValue(["default_profile"])?.ToString() ?? "";
         var profile = databaseProfile is { } current && profiles.Contains(current) ? current :
@@ -844,22 +1018,29 @@ public partial class PipelineDesigner : UserControl
         var databaseToolbar = new WrapPanel { Margin = new Thickness(0, 7, 0, 9) };
         if (PipelineDraft.Phase(stage.Kind) == 1)
         {
-            var choices = cards.Where(card => card.Id != stage.Id && PipelineDraft.Phase(card.Kind) <= 1)
+            var candidates = cards.Where(card => card.Id != stage.Id && StagePhase(card) <= 1)
                 .Select(card => new KeyValuePair<string, string>(card.Id, StageLabel(card, cards))).ToList();
             var root = cards.FirstOrDefault(card => card.Kind == "v8.prepare")?.Id;
             if (stage.Kind == "sonar.scan" || root is null)
             {
                 root = PipelineDraft.CloneRoot;
-                choices.Insert(0, new(root, "Клонирование репозитория"));
+                candidates.Insert(0, new(root, "Клонирование репозитория"));
             }
             var parent = stage.Parents.Count switch { 0 => root, 1 => stage.Parents[0], _ => null };
+            var choices = candidates.Where(item => CanPlaceAt(stage.Kind, stage.Id, item.Key, cards)).ToList();
+            var selectedParent = parent ?? "";
             if (parent is null)
-                choices.Insert(0, new("", string.Join(", ", choices.Where(item => stage.Parents.Contains(item.Key)).Select(item => item.Value))));
+                choices.Insert(0, new("", string.Join(", ", candidates.Where(item => stage.Parents.Contains(item.Key)).Select(item => item.Value))));
+            else if (!choices.Any(item => item.Key == parent) && candidates.FirstOrDefault(item => item.Key == parent).Value is { } currentParent)
+            {
+                selectedParent = "";
+                choices.Insert(0, new("", currentParent));
+            }
             var after = new ComboBox
             {
                 ItemsSource = choices,
                 DisplayMemberPath = "Value", SelectedValuePath = "Key",
-                SelectedValue = parent ?? "",
+                SelectedValue = selectedParent,
                 MinWidth = 180, MaxWidth = 480, HorizontalAlignment = HorizontalAlignment.Left,
             };
             System.Windows.Automation.AutomationProperties.SetName(after, "Запускать блок после");
@@ -891,7 +1072,8 @@ public partial class PipelineDesigner : UserControl
                 if (propertiesContent is not { } host) return;
                 host.Content = StageSettings(stage, cards, propertiesScroll?.VerticalOffset ?? 0);
                 UpdateSchemeCheck();
-                foreach (var (id, tile) in stageTiles) UpdateStageTile(tile, id);
+                foreach (var (id, tile) in stageTiles)
+                    UpdateStageTile(tile, id, cards.Any(card => card.Id == id && card.Kind == "gateway"));
                 RestoreEditorFocusLater("check-database-profile");
             };
             var profileRow = new StackPanel { Orientation = Orientation.Horizontal };
@@ -1016,22 +1198,32 @@ public partial class PipelineDesigner : UserControl
             if (stage.Kind == "v8.make.cfe")
                 panel.Children.Add(Field("Расширения через запятую", ListSetting(step.Id, "extensions", "Расширения")));
         }
-        var scroll = new ScrollViewer
+        return FinishSettings();
+
+        FrameworkElement FinishSettings(DockPanel? footer = null)
         {
-            Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
-        };
-        System.Windows.Automation.AutomationProperties.SetName(scroll, "Свойства этапа");
-        propertiesScroll = scroll;
-        if (scrollOffset > 0) scroll.ScrollToVerticalOffset(scrollOffset);
-        var settings = new DockPanel();
-        DockPanel.SetDock(line, Dock.Top);
-        settings.Children.Add(line);
-        settings.Children.Add(scroll);
-        return Chrome(settings, "SurfaceBrush");
+            var scroll = new ScrollViewer
+            {
+                Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            System.Windows.Automation.AutomationProperties.SetName(scroll, "Свойства этапа");
+            propertiesScroll = scroll;
+            if (scrollOffset > 0) scroll.ScrollToVerticalOffset(scrollOffset);
+            var settings = new DockPanel();
+            DockPanel.SetDock(line, Dock.Top);
+            settings.Children.Add(line);
+            if (footer is not null)
+            {
+                DockPanel.SetDock(footer, Dock.Bottom);
+                settings.Children.Add(footer);
+            }
+            settings.Children.Add(scroll);
+            return Chrome(settings, "SurfaceBrush");
+        }
     }
 
-    private static string StageLabel(Card card, Card[] cards) => card.Kind == "v8.test.va"
+    private static string StageLabel(Card card, Card[] cards) => card.Steps[0].Gateway is { } gate ? gate.Name ?? card.Id : card.Kind == "v8.test.va"
         ? "Vanessa " + (Array.IndexOf(cards.Where(candidate => candidate.Kind == card.Kind).ToArray(), card) + 1)
         : Palette.FirstOrDefault(item => item.Kind == card.Kind).Label ?? card.Kind;
 
@@ -1216,18 +1408,25 @@ public partial class PipelineDesigner : UserControl
         return box;
     }
 
-    private void ApplyInsertion(string? after)
+    private void ApplyInsertion(string? after, int phase)
     {
-        if (moving is { } id) Change(() => draft!.Move(id, after));
-        else if (insertion is { } kind) Change(() => selected = draft!.Insert(kind, after));
+        if (moving is { } id) Change(() => { draft!.Move(id, after, phase); selected = id; });
+        else if (insertion is { } kind) InsertStage(kind, after, phase);
     }
+
+    private void InsertStage(string kind, string? after, int phase) => Change(() =>
+        selected = kind == "gateway" ? draft!.InsertGateway(after, phase) : draft!.Insert(kind, after));
 
     private void SetDrop(UIElement surface, string? after, int phase, Card[] cards)
     {
         bool Allowed(IDataObject data)
         {
             var id = data.GetData(StageDrag) as string;
-            var kind = data.GetData(PaletteDrag) as string ?? cards.FirstOrDefault(card => card.Id == id)?.Kind;
+            var source = cards.FirstOrDefault(card => card.Id == id);
+            if (source?.Kind == "gateway") return GatewayCanMoveAfter(source, after, phase, cards);
+            var kind = data.GetData(PaletteDrag) as string ?? source?.Kind;
+            if (kind == "gateway")
+                return phase is >= 0 and < 3 && (after is null || cards.Any(card => card.Id == after && StagePhase(card) == phase));
             return kind is not null && (id is null || id != after)
                 && PipelineDraft.Phase(kind) == phase && CanPlace(kind, cards) && CanPlaceAt(kind, id, after, cards);
         }
@@ -1247,9 +1446,9 @@ public partial class PipelineDesigner : UserControl
         {
             if (!Allowed(args.Data)) { DropEffects(args, false); return; }
             if (args.Data.GetData(PaletteDrag) is string kind)
-                Change(() => selected = draft!.Insert(kind, after));
+                InsertStage(kind, after, phase);
             else if (args.Data.GetData(StageDrag) is string id)
-                Change(() => draft!.Move(id, after));
+                Change(() => { draft!.Move(id, after, phase); selected = id; });
             args.Handled = true;
         };
     }
@@ -1270,13 +1469,24 @@ public partial class PipelineDesigner : UserControl
 
     private void EnableDrag(Button element, string format, string value)
     {
-        Point start = default;
+        Point? start = null;
         element.PreviewMouseLeftButtonDown += (_, args) => start = args.GetPosition(element);
+        element.PreviewMouseLeftButtonUp += (_, _) => start = null;
         element.PreviewMouseMove += (_, args) =>
         {
-            if (args.LeftButton != MouseButtonState.Pressed) return;
-            var delta = args.GetPosition(element) - start;
+            if (args.LeftButton != MouseButtonState.Pressed || start is not { } origin) return;
+            if (format == StageDrag)
+            {
+                var source = args.OriginalSource as DependencyObject;
+                while (source is not null && source != element)
+                {
+                    if (source is Button button && Equals(button.Tag, GatewayPort)) return;
+                    source = source is Visual ? VisualTreeHelper.GetParent(source) : LogicalTreeHelper.GetParent(source);
+                }
+            }
+            var delta = args.GetPosition(element) - origin;
             if (Math.Abs(delta.X) < SystemParameters.MinimumHorizontalDragDistance && Math.Abs(delta.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+            start = null;
             PreviewInsertion(format, value, dragging: true);
             try { DragDrop.DoDragDrop(this, new DataObject(format, value), DragDropEffects.Move); }
             finally
@@ -1434,12 +1644,19 @@ public partial class PipelineDesigner : UserControl
         return panel;
     }
 
-    private FrameworkElement CardBody(string? icon, string label, string? caption)
+    private FrameworkElement CardBody(string? icon, string label, string? caption, double? titleWidth = null)
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal };
         row.Children.Add(Icon(icon));
         var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        text.Children.Add(new TextBlock { Text = label, FontWeight = FontWeights.SemiBold });
+        var title = new TextBlock { Text = label, FontWeight = FontWeights.SemiBold };
+        if (titleWidth is { } maximum)
+        {
+            title.MaxWidth = maximum;
+            title.TextTrimming = TextTrimming.CharacterEllipsis;
+            title.ToolTip = label;
+        }
+        text.Children.Add(title);
         if (!string.IsNullOrWhiteSpace(caption))
         {
             var secondary = new TextBlock { Text = caption, FontSize = 12, Margin = new Thickness(0, 3, 0, 0) };
@@ -1452,7 +1669,9 @@ public partial class PipelineDesigner : UserControl
 
     private FrameworkElement Icon(string? icon)
     {
-        var image = new Image { Width = 19, Height = 19, Source = TryFindResource("PipelineIcon." + icon) as ImageSource };
+        FrameworkElement image = icon == "gateway"
+            ? GatewayVisual.Icon(19)
+            : new Image { Width = 19, Height = 19, Source = TryFindResource("PipelineIcon." + icon) as ImageSource };
         var holder = new Border { Background = new SolidColorBrush(Color.FromArgb(38, 126, 179, 223)), CornerRadius = new CornerRadius(5), Width = 27, Height = 27, Margin = new Thickness(0, 0, 6, 0), Child = image };
         return holder;
     }

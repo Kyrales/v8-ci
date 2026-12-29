@@ -19,27 +19,31 @@ public sealed partial class RunViewModel
         partialPipeline = value; Invalidate(); Changed(nameof(IsPartialPipeline)); Changed(nameof(GraphSelection)); Changed(nameof(GraphSelectedIds));
     }
     public StageSelectionState? GraphSelection => IsPartialPipeline ? StageSelection : null;
-    private IReadOnlyList<string>? OnlyStageIds => IsPartialPipeline ? StageSelection?.SelectedIds ?? [] : null;
+    private IReadOnlyList<string>? OnlyStageIds => IsPartialPipeline ? StageSelection?.SelectedSourceIds ?? [] : null;
     private IReadOnlyList<string>? SelectedStageKinds => StageSelection is { } stageSelection
         ? stageSelection.Catalog.Stages.Where(stage => !IsPartialPipeline || stageSelection.SelectedIds.Contains(stage.Id))
-            .Select(stage => stage.Kind ?? stage.Id).ToArray()
+            .Select(stage => stage.Kind ?? stage.SourceId).ToArray()
         : OnlyStageIds;
     private StageSelectionSnapshot? SelectionSnapshot => StageSelection is { } selection
-        ? new(IsPartialPipeline ? "subset" : "full", IsPartialPipeline ? selection.SelectedIds : selection.Catalog.Stages.Where(stage => !stage.IsVaBarrier).Select(stage => stage.Id), selection.Catalog.Fingerprint) : null;
+        ? new(IsPartialPipeline ? "subset" : "full", IsPartialPipeline ? selection.SelectedSourceIds : selection.Catalog.Stages.Where(stage => !stage.IsVaBarrier).Select(stage => stage.SourceId), selection.Catalog.Fingerprint) : null;
     private string CatalogInputIdentity => documents.Get(documents.ConfigurationPath).DraftHash + "|" + profile?.Name + "|" + pipeline;
     public void ApplySelectionCatalog(StageSelectionCatalog catalog)
     {
-        if (StageSelection?.Catalog.Fingerprint != catalog.Fingerprint)
+        var selection = new StageSelectionState(catalog);
+        if (StageSelection is { } previous)
         {
-            if (StageSelection is { } previous) previous.Changed -= SelectionChanged;
-            StageSelection = new(catalog); StageSelection.Changed += SelectionChanged;
+            if (previous.Catalog.Fingerprint == catalog.Fingerprint)
+                selection.RestoreExact(previous.SelectedSourceIds);
+            previous.Changed -= SelectionChanged;
         }
+        StageSelection = selection;
+        selection.Changed += SelectionChanged;
         catalogInputs = CatalogInputIdentity;
         if (repeatSelection is { } repeat)
         {
             repeatSelection = null;
             if (repeat.CatalogFingerprint == catalog.Fingerprint)
-            { StageSelection!.RestoreExact(repeat.Ids); SetPartialMode(repeat.Mode == "subset"); }
+            { selection.RestoreExact(repeat.Ids); SetPartialMode(repeat.Mode == "subset"); }
             else { SetPartialMode(false); Error = "Схема конвейера изменилась. Выберите этапы заново и выполните проверку."; }
         }
         Plan.Clear(); foreach (var stage in catalog.Stages) Plan.Add(stage);

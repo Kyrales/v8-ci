@@ -1,9 +1,18 @@
 using System.ComponentModel;
+using V8Ci.Gui.Execution;
 
 namespace V8Ci.Gui.Runs;
 
 public sealed class StageNode(string id, string? parent, string name, string state, int attempt, long? durationMs, string dependencies = "", DateTimeOffset? startedAt = null, DateTimeOffset? finishedAt = null) : INotifyPropertyChanged
 {
+    public GatewayInfo? Gateway { get; internal set; }
+    public GatewayResult? GatewayDecision { get; internal set; }
+    public string? SkipReason { get; internal set; }
+    internal string GatewayDetails => GatewayDecision is { } result
+        ? "Выход «" + (result.Branch == "yes" ? "Да" : "Нет") + "»\n" +
+            string.Join("\n", result.Inputs.Select(input => input.Key + " · " +
+                (input.Value == "succeeded" ? "Успешно" : new StageNode(input.Key, null, "", input.Value, 0, null).StatusText)))
+        : SkipReason ?? "";
     public string GroupDetails { get; private set; } = "";
     internal void SetGroupDetails(string value) => GroupDetails = value;
     public string Id { get; private set; } = id;
@@ -23,9 +32,11 @@ public sealed class StageNode(string id, string? parent, string name, string sta
         if (SourceId != current.SourceId) throw new ArgumentException("Этап изменился.");
         if (Id == current.Id && Parent == current.Parent && Name == current.Name && State == current.State &&
             Attempt == current.Attempt && DurationMs == current.DurationMs && Dependencies == current.Dependencies && GroupDetails == current.GroupDetails &&
-            StartedAt == current.StartedAt && FinishedAt == current.FinishedAt) return;
+            StartedAt == current.StartedAt && FinishedAt == current.FinishedAt && Gateway == current.Gateway &&
+            GatewayDecision == current.GatewayDecision && SkipReason == current.SkipReason) return;
         Id = current.Id; Parent = current.Parent; Name = current.Name; State = current.State;
         Attempt = current.Attempt; DurationMs = current.DurationMs; Dependencies = current.Dependencies; GroupDetails = current.GroupDetails;
+        Gateway = current.Gateway; GatewayDecision = current.GatewayDecision; SkipReason = current.SkipReason;
         StartedAt = current.StartedAt; FinishedAt = current.FinishedAt;
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
     }
@@ -80,7 +91,8 @@ public static class StageGraph
                 ? Math.Max(0, (long)(end - start).TotalMilliseconds) : (long?)null);
             var node = new StageNode(stage.Id, grouped ? "tests" : null, stage.Name,
                 observedState is { } value ? value is "pending" ? "waiting" : value : "waiting",
-                attempt?.Number ?? 0, duration, stage.Dependencies, clock?.StartedAt, finishedAt);
+                attempt?.Number ?? 0, duration, stage.Dependencies, clock?.StartedAt, finishedAt)
+            { Gateway = stage.Gateway, GatewayDecision = observed?.GatewayDecision, SkipReason = observed?.SkipReason };
             var execution = observed?.Executions.LastOrDefault();
             node.SetGroupDetails(stage.GroupDetails + (execution?.Container is { } container ? " · Контейнер: " + container : ""));
             return node;
