@@ -47,11 +47,7 @@ public sealed class UninstallInventoryLiveTests
             test "$(id -u)" = 0
             test -z "$(docker image ls --quiet --filter reference=sonarsource/sonar-scanner-cli:latest)"
             test -f /run/v8-ci-maintenance.lock
-            test -f /srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock
-            target=$(mktemp -d /srv/v8-ci/ci-image-builds/.uninstall-acceptance-XXXXXXXX)
-            id=$(tar -c --files-from /dev/null | docker image import - sonarsource/sonar-scanner-cli:latest)
-            printf '{"Reference":"sonarsource/sonar-scanner-cli:latest","ImageId":"%s","ManifestDigest":"%s"}\n' "$id" "$id" >"$target/scanner-installed.json"
-            printf '%s\n' "$target"
+            tar -c --files-from /dev/null | docker image import - sonarsource/sonar-scanner-cli:latest
             """, ct);
         Assert.Equal(0, fixture.ExitCode);
         var service = new ServerUninstall(profile, ssh);
@@ -119,11 +115,6 @@ public sealed class UninstallInventoryLiveTests
         Assert.True(ServerUninstallVerification.Verify(before, after.Source).Complete);
         Assert.All(before.Keep, item => Assert.Contains(after.Keep,
             kept => kept.Kind == item.Kind && kept.Id == item.Id));
-        var path = fixture.Output.Trim();
-        Assert.StartsWith("/srv/v8-ci/ci-image-builds/.uninstall-acceptance-", path);
-        var clean = await ssh.RunAsync("rm -- " + ServerSsh.Quote(path + "/scanner-installed.json")
-            + " && rmdir -- " + ServerSsh.Quote(path), ct);
-        Assert.Equal(0, clean.ExitCode);
     }
 
     [Fact]

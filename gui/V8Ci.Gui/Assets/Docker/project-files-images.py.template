@@ -43,29 +43,8 @@ if not engine: raise ValueError('Unknown Docker Engine')
 scanner_reference='sonarsource/sonar-scanner-cli:latest'
 scanner_lock=pathlib.Path('/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock')
 old_lock=pathlib.Path('/srv/v8-ci/.scanner-'+hashlib.sha256(scanner_reference.encode()).hexdigest()+'.lock')
-def scanner_receipt(image_id):
- root=pathlib.Path('/srv/v8-ci/ci-image-builds')
- if not physical(root) or not root.is_dir():
-  return False
- def failed(error): raise error
- for directory,children,entries in os.walk(root,onerror=failed,followlinks=False):
-  if len(pathlib.Path(directory).relative_to(root).parts)>=3:
-   children.clear()
-  if 'scanner-installed.json' not in entries: continue
-  path=pathlib.Path(directory)/'scanner-installed.json'
-  if not physical(path): continue
-  fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
-  with os.fdopen(fd,'r',encoding='utf-8') as receipt:
-   mode=os.fstat(receipt.fileno())
-   if not stat.S_ISREG(mode.st_mode) or mode.st_size>4096: continue
-   try: data=json.load(receipt)
-   except ValueError: continue
-   if isinstance(data,dict) and data.get('ImageId')==image_id and data.get('Reference')==scanner_reference:
-    if re.fullmatch(r'sha256:[a-f0-9]{64}',str(data.get('ManifestDigest'))): return True
- return False
-
 def scanner_identity():
- if not any(physical(lock) and lock.is_file() for lock in [scanner_lock,old_lock]):
+ if not p.get('RequireLocal') and not any(physical(lock) and lock.is_file() for lock in [scanner_lock,old_lock]):
   return None,None,None
  if not query(['image','ls','--quiet','--filter','reference='+scanner_reference]):
   return None,None,None
@@ -74,8 +53,8 @@ def scanner_identity():
  known=scanner_reference in tags and all(
   tag==scanner_reference or re.fullmatch(r'local/v8-ci-scanner-import:[a-f0-9]{64}',tag)
   or re.fullmatch(r'sonarsource/sonar-scanner-cli@sha256:[a-f0-9]{64}',tag) for tag in tags)
- owned=p.get('RequireLocal') and known and scanner_receipt(scanner['Id'])
- return scanner['Id'],scanner['Id'] if owned else None,sorted(tags) if owned else None
+ eligible=p.get('RequireLocal') and known
+ return scanner['Id'],scanner['Id'] if eligible else None,sorted(tags) if eligible else None
 
 if p['Mode']=='remove-scanner':
  if not local or engine!=p['EngineId']: raise ValueError('Docker Engine changed')
@@ -97,7 +76,6 @@ if p['Mode']=='remove-scanner':
    identity=(info.st_dev,info.st_ino)
    if identity not in inodes: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
    inodes.add(identity)
-  if not inodes: raise ValueError('Missing scanner lock')
   _,scanner_id,tags=scanner_identity()
   if not scanner_id or scanner_id!=p['ScannerId'] or tags!=p['ScannerTags'] or not re.fullmatch(r'sha256:[a-f0-9]{64}',scanner_id):
    raise ValueError('Scanner image changed')
