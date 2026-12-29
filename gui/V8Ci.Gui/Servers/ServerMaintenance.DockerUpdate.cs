@@ -38,6 +38,12 @@ public sealed partial class ServerMaintenance
             debian:bookworm|debian:trixie|ubuntu:jammy|ubuntu:noble|ubuntu:resolute|ubuntu:stonking) ;;
             *) printf '%s\n' 'Дистрибутив не поддерживается.' >&2; exit 65 ;;
         esac
+        if [ -e /run/v8-ci-maintenance.lock ] || [ -L /run/v8-ci-maintenance.lock ]; then
+            [ ! -L /run/v8-ci-maintenance.lock ] && [ -f /run/v8-ci-maintenance.lock ] || exit 75
+            [ "$(stat -c '%u:%a:%h' /run/v8-ci-maintenance.lock)" = 0:644:1 ] || exit 75
+            exec 8</run/v8-ci-maintenance.lock
+            flock -xn 8 || exit 75
+        fi
         exec 9>/run/v8-ci-docker-update.lock
         chmod 0644 /run/v8-ci-docker-update.lock
         # Managed image builders hold a shared read lock on this persistent file.

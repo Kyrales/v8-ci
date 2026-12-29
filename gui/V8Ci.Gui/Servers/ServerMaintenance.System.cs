@@ -29,6 +29,7 @@ public sealed partial class ServerMaintenance
             {
                 65 => "Автоматическое обновление пакетов для этого дистрибутива недоступно.",
                 69 => "Не удалось обновить индексы APT. Проверьте доступность и настройки репозиториев.",
+                73 => "Обновление требует удаления пакетов. Пакеты оставлены без изменений.",
                 75 => "Сервер занят или блокировка обслуживания недоступна.",
                 77 => "Для обновления пакетов нужны root или sudo без запроса пароля.",
                 100 => "APT не завершил обновление. Проверьте состояние пакетов и блокировок.",
@@ -62,7 +63,7 @@ public sealed partial class ServerMaintenance
         try
         {
             var result = await ssh.RunAsync(ShellText(command), ct, ShellText("state_root=" + Quote(stateRoot)
-                + "\n" + SystemMaintenanceGuard + "\n" + "systemctl --no-block reboot"), TimeSpan.FromSeconds(30));
+                + "\n" + SystemMaintenanceGuard + "\n" + RebootCommand), TimeSpan.FromSeconds(45));
             if (result.ExitCode != 0)
                 throw new InvalidOperationException($"Запрос перезагрузки отклонён сервером ({result.ExitCode}).");
         }
@@ -99,7 +100,9 @@ public sealed partial class ServerMaintenance
     }
 
     private static bool IsReconnectError(Exception error) => error is not ServerHostKeyException
-        && error is not SshAuthenticationException && error is IOException or TimeoutException or SshConnectionException;
+        && error is not SshAuthenticationException
+        && error.InnerException is not SshAuthenticationException
+        && (error is IOException or TimeoutException or SshConnectionException);
 
     private async Task<string> ReadBootSessionAsync(CancellationToken ct)
     {
@@ -148,6 +151,8 @@ public sealed partial class ServerMaintenance
         apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
                 -o DPkg::Lock::Timeout=0 -o APT::Update::Error-Mode=any update >&2 || exit 69
         check_idle
+        simulation=$(apt-get -s dist-upgrade) || exit 100
+        if printf '%s\n' "$simulation" | grep -q '^Remv '; then exit 73; fi
         apt-get -y --no-remove -o DPkg::Lock::Timeout=0 -o Dpkg::Options::=--force-confdef \
                 -o Dpkg::Options::=--force-confold upgrade >&2 || exit 100
         if [ -f /run/reboot-required ] && [ ! -L /run/reboot-required ]; then
@@ -159,5 +164,11 @@ public sealed partial class ServerMaintenance
         else
             printf '%s\n' 'v8ci-reboot-status=unknown'
         fi
+        """;
+
+    private const string RebootCommand = """
+        systemctl --no-block reboot
+        # Keep the maintenance descriptor open while systemd starts shutdown.
+        sleep 40
         """;
 }

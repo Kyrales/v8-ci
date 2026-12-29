@@ -153,6 +153,120 @@ public sealed class UninstallInventoryLiveTests
 
     [Fact]
     [Trait("Category", "Workstation")]
+    public async Task ConfirmPackageUpdateAndRebootOnAuthorizedStand()
+    {
+        var (profile, ssh) = OpenProfile();
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_APPLY") != profile.Host)
+            throw new InvalidOperationException("Set V8CI_UNINSTALL_PROBE_APPLY to the authorized test server.");
+
+        const string sessionProbe = "awk '$1 == \"btime\" {print $2}' /proc/stat; sed 's/^.*) //' /proc/1/stat | awk '{print $20}'";
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(50));
+        var ct = limit.Token;
+        var before = await SnapshotAsync();
+        var binary = Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_BINARY")
+            ?? throw new InvalidOperationException("Set V8CI_UNINSTALL_PROBE_BINARY to the candidate Linux release.");
+        var stage = await ssh.RunAsync("""
+            set -eu
+            test "$(systemd-detect-virt --container)" = lxc
+            test "$(id -u)" = 0
+            containers=$(docker ps -q)
+            test -z "$containers"
+            test -z "$(ps -C v8-ci,apt,apt-get,dpkg -o comm=)"
+            """, ct);
+        Assert.Equal(0, stage.ExitCode);
+        var install = await new ServerMaintenance(ssh, profile.BinaryPath).InstallV8CiAsync(binary, ct);
+        Assert.True(install.Succeeded, install.Error);
+        var provision = await ssh.RunAsync("""
+            set -eu
+            path=/etc/tmpfiles.d/v8-ci-maintenance.conf
+            definition='f /run/v8-ci-maintenance.lock 0644 root root -'
+            if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+                (umask 022; set -C; printf '%s\n' "$definition" >"$path")
+            fi
+            test ! -L "$path"
+            test "$(cat "$path")" = "$definition"
+            systemd-tmpfiles --create "$path"
+            test "$(stat -c '%u:%a:%h' /run/v8-ci-maintenance.lock)" = 0:644:1
+            """, ct);
+        Assert.Equal(0, provision.ExitCode);
+        await Sta.RunAsync(async () =>
+        {
+            var view = new ServersView();
+            var owner = new Window { Content = view, ShowInTaskbar = false };
+            owner.Show();
+            try
+            {
+                var type = typeof(ServersView);
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                type.GetField("selected", flags)!.SetValue(view, profile);
+                type.GetField("ssh", flags)!.SetValue(view, ssh);
+                var open = type.GetMethod("RunSystemMaintenanceAsync", flags)!;
+                await ExecuteAsync(update: true);
+                Assert.Equal(before.Session, (await SnapshotAsync()).Session);
+                await ExecuteAsync(update: false);
+
+                async Task ExecuteAsync(bool update)
+                {
+                    var observer = ObserveAsync(update);
+                    await (Task)open.Invoke(view, [profile, ssh, ct, update])!;
+                    await observer;
+                }
+
+                async Task ObserveAsync(bool update)
+                {
+                    var confirmed = false;
+                    while (true)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (owner.OwnedWindows.OfType<Window>().SingleOrDefault(window => window.IsVisible)
+                            is { Content: StackPanel panel } dialog)
+                        {
+                            var buttons = panel.Children.OfType<Panel>()
+                                .SelectMany(row => row.Children.OfType<Button>()).ToArray();
+                            var labels = panel.Children.OfType<TextBlock>().Select(label => label.Text).ToArray();
+                            if (!confirmed && buttons.FirstOrDefault(button => Equals(button.Content,
+                                    update ? "Продолжить" : "Перезагрузить сервер")) is { } confirm)
+                            {
+                                confirmed = true;
+                                confirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            }
+                            else if (confirmed && labels.Contains("Требуется перезагрузка сервера"))
+                            {
+                                Assert.True(update);
+                                dialog.Close();
+                                return;
+                            }
+                            else if (confirmed && labels.Contains("Результат операции"))
+                            {
+                                dialog.Close();
+                                Assert.Contains(labels, label => label.StartsWith(update ? "Пакеты обновлены."
+                                    : "Новая загрузка сервера и работа Docker подтверждены.", StringComparison.Ordinal));
+                                return;
+                            }
+                        }
+                        await Task.Delay(100, ct);
+                    }
+                }
+            }
+            finally { owner.Close(); }
+        }, TimeSpan.FromMinutes(52));
+        var after = await SnapshotAsync();
+        Assert.NotEqual(before.Session, after.Session);
+        Assert.False(string.IsNullOrWhiteSpace(after.Packages));
+
+        async Task<(string Session, string Packages)> SnapshotAsync()
+        {
+            var result = await ssh.RunAsync("set -e; " + sessionProbe +
+                "; dpkg-query -W | sha256sum; docker version --format '{{.Server.Version}}'", ct);
+            Assert.Equal(0, result.ExitCode);
+            var lines = result.Output.Trim().Split('\n', StringSplitOptions.TrimEntries);
+            Assert.Equal(4, lines.Length);
+            return (lines[0] + "." + lines[1], lines[2]);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
     public async Task CanCancelSystemMaintenanceOnPinnedServer()
     {
         var (profile, ssh) = OpenProfile();

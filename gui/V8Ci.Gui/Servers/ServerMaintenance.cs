@@ -275,6 +275,13 @@ public sealed partial class ServerMaintenance
         set -eu
         umask 077
         parent=$(dirname -- "$bin")
+        maintenance=/run/v8-ci-maintenance.lock
+        if [ -e "$maintenance" ] || [ -L "$maintenance" ]; then
+            [ ! -L "$maintenance" ] && [ -f "$maintenance" ] || exit 75
+            [ "$(stat -c '%u:%a:%h' "$maintenance")" = 0:644:1 ] || exit 75
+            exec 8<"$maintenance"
+            flock -xn 8 || exit 75
+        fi
         exec 9>"$parent/.v8-ci-install.lock"
         flock -n 9 || { printf '%s\n' 'Другая установка v8-ci выполняется.' >&2; exit 75; }
         state=$(mktemp -d -- "$parent/.v8-ci-transaction.XXXXXXXXXX")

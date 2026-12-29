@@ -69,6 +69,8 @@ public sealed class ServerSystemMaintenanceTests
 
     [Theory]
     [InlineData(65)]
+    [InlineData(69)]
+    [InlineData(73)]
     [InlineData(75)]
     [InlineData(77)]
     [InlineData(100)]

@@ -529,6 +529,13 @@ def finish(code):
  tmp=root/'exit.tmp'; tmp.write_text(json.dumps({'exit':code})); tmp.replace(root/'exit.json')
  marker=root/'exit.txt.tmp'; marker.write_text(str(code)); marker.replace(root/'exit.txt')
 try:
+ maintenance_gate=pathlib.Path('/run/v8-ci-maintenance.lock')
+ if maintenance_gate.exists() or maintenance_gate.is_symlink():
+  maintenance_fd=os.open(maintenance_gate,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+  mode=os.fstat(maintenance_fd)
+  if mode.st_uid!=0 or mode.st_nlink!=1 or mode.st_mode&0o177777!=0o100644:
+   raise RuntimeError('Invalid maintenance lock')
+  fcntl.flock(maintenance_fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
  gate=pathlib.Path('/run/v8-ci-docker-update.lock')
  if gate.exists() or gate.is_symlink():
   gate_fd=os.open(gate,os.O_RDONLY|os.O_NOFOLLOW); fcntl.flock(gate_fd,fcntl.LOCK_SH)

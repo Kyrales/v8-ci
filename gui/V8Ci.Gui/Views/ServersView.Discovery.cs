@@ -85,7 +85,7 @@ public partial class ServersView
                 if (verified.Issues.Length > 0 || !verified.Alternatives.Contains(paths))
                     throw new IOException("Установка изменилась или недоступна. Повторите поиск.");
                 ct.ThrowIfCancellationRequested();
-                store.SaveDiscoveredPaths(current, paths);
+                store.SaveDiscoveredPaths(profile, paths);
                 var updated = LoadProfiles();
                 selected = updated.First(item => item.Id == profile.Id);
                 profiles.Clear();
