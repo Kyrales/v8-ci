@@ -9,6 +9,14 @@ namespace V8Ci.Gui.Tests;
 public sealed class UninstallInventoryTests
 {
     [Theory]
+    [InlineData("continuation: [")]
+    [InlineData("continuation:\n  managed_state_roots:\n    first: /valid\n    second: relative")]
+    public void MalformedUninstallPolicyFailsClosed(string policy)
+    {
+        Assert.Throws<InvalidDataException>(() => ServerProjectFilesTimers.PolicyRoots(policy, strict: true));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task DockerInventoryRejectsChangedEngine(bool changed)

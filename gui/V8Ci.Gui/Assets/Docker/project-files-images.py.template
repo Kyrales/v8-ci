@@ -50,6 +50,8 @@ if p['Mode']=='containers':
    if row['Id']!=container or not isinstance(row['State']['Running'],bool): raise ValueError('Container changed')
    mounts=row['Mounts']
    networks=row['NetworkSettings']['Networks'] or {}
+   if any(not network.get('NetworkID') for network in networks.values()):
+    raise ValueError('Unresolved container network')
    rows.append(dict(Id=container,ImageId=row['Image'],Running=row['State']['Running'],
     Volumes=[mount['Name'] for mount in mounts if mount['Type']=='volume'],
     BindSources=[mount['Source'] for mount in mounts if mount['Type']=='bind'],
@@ -57,10 +59,11 @@ if p['Mode']=='containers':
   except (ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError): partial=True
  print(json.dumps(dict(EngineId=engine,Local=local,Containers=rows,Partial=partial)))
 elif p['Mode']=='list':
- sizes={}
+ sizes={};partial=False;strict=p.get('RequireLocal',False)
  for line in query(['image','ls','--no-trunc','--format','{{.ID}}\t{{.Size}}']).splitlines():
   parts=line.split('\t',1)
   if len(parts)==2 and re.fullmatch(r'sha256:[a-f0-9]{64}',parts[0]): sizes[parts[0]]=parts[1]
+  elif strict: partial=True
  ids=sorted(sizes)
  shared=[];cache=pathlib.Path('/srv/v8-ci/offline-cache/images')/hashlib.sha256(engine.encode()).hexdigest()
  if physical(cache) and cache.is_dir():
@@ -70,18 +73,20 @@ elif p['Mode']=='list':
     fd=os.open(item,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     with os.fdopen(fd,'r',encoding='utf-8') as stream:
      info=os.fstat(stream.fileno())
-     if not stat.S_ISREG(info.st_mode) or info.st_size>100: continue
+     if not stat.S_ISREG(info.st_mode) or info.st_size>100:
+      partial=partial or strict
+      continue
      value=stream.read().strip()
      if value in ids: shared.append(value)
-   except OSError: continue
+   except (OSError,UnicodeError): partial=partial or strict
  scanner_lock=pathlib.Path('/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock')
  legacy=pathlib.Path('/srv/v8-ci/.scanner-'+hashlib.sha256(b'sonarsource/sonar-scanner-cli:latest').hexdigest()+'.lock')
  if any(physical(lock) and lock.is_file() for lock in [scanner_lock,legacy]):
   try:
    scanner=json.loads(query(['image','inspect','--','sonarsource/sonar-scanner-cli:latest']))[0]
    if scanner['Id'] in ids: shared.append(scanner['Id'])
-  except (ValueError,KeyError,IndexError,subprocess.SubprocessError): pass
- print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=False,ListedSizes=sizes,Local=local)))
+  except (ValueError,KeyError,IndexError,subprocess.SubprocessError): partial=partial or strict
+ print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=partial,ListedSizes=sizes,Local=local)))
 else:
  if engine!=p['EngineId']: raise ValueError('Docker Engine changed')
  rows=[];partial=False

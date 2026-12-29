@@ -81,9 +81,9 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
         try
         {
             var policyText = await ProbeAsync<string>(new { Mode = "policy", Path = policy, AllowedRoots = new[] { policy } }, fileScript, ct);
-            foreach (var root in ServerProjectFilesTimers.PolicyRoots(policyText))
+            foreach (var root in ServerProjectFilesTimers.PolicyRoots(policyText, strict: true))
                 AddPath(root);
-            if (ServerProjectFilesTimers.DurableLockRoot(policyText) is { } locks)
+            if (ServerProjectFilesTimers.DurableLockRoot(policyText, strict: true) is { } locks)
                 AddPath(locks);
         }
         catch (Exception error) when (error is IOException or InvalidDataException or TimeoutException or JsonException or ArgumentException)

@@ -60,8 +60,19 @@ public sealed class UninstallPlanTests
     [Fact]
     public void UnconfirmedResourcesArePreserved()
     {
-        var plan = Build(Scan(Owned("unproven") with { Evidence = "" }));
+        var plan = Build(Scan(Owned("unproven") with { Evidence = "", KeepReason = " " }));
         Assert.Empty(plan.Remove);
         Assert.NotNull(Assert.Single(plan.Keep).KeepReason);
+    }
+
+    [Fact]
+    public void ProtectedChildAlsoProtectsItsParent()
+    {
+        var parent = new Resource("path", "/srv/v8-ci/data", "managed", [], null);
+        var child = new Resource("path", "/srv/v8-ci/data/foreign", "", [], "Other application");
+        var sibling = new Resource("path", "/srv/v8-ci/data-other", "managed", [], null);
+        var plan = Build(Scan(parent, child, sibling));
+        Assert.Equal(sibling.Id, Assert.Single(plan.Remove).Id);
+        Assert.Contains(plan.Keep, item => item.Id == parent.Id);
     }
 }

@@ -22,8 +22,9 @@ internal static class ServerUninstallPlan
             .Select(group => new Resource(group.Key.Kind, group.Key.Id,
                 string.Join("; ", Sorted(group.Select(item => item.Evidence))),
                 Sorted(group.SelectMany(item => item.Dependencies)),
-                JoinReasons(group.Select(item => item.KeepReason ??
-                    (string.IsNullOrWhiteSpace(item.Evidence) ? "Принадлежность v8-ci не подтверждена." : null)))))
+                JoinReasons(group.Select(item => string.IsNullOrWhiteSpace(item.KeepReason)
+                    ? string.IsNullOrWhiteSpace(item.Evidence) ? "Принадлежность v8-ci не подтверждена." : null
+                    : item.KeepReason))))
             .OrderBy(item => item.Kind, StringComparer.Ordinal)
             .ThenBy(item => item.Id, StringComparer.Ordinal)
             .ToArray();
@@ -33,7 +34,11 @@ internal static class ServerUninstallPlan
         var pending = new Queue<Resource>(protectedIds.Values);
         while (pending.TryDequeue(out var resource))
         {
-            foreach (var dependency in resource.Dependencies.SelectMany(id => byId[id]))
+            var dependencies = resource.Dependencies.SelectMany(id => byId[id]);
+            if (resource.Kind == "path")
+                dependencies = dependencies.Concat(items.Where(item => item.Kind == "path"
+                    && resource.Id.StartsWith(item.Id.TrimEnd('/') + "/", StringComparison.Ordinal)));
+            foreach (var dependency in dependencies)
             {
                 var kept = dependency with { KeepReason = $"Используется сохраняемым ресурсом {resource.Id}." };
                 if (protectedIds.TryAdd((dependency.Kind, dependency.Id), kept))

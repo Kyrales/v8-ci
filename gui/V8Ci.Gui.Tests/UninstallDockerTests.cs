@@ -16,6 +16,7 @@ public sealed class UninstallDockerTests
         var harness = "script = " + JsonSerializer.Serialize(source) + "\n" + """
 import base64, contextlib, io, json, subprocess, sys, types
 cid = 'a' * 64
+network_id = 'network-a'
 def run(args, **kw):
  if args[1]=='info': output='engine'
  elif args[1:3]==['container','ls']:
@@ -24,7 +25,7 @@ def run(args, **kw):
  elif args[1:3]==['container','inspect']:
   output=json.dumps([dict(Id=cid, Image='sha256:image-a', State=dict(Running=False),
       Config=dict(Env=['SECRET=private']), Mounts=[dict(Type='volume',Name='data'),dict(Type='bind',Source='/srv/external')],
-      NetworkSettings=dict(Networks=dict(service=dict(NetworkID='network-a'))))])
+      NetworkSettings=dict(Networks=dict(service=dict(NetworkID=network_id))))])
  else: raise AssertionError(args)
  return types.SimpleNamespace(returncode=0,stdout=output,stderr='')
 subprocess.run=run
@@ -36,6 +37,10 @@ report=json.loads(output.getvalue())
 assert not report['Partial']
 assert report['Containers']==[dict(Id=cid,ImageId='sha256:image-a',Running=False,Volumes=['data'],
  BindSources=['/srv/external'],Networks=['network-a'],Evidence=None)]
+network_id=''
+output=io.StringIO()
+with contextlib.redirect_stdout(output): exec(script,{'__name__':'__main__'})
+assert json.loads(output.getvalue())['Partial'], output.getvalue()
 """;
         await RunHarnessAsync(harness);
     }

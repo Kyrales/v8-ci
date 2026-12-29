@@ -68,7 +68,7 @@ internal static class ServerProjectFilesTimers
         return hours <= 3650L * 24 ? TimeSpan.FromHours(hours) : null;
     }
 
-    internal static string[] PolicyRoots(string? text, string? rootId = null)
+    internal static string[] PolicyRoots(string? text, string? rootId = null, bool strict = false)
     {
         if (text is null) return [];
         try
@@ -80,13 +80,17 @@ internal static class ServerProjectFilesTimers
             var managed = (YamlMappingNode)continuation.Children[new YamlScalarNode("managed_state_roots")];
             return managed.Children.Where(pair => rootId is null || ((YamlScalarNode)pair.Key).Value == rootId)
                 .Select(pair => ServerSsh.ValidateAbsolutePath(((YamlScalarNode)pair.Value).Value ?? ""))
-                .Where(path => path != "/").Distinct(StringComparer.Ordinal).ToArray();
+                .Where(path => strict || path != "/").Distinct(StringComparer.Ordinal).ToArray();
         }
         catch (Exception error) when (error is YamlDotNet.Core.YamlException or InvalidCastException or KeyNotFoundException
-            or InvalidOperationException or ArgumentException) { return []; }
+            or InvalidOperationException or ArgumentException)
+        {
+            if (strict) throw new InvalidDataException("Пути политики v8-ci не удалось проверить.", error);
+            return [];
+        }
     }
 
-    internal static string? DurableLockRoot(string? text)
+    internal static string? DurableLockRoot(string? text, bool strict = false)
     {
         if (text is null) return null;
         try
@@ -95,10 +99,16 @@ internal static class ServerProjectFilesTimers
             yaml.Load(new StringReader(text));
             var root = (YamlMappingNode)yaml.Documents.Single().RootNode;
             var continuation = (YamlMappingNode)root.Children[new YamlScalarNode("continuation")];
-            var path = ServerSsh.ValidateAbsolutePath(((YamlScalarNode)continuation.Children[new YamlScalarNode("durable_lock_root")]).Value ?? "");
-            return path == "/" ? null : path;
+            if (!continuation.Children.TryGetValue(new YamlScalarNode("durable_lock_root"), out var node))
+                return null;
+            var path = ServerSsh.ValidateAbsolutePath(((YamlScalarNode)node).Value ?? "");
+            return path == "/" && !strict ? null : path;
         }
         catch (Exception error) when (error is YamlDotNet.Core.YamlException or InvalidCastException or KeyNotFoundException
-            or InvalidOperationException or ArgumentException) { return null; }
+            or InvalidOperationException or ArgumentException)
+        {
+            if (strict) throw new InvalidDataException("Путь к блокировкам v8-ci не удалось проверить.", error);
+            return null;
+        }
     }
 }
