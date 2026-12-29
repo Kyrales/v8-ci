@@ -2,6 +2,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+mod vanessa;
+pub(crate) use vanessa::build_va_archives;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DiagnosticsError {
     #[error("unsafe diagnostics source: {0}")]
