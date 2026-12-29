@@ -9,6 +9,51 @@ namespace V8Ci.Gui.Tests;
 public sealed class UninstallInventoryTests
 {
     [Fact]
+    public async Task KnownRootsOnlyAndIncompleteTimerResponse()
+    {
+        var ssh = new InventorySsh();
+        var profile = new ServerProfile
+        {
+            StateRoot = "/opt/v8-ci-state",
+            BinaryPath = "/opt/tools/v8-ci",
+            PolicyPath = "/opt/v8-ci-state/policy.yaml"
+        };
+        var scan = await new ServerUninstallInventory(profile, ssh).ReadStorageAsync(CancellationToken.None);
+        Assert.Contains("/opt/v8-ci-state", scan.Roots);
+        Assert.Contains("/data/projects", scan.Roots);
+        Assert.DoesNotContain("/", scan.Roots);
+        Assert.NotEmpty(scan.Errors);
+        Assert.All(ssh.Commands, command => Assert.Contains("python3 -", command));
+    }
+
+    private sealed class InventorySsh : IServerSsh
+    {
+        public List<string> Commands { get; } = [];
+
+        public Task<ServerCommandResult> RunAsync(string command, CancellationToken ct,
+            string? standardInput = null, TimeSpan? timeout = null)
+        {
+            Commands.Add(command);
+            var payload = JsonDocument.Parse(Convert.FromBase64String(command.Split(' ').Last().Trim('\'')));
+            using (payload)
+            {
+                if (!payload.RootElement.TryGetProperty("Mode", out var mode))
+                    return Task.FromResult(new ServerCommandResult(0, """{"Timers":null,"Errors":[]}""", ""));
+                var output = mode.GetString() switch
+                {
+                    "policy" => JsonSerializer.Serialize("continuation:\n  managed_state_roots:\n    primary: /data/projects"),
+                    "discover" => """{"Nodes":[],"NextOffset":null,"Errors":[]}""",
+                    _ => throw new InvalidOperationException("Unexpected inventory command")
+                };
+                return Task.FromResult(new ServerCommandResult(0, output, ""));
+            }
+        }
+
+        public Task UploadAsync(Stream source, string remotePath, CancellationToken ct) => throw new NotSupportedException();
+        public Task DownloadAsync(string remotePath, Stream target, CancellationToken ct) => throw new NotSupportedException();
+    }
+
+    [Fact]
     [Trait("Category", "Workstation")]
     public async Task StrictDiscoveryDistinguishesMissingRootAndUnsafeRoot()
     {

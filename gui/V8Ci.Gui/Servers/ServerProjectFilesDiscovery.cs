@@ -35,7 +35,7 @@ internal static class ServerProjectFilesDiscovery
                 offset = next;
             }
         }
-        catch (Exception error) when (error is IOException or TimeoutException or JsonException)
+        catch (Exception error) when (error is IOException or InvalidDataException or TimeoutException or JsonException)
         {
             errors.Add("Не удалось прочитать все страницы списка файлов.");
         }
