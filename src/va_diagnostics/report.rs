@@ -35,6 +35,7 @@ struct Location {
     feature: String,
     scenario: String,
     line: u64,
+    step: String,
 }
 
 fn locations(log: &str) -> (Vec<String>, Vec<Location>) {
@@ -43,7 +44,14 @@ fn locations(log: &str) -> (Vec<String>, Vec<Location>) {
     let mut scenario = "";
     let mut feature = "";
     let mut line = 0;
+    let mut failed_step = "";
     for text in log.lines().map(str::trim) {
+        if let Some((step, _)) = text
+            .strip_prefix("Шаг (")
+            .and_then(|text| text.rsplit_once(") не выполнен."))
+        {
+            failed_step = step;
+        }
         if let Some(path) = text.strip_prefix("Фича: ") {
             let path = path.replace('\\', "/");
             if !features.contains(&path) {
@@ -66,8 +74,10 @@ fn locations(log: &str) -> (Vec<String>, Vec<Location>) {
                 feature: feature.replace('\\', "/"),
                 scenario: scenario.into(),
                 line,
+                step: failed_step.into(),
             });
             scenario = "";
+            failed_step = "";
         }
     }
     (features, errors)
@@ -89,7 +99,7 @@ struct ReportError {
 }
 
 impl StreamReport {
-    pub(crate) fn markdown(&self, omitted: &BTreeSet<String>) -> String {
+    pub(crate) fn markdown(&self, omitted: &BTreeMap<String, &'static str>) -> String {
         use std::fmt::Write as _;
         let mut output = format!(
             "# Ошибки Vanessa Automation\n\n**Поток:** {}\n\n**Количество ошибок:** {}\n\n**Количество скриншотов:** {}\n\n## Содержание\n\n| № | Фича-файл | Строка | Сценарий | Скриншоты |\n|---|---|---:|---|---:|\n",
@@ -97,7 +107,7 @@ impl StreamReport {
             self.errors.len(),
             self.images.len().saturating_sub(omitted.len()),
         );
-        let available = |name: &&String| !omitted.contains(*name);
+        let available = |name: &&String| !omitted.contains_key(*name);
         for (index, error) in self.errors.iter().enumerate() {
             let number = index + 1;
             let _ = writeln!(
@@ -132,8 +142,8 @@ impl StreamReport {
             }
             output.push_str("\n### Скриншоты\n\n");
             for (index, name) in error.images.iter().enumerate() {
-                if omitted.contains(name) {
-                    let _ = writeln!(output, "- Скриншот {} пропущен при упаковке.", index + 1);
+                if let Some(reason) = omitted.get(name) {
+                    let _ = writeln!(output, "- Скриншот {} — {reason}.", index + 1);
                 } else {
                     let _ = writeln!(output, "- [Скриншот {}]({name})", index + 1);
                 }
@@ -146,8 +156,8 @@ impl StreamReport {
         if !self.unassigned.is_empty() {
             output.push_str("\n## Снимки без привязки\n\n");
             for name in &self.unassigned {
-                if omitted.contains(name) {
-                    let _ = writeln!(output, "- {} пропущен при упаковке.", inline(name));
+                if let Some(reason) = omitted.get(name) {
+                    let _ = writeln!(output, "- {} — {reason}.", inline(name));
                 } else {
                     let _ = writeln!(output, "- [{}]({name})", inline(name));
                 }
@@ -222,8 +232,8 @@ fn words(text: &str, limit: usize) -> String {
 fn relative_feature(path: &str) -> String {
     if let Some((_, tail)) = path.rsplit_once("/features/") {
         format!("features/{tail}")
-    } else if path.contains(':') || path.starts_with('/') {
-        basename(path).into()
+    } else if let Some(path) = path.strip_prefix("/workspace/") {
+        path.into()
     } else {
         path.into()
     }
@@ -263,18 +273,29 @@ fn add_attempt(report: &mut StreamReport, root: &Path, attempt: u32, redactions:
                 .and_then(read_text)
                 .ok()?;
             let failure: Failure = serde_json::from_str(&data).ok()?;
-            let mut candidates = locations
+            let candidates: Vec<_> = locations
                 .iter()
-                .filter(|item| item.scenario == failure.scenario && item.line == failure.line);
+                .filter(|item| item.scenario == failure.scenario && item.line == failure.line)
+                .collect();
+            let matching_step: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|item| !item.step.is_empty() && item.step == failure.step)
+                .collect();
+            let candidates = if matching_step.is_empty() {
+                candidates
+            } else {
+                matching_step
+            };
             let feature = candidates
-                .next()
+                .first()
+                .filter(|first| {
+                    candidates
+                        .iter()
+                        .all(|other| other.feature == first.feature)
+                })
                 .map(|item| item.feature.clone())
                 .unwrap_or_default();
-            let feature = if candidates.any(|item| item.feature != feature) {
-                String::new()
-            } else {
-                feature
-            };
             Some((feature, failure))
         })
         .collect();
@@ -346,6 +367,18 @@ fn add_attempt(report: &mut StreamReport, root: &Path, attempt: u32, redactions:
 
 fn safe_original(original: &str, redactions: &RedactionSet) -> String {
     let visible = redactions.redact(original);
+    let windows_base = visible
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(windows_base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || windows_base.len() == 4
+            && (windows_base.starts_with("COM") || windows_base.starts_with("LPT"))
+            && windows_base.as_bytes()[3].is_ascii_digit()
+    {
+        return format!("Снимок{windows_base}.png");
+    }
     if visible.len() <= 160
         && visible
             .bytes()
@@ -474,7 +507,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [125, 184, 42, 68]
         );
-        let markdown = report.markdown(&BTreeSet::new());
+        let markdown = report.markdown(&BTreeMap::new());
         assert!(markdown.contains("](A_125_Ошибка2_01.png)"));
         assert!(markdown.contains("](A_125_Ошибка2_02.png)"));
         assert!(markdown.contains("<summary>Стек ошибки 1С</summary>"));

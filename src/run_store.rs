@@ -1415,6 +1415,17 @@ impl RunStore {
         message: String,
         manifest: Vec<String>,
     ) -> Result<String, RunStoreError> {
+        self.prepare_notification_bundle(intent, message, manifest, None, None)
+    }
+
+    pub(crate) fn prepare_notification_bundle(
+        &mut self,
+        intent: ExternalPublicationIntent,
+        message: String,
+        manifest: Vec<String>,
+        bundle: Option<uuid::Uuid>,
+        stage: Option<&StepId>,
+    ) -> Result<String, RunStoreError> {
         self.ensure_running("prepare notification delivery")?;
         if let Some(existing) = &self.record.notification_intent {
             if existing.provider == intent.provider
@@ -1441,8 +1452,15 @@ impl RunStore {
         self.record.notification_in_flight_batch = None;
         self.record.notification_message = Some(message.clone());
         self.record.notification_attachment_manifest = manifest;
+        self.record.notification_bundle = bundle;
+        self.record.notification_stage = stage.map(|id| id.as_str().to_owned());
         self.persist()?;
         Ok(message)
+    }
+
+    pub(crate) fn notification_bundle(&self) -> Option<(Option<uuid::Uuid>, &[String])> {
+        self.record.notification_intent.as_ref()?;
+        Some((self.record.notification_bundle, &self.record.notification_attachment_manifest))
     }
 
     pub const fn notification_delivery_checkpoint(&self) -> (u32, Option<u32>) {
@@ -1486,12 +1504,18 @@ impl RunStore {
     }
 
     pub fn clear_notification_intent(&mut self) -> Result<(), RunStoreError> {
+        self.reset_notification_intent();
+        self.persist()
+    }
+
+    fn reset_notification_intent(&mut self) {
         self.record.notification_intent = None;
         self.record.notification_message = None;
         self.record.notification_attachment_manifest.clear();
+        self.record.notification_bundle = None;
+        self.record.notification_stage = None;
         self.record.notification_acknowledged_batches = 0;
         self.record.notification_in_flight_batch = None;
-        self.persist()
     }
 
     pub fn lease(&self) -> &RunLease {
@@ -2688,6 +2712,7 @@ impl RunStore {
         redact_reason(&mut state, &self.redactions);
         self.start_stage_clock(step, &state);
         self.record_message(step, &state);
+        self.complete_notification_stage(step, &state);
         self.record.states.insert(step.as_str().to_owned(), state);
         self.persist()
     }
@@ -2716,9 +2741,19 @@ impl RunStore {
             redact_reason(&mut state, &self.redactions);
             self.start_stage_clock(step, &state);
             self.record_message(step, &state);
+            self.complete_notification_stage(step, &state);
             self.record.states.insert(step.as_str().to_owned(), state);
         }
         self.persist()
+    }
+
+    fn complete_notification_stage(&mut self, step: &StepId, state: &StepState) {
+        if *state == StepState::Succeeded
+            && self.record.notification_stage.as_deref() == Some(step.as_str())
+            && self.record.notification_in_flight_batch.is_none()
+        {
+            self.reset_notification_intent();
+        }
     }
 
     fn start_stage_clock(&mut self, step: &StepId, state: &StepState) {
@@ -3234,6 +3269,7 @@ impl RunStore {
         if self.preserve_pending_workspace()? {
             return Ok(AppExitCode::Infra);
         }
+        crate::va_diagnostics::clear(self.root());
         let unsafe_ownership = self.has_server_ownership()
             && (!self.consumer_resources_quiescent() || self.verify_server_resources().is_err());
         let retain =
@@ -4546,6 +4582,10 @@ struct RunRecord {
     notification_message: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notification_attachment_manifest: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_bundle: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_stage: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     notification_acknowledged_batches: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

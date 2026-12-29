@@ -3,6 +3,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn va_diagnostics_redacts_decoded_json_without_changing_numbers() {
+        let secret = "local\\secret";
+        let redactions = RedactionSet::from_secrets([crate::config::SecretString::new(secret)]);
+        let mut data = serde_json::json!({
+            "ТекстОшибки": format!("Ошибка {secret}"),
+            "НомерСтрокиВФиче": 212,
+            "UnrelatedField": "not staged",
+        });
+        redact_json(&mut data, &redactions);
+        assert!(!data["ТекстОшибки"].as_str().unwrap().contains(secret));
+        assert_eq!(data["НомерСтрокиВФиче"], 212);
+        assert!(data.get("UnrelatedField").is_none());
+    }
+
+    #[test]
     fn va_diagnostics_survive_private_cleanup_by_attempt() {
         let run = tempfile::tempdir().unwrap();
         let root = run.path().join("steps/v8.test.va.2/attempt-1/private");
@@ -35,6 +50,10 @@ mod report;
 pub(crate) use report::{StreamReport, reports};
 
 pub(crate) const STAGING: &str = "staging/va-telegram";
+
+pub(crate) fn clear(run: &Path) {
+    let _ = fs::remove_dir_all(run.join(STAGING));
+}
 
 pub(crate) fn stage_attempt(
     run: &Path,
@@ -102,7 +121,11 @@ pub(crate) fn stage_attempt(
                 }
             } else {
                 let Ok(text) = read_text(input) else { continue };
-                fs::write(target, redactions.redact(&text))?;
+                let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                redact_json(&mut value, redactions);
+                fs::write(target, serde_json::to_vec(&value)?)?;
             }
             present = true;
         }
@@ -124,6 +147,9 @@ fn open_confined(root: &Path, relative: &Path) -> io::Result<fs::File> {
         return Err(io::Error::other("unsafe Vanessa output root"));
     }
     crate::runner::validate_external_log_chain(root, relative)?;
+    if !fs::symlink_metadata(root.join(relative))?.is_file() {
+        return Err(io::Error::other("Vanessa output is not a regular file"));
+    }
     let mut directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     let mut components = relative.iter().peekable();
     while let Some(component) = components.next() {
@@ -135,6 +161,36 @@ fn open_confined(root: &Path, relative: &Path) -> io::Result<fs::File> {
     Err(io::Error::other("empty Vanessa output path"))
 }
 
+fn redact_json(value: &mut serde_json::Value, redactions: &RedactionSet) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            fields.retain(|name, _| {
+                matches!(
+                    name.as_str(),
+                    "ИмяСценария"
+                        | "ИмяШага"
+                        | "НомерСтрокиВФиче"
+                        | "ДатаОкончания"
+                        | "ТекстОшибки"
+                        | "ОписаниеОшибкиПодробно"
+                        | "МассивСкриншотов"
+                        | "ИмяФайла"
+                )
+            });
+            for value in fields.values_mut() {
+                redact_json(value, redactions);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json(item, redactions);
+            }
+        }
+        serde_json::Value::String(text) => *text = redactions.redact(text),
+        _ => {}
+    }
+}
+
 fn read_text(file: fs::File) -> io::Result<String> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     let mut bytes = Vec::new();
@@ -143,6 +199,9 @@ fn read_text(file: fs::File) -> io::Result<String> {
         return Err(io::Error::other("Vanessa diagnostic exceeds text limit"));
     }
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        if bytes.len() % 2 != 0 {
+            return Err(io::Error::other("invalid UTF-16 diagnostic length"));
+        }
         let little = bytes[0] == 0xff;
         let units: Vec<_> = bytes[2..]
             .chunks_exact(2)

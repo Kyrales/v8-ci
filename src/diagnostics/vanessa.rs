@@ -2,7 +2,7 @@ use super::{
     DiagnosticsError, build_diagnostics_archives, open_nofollow_read, split_transport_copy,
 };
 use crate::va_diagnostics::StreamReport;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -92,19 +92,21 @@ fn mixed_entries(
     }
     for report in reports {
         let prefix = format!("screenshots/{}", report.directory);
-        let mut skipped = BTreeSet::new();
+        let mut skipped = BTreeMap::new();
         let mut images = Vec::new();
         for (name, path) in &report.images {
             let name_in_zip = format!("{prefix}/{name}");
-            let entry = Entry::file(name_in_zip.clone(), path);
-            if let Ok(entry) = entry
-                && safe_archive_path(&entry.name)
-                && !omitted.contains(&name_in_zip)
-                && entry.size() <= maximum.saturating_sub(END_RECORD)
-            {
-                images.push(entry);
-            } else {
-                skipped.insert(name.clone());
+            match Entry::file(name_in_zip.clone(), path) {
+                Ok(entry) if safe_archive_path(&entry.name) && !omitted.contains(&name_in_zip) => {
+                    if entry.size() <= maximum.saturating_sub(END_RECORD) {
+                        images.push(entry);
+                    } else {
+                        skipped.insert(name.clone(), "превышает лимит ZIP");
+                    }
+                }
+                _ => {
+                    skipped.insert(name.clone(), "файл недоступен при упаковке");
+                }
             }
         }
         let name = format!("{prefix}/errors.md");
@@ -202,8 +204,9 @@ fn write_parts(
             result.map_err(|error| {
                 (
                     error.into(),
-                    (entry.name.starts_with("screenshots/") && entry.name.ends_with(".png"))
-                        .then(|| entry.name.clone()),
+                    (entry.name.starts_with("screenshots/")
+                        && matches!(entry.source, Source::File(_)))
+                    .then(|| entry.name.clone()),
                 )
             })?;
         }
