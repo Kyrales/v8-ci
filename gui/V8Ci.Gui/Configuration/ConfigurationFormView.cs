@@ -55,7 +55,10 @@ public sealed partial class ConfigurationFormView : UserControl
         if (mutating) return;
         typeDrafts.Clear();
         if (Section == "Конвейер" && pipelineDesigner is { } designer && designer.IsPointerPressed())
+        {
+            designer.InvalidateSchemeCheckIfChanged();
             designer.AfterPointerRelease(Rebuild);
+        }
         else
             _ = Dispatcher.BeginInvoke(new Action(Rebuild));
     }

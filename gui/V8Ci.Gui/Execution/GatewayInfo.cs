@@ -37,7 +37,7 @@ public sealed record GatewayResult(string Branch, IReadOnlyDictionary<string, st
     internal static GatewayResult? Read(JsonElement run, string id, string state)
     {
         if (state != "succeeded" || !run.TryGetProperty("gateway_decisions", out var decisions) ||
-            !decisions.TryGetProperty(id, out var decision)) return null;
+            decisions.ValueKind == JsonValueKind.Null || !decisions.TryGetProperty(id, out var decision)) return null;
         var branch = decision.GetProperty("branch").GetString();
         if (branch is not ("yes" or "no")) throw new JsonException();
         var inputs = new Dictionary<string, string>(StringComparer.Ordinal);

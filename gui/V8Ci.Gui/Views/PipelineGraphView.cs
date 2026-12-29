@@ -403,7 +403,6 @@ public sealed class PipelineGraphView : UserControl
             }
             var card = (DockPanel)button.Content;
             var panel = (StackPanel)card.Children[^1];
-            button.ToolTip = observed.FirstOrDefault()?.SkipReason;
             var (ink, mark) = RunAppearance.Status(state);
             var details = (TextBlock)panel.Children[1];
             details.Foreground = ink;
@@ -436,7 +435,9 @@ public sealed class PipelineGraphView : UserControl
                 check.IsChecked = node.SourceIds.Count > 1 ? Selection?.GetVaSelection(node.Id) : Selection?.IsChecked(node.Id);
                 check.IsEnabled = SelectionEditable; updatingChecks = false;
             }
-            button.ToolTip = string.Join("\n", observed.Select(s => s.DetailsText + " · " + s.StatusText + " · " + s.AttemptText));
+            button.ToolTip = string.Join("\n", observed.Select(s =>
+                s.DetailsText + " · " + s.StatusText + " · " + s.AttemptText +
+                (s.SkipReason is { Length: > 0 } reason ? "\n" + reason : "")));
             button.BorderBrush = state is "infra-failed" or "test-failed" or "interrupted" or "running" ? ink
                 : node.SourceIds.Contains(SelectedStageId ?? "") ? RunAppearance.Active : RunAppearance.Line;
             AutomationProperties.SetName(button, node.Name + ": " + status.StatusText + ", " + status.TimingText);

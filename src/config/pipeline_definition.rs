@@ -39,7 +39,7 @@ impl<'de> Deserialize<'de> for PipelineDefinition {
         let value = serde_yaml::Value::deserialize(deserializer)?;
         let entries = value.as_sequence().or_else(|| value.get("steps")?.as_sequence());
         if let Some(entries) = entries {
-            for entry in entries {
+            for (index, entry) in entries.iter().enumerate() {
                 if entry.as_str() == Some("gateway") {
                     return Err(serde::de::Error::custom("gateway requires expanded step syntax"));
                 }
@@ -50,6 +50,11 @@ impl<'de> Deserialize<'de> for PipelineDefinition {
                     {
                         return Err(serde::de::Error::custom(format!("invalid gateway field {field:?}")));
                     }
+                    serde_yaml::from_value::<super::RawExtendedStep>(entry.clone()).map_err(|error| {
+                        let label = entry.get("id").and_then(serde_yaml::Value::as_str)
+                            .map_or_else(|| format!("steps[{}]", index + 1), |id| format!("gateway {id}"));
+                        serde::de::Error::custom(format!("{label}: {error}"))
+                    })?;
                 }
             }
         }
@@ -162,6 +167,15 @@ mod gateway_yaml_tests {
         assert!(yaml.contains("phase: checks"));
         assert!(!yaml.contains("success_of:"));
         let _: RawConfig = serde_yaml::from_str(&yaml).unwrap();
+    }
+
+    #[test]
+    fn gateway_yaml_reports_the_stage_and_invalid_phase() {
+        let error = serde_yaml::from_str::<super::PipelineDefinition>(
+            "steps: [{id: quality, step: gateway, phase: unknown, needs: [unit], then: [build]}]",
+        ).unwrap_err().to_string();
+        assert!(error.contains("gateway quality"), "{error}");
+        assert!(error.contains("unknown variant"), "{error}");
     }
 
     #[test]

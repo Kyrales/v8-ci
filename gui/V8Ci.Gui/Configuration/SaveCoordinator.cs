@@ -75,6 +75,9 @@ public sealed class SaveCoordinator
                 .ThenBy(d => d.Path, StringComparer.OrdinalIgnoreCase).ToArray();
             if (documents.HasUnresolvedWrites && dirty.Length == 0)
                 return Failure(documents, written, "Пакет записан не полностью. Восстановите файлы или согласуйте изменения.");
+            if (dirty.Any(document => document.Role == DocumentRole.Orchestrator) &&
+                FieldValidation.ValidateDetailed(documents).FirstOrDefault(issue => issue.IsGatewayError) is { } gatewayError)
+                return Failure(documents, written, gatewayError.DisplayMessage);
             var snapshots = dirty.ToDictionary(d => d.Path, d => d.EncodeDraft(), StringComparer.OrdinalIgnoreCase);
             foreach (var document in dirty)
             {

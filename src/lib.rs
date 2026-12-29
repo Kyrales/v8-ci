@@ -1057,7 +1057,7 @@ pub(crate) fn resolve_segment_config(
             } else {
                 &[config::StepKind::Prepare][..]
             };
-            let structural = config::resolve_config_for_segment(
+            let structural = config::resolve_config_for_segment_plan(
                 raw.clone(),
                 selection.clone(),
                 structural_scope,
@@ -3159,6 +3159,26 @@ mod tests {
         let delta = super::continuation_delta(&prefix, &states, &branches);
         assert_eq!(super::continuation_config_scope(&delta), [StepKind::Yaxunit]);
         assert!(super::steps::sonar::validate_continuation_checkout(&delta, &states).is_ok());
+    }
+
+    #[test]
+    fn gateway_segment_resolves_sonar_token_only_inside_the_boundary() {
+        let raw: config::RawConfig = serde_yaml::from_str(r#"
+version: 2
+default_pipeline: ci
+pipelines:
+  ci:
+    steps:
+      - {id: first, step: exec, command: example}
+      - {id: scan, step: sonar.scan, needs: [first]}
+      - {id: route, step: gateway, phase: result, needs: [scan], then: [message]}
+      - {id: message, step: notify.send}
+"#).unwrap();
+        let resolve = |target: &str| super::resolve_segment_config(
+            raw.clone(), Selection::default(), &HostPolicy::deny_all(), &SegmentBoundary::Through(target.into()),
+        );
+        assert!(resolve("first").unwrap().sonar.is_none());
+        assert!(resolve("scan").unwrap_err().to_string().contains("sonar configuration is required"));
     }
 
     #[test]

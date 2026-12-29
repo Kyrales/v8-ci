@@ -11,6 +11,7 @@ namespace V8Ci.Gui.Configuration;
 
 public sealed record FieldDiagnostic(string DocumentPath, string Pointer, string Message)
 {
+    internal bool IsGatewayError { get; init; }
     public string DisplayMessage => DocumentPath + (Pointer.Length == 0 ? "" : " " + Pointer) + ": " + Message;
 }
 
@@ -167,21 +168,10 @@ public static class FieldValidation
                             : ["pipelines", pipeline.Name, index.ToString(CultureInfo.InvariantCulture), field]);
                         if (expanded && kindName == "gateway")
                         {
-                            foreach (var property in step.EnumerateObject())
-                                if (property.Name is not ("id" or "step" or "phase" or "name" or "needs" or "success_of" or "then" or "else"))
-                                    errors.Add(new(file, StepPointer(property.Name), "неизвестное поле шлюза."));
-                            if (!HasEntries("needs"))
-                                errors.Add(new(file, StepPointer("needs"), "выберите хотя бы один вход шлюза."));
-                            else if (step.TryGetProperty("success_of", out var checkedInputs) &&
-                                (checkedInputs.ValueKind != JsonValueKind.Array || checkedInputs.GetArrayLength() == 0))
-                                errors.Add(new(file, StepPointer("success_of"), "отметьте хотя бы один вход шлюза."));
-                            if (!HasEntries("then") && !HasEntries("else"))
-                                errors.Add(new(file, StepPointer("then"), "выберите цель хотя бы для одного выхода шлюза."));
+                            ValidateGateway(step, (field, message) =>
+                                errors.Add(new(file, StepPointer(field), message) { IsGatewayError = true }));
                             index++;
                             continue;
-
-                            bool HasEntries(string key) => step.TryGetProperty(key, out var value) &&
-                                value.ValueKind == JsonValueKind.Array && value.GetArrayLength() > 0;
                         }
                         foreach (var property in step.EnumerateObject())
                             if (property.Name is not ("step" or "timeout" or "retry" or "tag" or "untag" or "needs" or "extensions" or  "command" or "args" or "cwd" or "env") &&
@@ -216,6 +206,45 @@ public static class FieldValidation
                     index++;
                 }
             }
+    }
+
+    private static void ValidateGateway(JsonElement step, Action<string, string> report)
+    {
+        foreach (var property in step.EnumerateObject())
+            if (property.Name is not ("id" or "step" or "phase" or "name" or "needs" or "success_of" or "then" or "else"))
+                report(property.Name, "неизвестное поле шлюза.");
+        if (!step.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String ||
+            id.GetString() is not { Length: > 0 } identity || !char.IsAsciiLetter(identity[0]) ||
+            identity.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not ('-' or '_')))
+            report("id", "укажите идентификатор шлюза, который начинается с латинской буквы.");
+        if (!step.TryGetProperty("phase", out var phase) || phase.ValueKind != JsonValueKind.String ||
+            phase.GetString() is not ("prepare" or "checks" or "result"))
+            report("phase", "выберите группу шлюза.");
+        if (step.TryGetProperty("name", out var name) && (name.ValueKind != JsonValueKind.String ||
+            string.IsNullOrWhiteSpace(name.GetString()) || name.GetString()!.Any(char.IsControl)))
+            report("name", "укажите непустое название без управляющих символов.");
+        var needs = ReadIds("needs");
+        var checkedInputs = ReadIds("success_of");
+        var yes = ReadIds("then");
+        var no = ReadIds("else");
+        if (needs?.Count == 0) report("needs", "выберите хотя бы один вход шлюза.");
+        if (step.TryGetProperty("success_of", out _) && checkedInputs is not null &&
+            (checkedInputs.Count == 0 || needs is not null && !checkedInputs.IsSubsetOf(needs)))
+            report("success_of", "выберите один или несколько этапов из входов шлюза.");
+        if (yes?.Count == 0 && no?.Count == 0) report("then", "выберите цель хотя бы для одного выхода шлюза.");
+        if (yes is not null && no is not null && yes.Overlaps(no))
+            report("else", "укажите разные цели для выходов «Да» и «Нет».");
+
+        HashSet<string>? ReadIds(string field)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            if (!step.TryGetProperty(field, out var value)) return ids;
+            if (value.ValueKind == JsonValueKind.Array && value.EnumerateArray().All(
+                item => item.ValueKind == JsonValueKind.String && ids.Add(item.GetString()!)))
+                return ids;
+            report(field, "укажите список уникальных идентификаторов этапов.");
+            return null;
+        }
     }
 
     private static bool ValidVaTags(string text) => string.IsNullOrWhiteSpace(text) || text.Split(',').All(entry =>

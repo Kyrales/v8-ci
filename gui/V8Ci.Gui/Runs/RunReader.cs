@@ -23,7 +23,8 @@ public sealed record ObservedStage(string Id, string State, IReadOnlyList<StageA
     public GatewayResult? GatewayDecision { get; init; }
     public string? SkipReason { get; init; }
     internal static string? ReadSkipReason(JsonElement value) =>
-        value.TryGetProperty("reason", out var reason) && reason.TryGetProperty("message", out var message)
+        value.TryGetProperty("reason", out var reason) && reason.ValueKind != JsonValueKind.Null &&
+        reason.TryGetProperty("message", out var message)
             ? message.GetString() : null;
     public IReadOnlyList<VaGroupExecution> Executions { get; init; } = [];
     public SyntaxDiagnostics? Syntax { get; init; }

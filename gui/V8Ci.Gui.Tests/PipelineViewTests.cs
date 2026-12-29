@@ -460,10 +460,10 @@ public sealed class PipelineDesignerViewTests
                       - {id: cleanup, step: v8.cleanup}
                 """;
             await File.WriteAllTextAsync(path, yaml);
-            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
-            var environment = await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
             await Sta.RunAsync(async () =>
             {
+                var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), CancellationToken.None);
+                var environment = await V8Ci.Gui.Security.EnvironmentWorkspace.LoadAsync(documents, root, CancellationToken.None);
                 using var run = new V8Ci.Gui.Views.RunViewModel(documents, environment, binary);
                 var view = new ConfigurationFormView { RunContext = run, Documents = documents, Section = "Конвейер" };
                 view.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/v8-ci_gui;component/Theme/Colors.xaml", UriKind.Relative) });
@@ -473,8 +473,12 @@ public sealed class PipelineDesignerViewTests
                 {
                     window.Show();
                     await Check("Схема корректна. План выполнения построен");
+                    var designer = Descendants(view).OfType<PipelineDesigner>().Single();
+                    var pointerPressed = true;
+                    designer.IsPointerPressed = () => pointerPressed;
                     environment.Set("SCHEME_TEST_VALUE", V8Ci.Gui.Security.EnvValueKind.Value, "first");
                     await WaitFor(() => HasText("Схема изменена. Проверьте ещё раз"));
+                    pointerPressed = false;
                     await Check("Схема корректна. План выполнения построен");
                     FindButton("Проверить схему").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     environment.Set("SCHEME_TEST_VALUE", V8Ci.Gui.Security.EnvValueKind.Value, "second");
@@ -524,6 +528,11 @@ public sealed class PipelineDesignerViewTests
                     await Check("У этапа «YAxUnit» несколько выходов");
                     Assert.True(HasText("«Допуск к сборке», «Отчёты Allure»"));
                     Assert.NotNull(FindButton("Перейти к этапу YAxUnit"));
+                    pointerPressed = true;
+                    documents.SetDraft(path, "pipelines: [");
+                    await WaitFor(() => HasText("Схема изменена. Проверьте ещё раз"));
+                    pointerPressed = false;
+                    await WaitFor(() => HasText("Исправьте YAML в редакторе файла"));
                     Assert.Equal(yaml, File.ReadAllText(path));
                 }
                 finally { window.Close(); }
@@ -1283,7 +1292,7 @@ public sealed class PipelineDesignerViewTests
                         System.Windows.Automation.AutomationProperties.GetName(button) == "↓ После Уведомление");
                     Click(Named<Button>(view, "↓ После Сборка CFE"));
                     Assert.Equal(["cf", "cfe"], draft.ReadGateway(gate).Needs);
-                    Assert.Equal(["cf"], draft.ReadGateway(gate).Checked);
+                    Assert.Equal(["cf", "cfe"], draft.ReadGateway(gate).Checked);
                     Assert.Equal(["notify"], draft.ReadGateway(gate).No);
 
                     Click(StageCard(gate));

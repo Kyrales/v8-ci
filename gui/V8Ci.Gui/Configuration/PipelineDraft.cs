@@ -207,13 +207,23 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         if (string.IsNullOrWhiteSpace(value.Name)) node.Remove("name");
         else node["name"] = value.Name.Trim();
         node["needs"] = Names(value.Needs);
-        if (value.Checked.Length > 0 && value.Checked.ToHashSet(StringComparer.Ordinal).SetEquals(value.Needs))
+        if (value.Checked.ToHashSet(StringComparer.Ordinal).SetEquals(value.Needs))
             node.Remove("success_of");
         else node["success_of"] = Names(value.Checked);
         if (value.Yes.Length == 0) node.Remove("then");
         else node["then"] = Names(value.Yes);
         if (value.No.Length == 0) node.Remove("else");
         else node["else"] = Names(value.No);
+    }
+
+    private static GatewayDraft WithGatewayInputs(GatewayDraft gate, string[] needs,
+        string? replaced = null, string[]? replacements = null)
+    {
+        var checkedInputs = gate.Checked.ToHashSet(StringComparer.Ordinal).SetEquals(gate.Needs)
+            ? needs
+            : gate.Checked.SelectMany(input => input == replaced ? replacements ?? [] : [input])
+                .Where(needs.Contains).Distinct().ToArray();
+        return gate with { Needs = needs, Checked = checkedInputs };
     }
 
     private static int Phase(GatewayDraft gate) => gate.Phase switch
@@ -271,12 +281,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
             var needs = afterId is null
                 ? gate.Needs.Where(input => NodePhase(FindBlock(draft, input)[0]) < phase).ToArray()
                 : gate.Needs.Append(afterId).Distinct().ToArray();
-            WriteGateway(block[0], gate with
-            {
-                Phase = GatewayPhase(phase),
-                Needs = needs,
-                Checked = gate.Checked.Where(needs.Contains).ToArray()
-            });
+            WriteGateway(block[0], WithGatewayInputs(gate, needs) with { Phase = GatewayPhase(phase) });
             var list = StepsArray(draft);
             list.Remove(block[0]);
             var position = afterId is null
@@ -798,7 +803,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         if (Text(node, "step") == "gateway")
         {
             var gate = ReadGatewayNode(node);
-            WriteGateway(node, gate with { Needs = gate.Needs.Append(id).Distinct().ToArray() });
+            WriteGateway(node, WithGatewayInputs(gate, gate.Needs.Append(id).Distinct().ToArray()));
         }
         else node["needs"] = Names(Needs(node).Append(id).Distinct());
     }
@@ -919,7 +924,7 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
                 var replacements = expand ? roots.Where(target => target != GroupId(node)).ToArray() : [];
                 var yes = gate.Yes.SelectMany(target => target == identity ? replacements : [target]).Distinct().ToArray();
                 var no = gate.No.SelectMany(target => target == identity ? replacements : [target]).Distinct().ToArray();
-                WriteGateway(node, gate with { Needs = newNeeds, Checked = gate.Checked.Where(input => input != identity).ToArray(), Yes = yes, No = no });
+                WriteGateway(node, WithGatewayInputs(gate, newNeeds, identity, parents) with { Yes = yes, No = no });
             }
             else if (root || needs.Contains(identity)) node["needs"] = Names(newNeeds);
         }

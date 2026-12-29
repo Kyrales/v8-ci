@@ -14,7 +14,7 @@ public partial class PipelineDesigner
     private SchemeCheck? schemeCheck;
     internal RunViewModel? RunContext { get; set; }
 
-    private SchemeInput? CurrentSchemeInput() => form is not null && draft is not null
+    private SchemeInput? CurrentSchemeInput() => form is { Document: { IsSyntaxValid: true, IsReadOnly: false } } && draft is not null
         ? new(form.Document, form.Document.DraftHash, draft.Name,
             databaseProfile is { } profile && draft.ServerProfiles().Contains(profile) ? profile :
                 RunContext?.SelectedProfile?.Name ?? form.ReadValue(["default_profile"])?.ToString(),
@@ -138,5 +138,11 @@ public partial class PipelineDesigner
             line.SetResourceReference(ForegroundProperty, color);
             rows.Children.Add(line);
         }
+    }
+
+    internal void InvalidateSchemeCheckIfChanged()
+    {
+        if (schemeCheck is { } result && CurrentSchemeInput() != result.Input)
+            UpdateSchemeCheck();
     }
 }

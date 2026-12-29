@@ -16,7 +16,7 @@ pub fn resolve_config(
     request: Selection,
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    resolve_config_with_scope(raw, request, None, None, policy)
+    resolve_config_with_scope(raw, request, None, None, policy, true)
 }
 
 /// Resolves provider credentials and prepare-only inputs consumed by the segment.
@@ -28,7 +28,16 @@ pub fn resolve_config_for_segment(
     segment_steps: &[StepKind],
     policy: &HostPolicy,
 ) -> Result<ResolvedConfig, ConfigError> {
-    resolve_config_with_scope(raw, request, Some(segment_steps), None, policy)
+    resolve_config_with_scope(raw, request, Some(segment_steps), None, policy, true)
+}
+
+pub(crate) fn resolve_config_for_segment_plan(
+    raw: RawConfig,
+    request: Selection,
+    segment_steps: &[StepKind],
+    policy: &HostPolicy,
+) -> Result<ResolvedConfig, ConfigError> {
+    resolve_config_with_scope(raw, request, Some(segment_steps), None, policy, false)
 }
 
 pub fn resolve_config_for_selection(
@@ -90,6 +99,7 @@ pub fn resolve_config_for_selection(
         Some(&kinds.into_iter().collect::<Vec<_>>()),
         Some(scope),
         policy,
+        true,
     )
 }
 
@@ -99,6 +109,7 @@ fn resolve_config_with_scope(
     segment_steps: Option<&[StepKind]>,
     scope: Option<ExecutionScope>,
     policy: &HostPolicy,
+    resolve_sonar_credentials: bool,
 ) -> Result<ResolvedConfig, ConfigError> {
     let mut raw = raw.into_normalized();
     if scope
@@ -383,7 +394,7 @@ fn resolve_config_with_scope(
         request.pipeline.as_deref(),
         StepKind::SonarScan,
     );
-    let sonar = if sonar_required {
+    let sonar = if sonar_required && resolve_sonar_credentials {
         Some(
             raw.sonar
                 .as_ref()

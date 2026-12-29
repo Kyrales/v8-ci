@@ -234,6 +234,63 @@ public sealed class GatewayDraftTests
     }
 
     [Fact]
+    public async Task GatewayInputEditsPreserveWhatMustSucceed()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-inputs-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Config", "pipeline-gateway.yaml"), path);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), path, CancellationToken.None);
+            var draft = new PipelineDraft(new ConfigurationForm(documents, path, "orchestrator"), "ci");
+            var added = draft.InsertGateway(null, 2);
+            draft.Move(added, "report", 2);
+            Assert.Equal(["report"], draft.ReadGateway(added).Checked);
+            draft.Move(added, "va", 2);
+            Assert.Equal(["report", "va"], draft.ReadGateway(added).Checked);
+            draft.SetGateway(added, draft.ReadGateway(added) with { Checked = ["va"] });
+            draft.Remove("va");
+            Assert.Empty(draft.ReadGateway(added).Checked);
+            draft.Undo();
+            draft.Remove("unit");
+            Assert.Equal(["prep"], draft.ReadGateway("gate1").Needs);
+            Assert.Equal(["prep"], draft.ReadGateway("gate1").Checked);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task ParallelStageJoinsTheConditionOnlyWhenAllInputsMustSucceed()
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-parallel-input-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "v8ci.yaml");
+            const string yaml = """
+                version: 2
+                infobase: {type: file}
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: unit, step: v8.test.yaxunit, needs: [prep]}
+                      - {id: gate, step: gateway, phase: result, needs: [unit], then: [build]}
+                      - {id: build, step: v8.make.cf}
+                """;
+            await File.WriteAllTextAsync(path, yaml);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), path, CancellationToken.None);
+            var draft = new PipelineDraft(new ConfigurationForm(documents, path, "orchestrator"), "ci");
+            var sonar = draft.Insert("sonar.scan", PipelineDraft.CloneRoot);
+            Assert.Equal(["unit", sonar], draft.ReadGateway("gate").Checked);
+            draft.SetGateway("gate", draft.ReadGateway("gate") with { Checked = ["unit"] });
+            var command = draft.Insert("exec", PipelineDraft.CloneRoot);
+            Assert.Contains(command, draft.ReadGateway("gate").Needs);
+            Assert.Equal(["unit"], draft.ReadGateway("gate").Checked);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task RemovingGatewayWiresOldInputsToBranchStartsAndCanUndo()
     {
         var root = Directory.CreateTempSubdirectory("v8ci-gateway-").FullName;
@@ -352,8 +409,13 @@ public sealed class GatewayRunTests
         var yesLine = canvas.Children.OfType<System.Windows.Shapes.Path>().Single(path =>
             ReferenceEquals(Assert.IsType<PathGeometry>(path.Data).Figures[0], yes));
         Assert.Null(noLine.StrokeDashArray);
-        view.Stages = [new StageNode("gate", null, "Шлюз", "succeeded", 0, null)
-            { GatewayDecision = new("no", new Dictionary<string, string> { ["syntax"] = "test-failed" }, ["report"]) }];
+        view.Stages =
+        [
+            new StageNode("gate", null, "Шлюз", "succeeded", 0, null)
+                { GatewayDecision = new("no", new Dictionary<string, string> { ["syntax"] = "test-failed" }, ["report"]) },
+            new StageNode("unit", null, "YAxUnit", "skipped", 0, null) { SkipReason = "Шлюз выбрал выход «Нет»." }
+        ];
+        Assert.Contains("Шлюз выбрал выход «Нет».", Assert.IsType<string>(unit.ToolTip));
         Assert.Null(noLine.StrokeDashArray);
         Assert.NotEmpty(yesLine.StrokeDashArray);
         Assert.True(noLine.StrokeThickness > yesLine.StrokeThickness);
@@ -403,6 +465,14 @@ public sealed class GatewayRunTests
             }
         }
     });
+
+    [Fact]
+    public void NullOptionalGatewayJournalFieldsAreAbsent()
+    {
+        using var run = System.Text.Json.JsonDocument.Parse("""{"gateway_decisions":null,"stage":{"reason":null}}""");
+        Assert.Null(GatewayResult.Read(run.RootElement, "unit", "succeeded"));
+        Assert.Null(V8Ci.Gui.Runs.ObservedStage.ReadSkipReason(run.RootElement.GetProperty("stage")));
+    }
 
     [Fact]
     public Task UsesTheSameBpmnSymbolInTheDesignerAndRun() => Sta.RunAsync(() =>
