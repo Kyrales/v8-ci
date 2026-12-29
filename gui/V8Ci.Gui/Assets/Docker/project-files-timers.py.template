@@ -28,7 +28,7 @@ def read(path,limit=1048576):
   if not stat.S_ISREG(info.st_mode) or info.st_size>limit: raise ValueError('Invalid metadata')
   with os.fdopen(os.dup(fd),'r',encoding='utf-8') as stream: return stream.read(limit+1)
  finally: os.close(fd)
-result=[]
+result=[];errors=[];strict=p.get('Strict',False)
 try: timezone=checked('timedatectl','show','--property=Timezone','--value')
 except (OSError,ValueError,subprocess.SubprocessError): timezone=None
 for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','--no-pager').splitlines():
@@ -36,7 +36,7 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
  if not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.timer',name): continue
  try:
   active=run('systemctl','is-enabled',name).stdout.strip()=='enabled' and run('systemctl','is-active',name).stdout.strip()=='active'
-  if not active: continue
+  if not active and not strict: continue
   for service in checked('systemctl','show',name,'--property=Triggers','--value').split():
    if not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.service',service): continue
    commands=directives(checked('systemctl','cat',service,'--no-pager'),'ExecStart')
@@ -67,7 +67,8 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
     if not retention or not re.fullmatch(r'[1-9][0-9]*(?:h|d| дн\.)',retention): continue
     calendar='; '.join(directives(checked('systemctl','cat',name,'--no-pager'),'OnCalendar'))
     next_run=checked('systemctl','show',name,'--property=NextElapseUSecRealtime','--value')
-    if not re.search(r'\d{4}-\d{2}-\d{2}',next_run): continue
-    result.append(dict(Unit=name,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone,ScriptPath=script_path))
- except (OSError,ValueError,IndexError,subprocess.SubprocessError): continue
-print(json.dumps(result,ensure_ascii=False))
+    if not strict and not re.search(r'\d{4}-\d{2}-\d{2}',next_run): continue
+    result.append(dict(Unit=name,Service=service,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone,ScriptPath=script_path))
+ except (OSError,ValueError,IndexError,subprocess.SubprocessError):
+  if strict: errors.append('Не удалось проверить задание '+name)
+print(json.dumps(dict(Timers=result,Errors=errors) if strict else result,ensure_ascii=False))

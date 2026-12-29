@@ -625,6 +625,20 @@ with tempfile.TemporaryDirectory() as temp:
  assert len(rows)==2,rows
  assert {row['RootId'] for row in rows}=={'first','second'}
  assert all(row['Calendar']=='*-*-* 06,18:00:00 Europe/Moscow' and row['Retention']=='72h' for row in rows)
+ active_run=run
+ def disabled_timer(args,**kwargs):
+  if 'is-enabled' in args: return types.SimpleNamespace(returncode=1,stdout='disabled',stderr='')
+  if '--property=NextElapseUSecRealtime' in args: return types.SimpleNamespace(returncode=0,stdout='n/a',stderr='')
+  return active_run(args,**kwargs)
+ subprocess.run=disabled_timer
+ payload['Strict']=True
+ sys.argv=['probe',base64.b64encode(json.dumps(payload).encode()).decode()]
+ output=io.StringIO()
+ with contextlib.redirect_stdout(output):exec(source,{'__name__':'__main__'})
+ report=json.loads(output.getvalue())
+ assert not report['Errors'],report
+ assert len(report['Timers'])==2,report
+ assert all(not row['Active'] and row['Service']=='v8-ci-clean.service' for row in report['Timers'])
  print('multi-root timer inspected without running cleanup')
 """;
         using var process=Process.Start(new ProcessStartInfo("wsl.exe","-d Ubuntu --exec python3 -")

@@ -478,21 +478,12 @@ internal sealed class ServerProjectFiles
     private async Task<(ProjectFileNode[] Nodes, bool Complete)> ReadDiscovery(
         Func<int, object> request, string script, CancellationToken ct)
     {
-        var nodes = new List<ProjectFileNode>();
-        var offset = 0;
-        try
+        var result = await ServerProjectFilesDiscovery.ReadAsync<ProjectFileNode>(async (offset, token) =>
         {
-            while (true)
-            {
-                var page = await ReadPackage(request(offset), script, ct).ConfigureAwait(false);
-                nodes.AddRange(page.Nodes);
-                if (page.NextOffset is not { } next) return (nodes.ToArray(), true);
-                if (next <= offset) break;
-                offset = next;
-            }
-        }
-        catch (Exception error) when (error is IOException or TimeoutException) { }
-        return (nodes.ToArray(), false);
+            var page = await ReadPackage(request(offset), script, token).ConfigureAwait(false);
+            return new(page.Nodes, page.NextOffset);
+        }, ct).ConfigureAwait(false);
+        return (result.Nodes, result.Errors.Length == 0);
     }
 
     private IReadOnlyList<ProjectFileNode> IncompleteDiscovery(IEnumerable<ProjectFileNode> nodes) => nodes.Select(node =>
