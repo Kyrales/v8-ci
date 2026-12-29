@@ -1,4 +1,4 @@
-use super::{STAGING, open_confined, read_text};
+use super::{OmittedImage, STAGING, open_confined, read_text};
 use crate::config::RedactionSet;
 use crate::run_store::RunStore;
 use serde::Deserialize;
@@ -85,7 +85,7 @@ fn locations(log: &str) -> (Vec<String>, Vec<Location>) {
 
 pub(crate) struct StreamReport {
     pub(crate) directory: String,
-    pub(crate) images: BTreeMap<String, PathBuf>,
+    pub(crate) images: BTreeMap<String, Result<PathBuf, OmittedImage>>,
     errors: Vec<ReportError>,
     unassigned: Vec<String>,
 }
@@ -264,8 +264,17 @@ fn add_attempt(report: &mut StreamReport, root: &Path, attempt: u32, redactions:
     let mut pictures: BTreeMap<_, _> = files(&root.join("screenshots"))
         .into_iter()
         .filter(|name| open_confined(root, &Path::new("screenshots").join(name)).is_ok())
-        .map(|name| (name.clone(), root.join("screenshots").join(name)))
+        .map(|name| (name.clone(), Ok(root.join("screenshots").join(name))))
         .collect();
+    if let Ok(data) = open_confined(root, Path::new("omitted.json")).and_then(read_text)
+        && let Ok(omitted) = serde_json::from_str::<BTreeMap<String, OmittedImage>>(&data)
+    {
+        pictures.extend(
+            omitted
+                .into_iter()
+                .map(|(name, reason)| (name, Err(reason))),
+        );
+    }
     let mut errors: Vec<_> = files(&root.join("errors"))
         .into_iter()
         .filter_map(|name| {

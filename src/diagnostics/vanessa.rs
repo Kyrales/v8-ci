@@ -95,6 +95,13 @@ fn mixed_entries(
         let mut skipped = BTreeMap::new();
         let mut images = Vec::new();
         for (name, path) in &report.images {
+            let path = match path {
+                Ok(path) => path,
+                Err(reason) => {
+                    skipped.insert(name.clone(), reason.reason());
+                    continue;
+                }
+            };
             let name_in_zip = format!("{prefix}/{name}");
             match Entry::file(name_in_zip.clone(), path) {
                 Ok(entry) if safe_archive_path(&entry.name) && !omitted.contains(&name_in_zip) => {

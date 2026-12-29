@@ -30,6 +30,17 @@ mod tests {
             "v8.test.va.2",
             1,
             (true, false),
+            true,
+            &Default::default(),
+        )
+        .unwrap();
+        stage_attempt(
+            run.path(),
+            &root,
+            "v8.test.va.2",
+            2,
+            (true, false),
+            false,
             &Default::default(),
         )
         .unwrap();
@@ -38,6 +49,12 @@ mod tests {
             run.path()
                 .join("staging/va-telegram/v8.test.va.2/attempt-1/screenshots/same.png")
                 .is_file()
+        );
+        assert!(
+            !run.path()
+                .join(STAGING)
+                .join("v8.test.va.2/attempt-2")
+                .exists()
         );
     }
 }
@@ -50,6 +67,23 @@ mod report;
 pub(crate) use report::{StreamReport, reports};
 
 pub(crate) const STAGING: &str = "staging/va-telegram";
+pub(crate) const ZIP_LIMIT: u64 = 45 * 1024 * 1024;
+const ATTEMPT_IMAGE_LIMIT: u64 = 10 * ZIP_LIMIT;
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+pub(crate) enum OmittedImage {
+    ArchiveLimit,
+    AttemptLimit,
+}
+
+impl OmittedImage {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::ArchiveLimit => "превышает лимит ZIP",
+            Self::AttemptLimit => "превышен общий лимит снимков попытки",
+        }
+    }
+}
 
 pub(crate) fn clear(run: &Path) {
     let _ = fs::remove_dir_all(run.join(STAGING));
@@ -61,6 +95,7 @@ pub(crate) fn stage_attempt(
     stage: &str,
     attempt: u32,
     outputs: (bool, bool),
+    include_unlinked: bool,
     redactions: &RedactionSet,
 ) -> io::Result<()> {
     if !outputs.0 && !outputs.1 {
@@ -78,9 +113,12 @@ pub(crate) fn stage_attempt(
     fs::create_dir_all(&staging)?;
     let pending = tempfile::tempdir_in(&staging)?;
     let mut present = false;
+    let mut referenced = std::collections::BTreeSet::new();
+    let mut omitted = std::collections::BTreeMap::new();
+    let mut image_budget = ATTEMPT_IMAGE_LIMIT;
     for (enabled, kind, extension) in [
-        (outputs.0, "screenshots", "png"),
         (outputs.1, "errors", "json"),
+        (outputs.0, "screenshots", "png"),
     ] {
         if !enabled {
             continue;
@@ -91,8 +129,16 @@ pub(crate) fn stage_attempt(
         }
         let destination = pending.path().join(kind);
         fs::create_dir(&destination)?;
-        for entry in fs::read_dir(private.join(&relative))?.flatten() {
+        let mut entries: Vec<_> = fs::read_dir(private.join(&relative))?.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
             let name = entry.file_name();
+            if kind == "screenshots"
+                && !include_unlinked
+                && !name.to_str().is_some_and(|name| referenced.contains(name))
+            {
+                continue;
+            }
             if !Path::new(&name)
                 .extension()
                 .and_then(|value| value.to_str())
@@ -103,27 +149,60 @@ pub(crate) fn stage_attempt(
             let Ok(mut input) = open_confined(private, &relative.join(&name)) else {
                 continue;
             };
-            let target = destination.join(name);
+            let target = destination.join(&name);
             if kind == "screenshots" {
                 let mut header = [0; 8];
                 if input.read_exact(&mut header).is_err() || &header != b"\x89PNG\r\n\x1a\n" {
                     continue;
                 }
-                let result = (|| {
+                let result = (|| -> io::Result<_> {
+                    let length = input.metadata()?.len();
+                    let limit = image_budget.min(ZIP_LIMIT);
+                    if length > limit {
+                        return Ok(Some(if length > ZIP_LIMIT {
+                            OmittedImage::ArchiveLimit
+                        } else {
+                            OmittedImage::AttemptLimit
+                        }));
+                    }
                     let mut output = fs::File::create(&target)?;
                     output.write_all(&header)?;
-                    io::copy(&mut input, &mut output)?;
-                    output.sync_all()
+                    let payload = length
+                        .checked_sub(8)
+                        .ok_or_else(|| io::Error::other("Vanessa screenshot was truncated"))?;
+                    let copied =
+                        io::copy(&mut Read::by_ref(&mut input).take(payload), &mut output)?;
+                    if copied + 8 != length || input.read(&mut [0])? != 0 {
+                        return Err(io::Error::other("Vanessa screenshot length changed"));
+                    }
+                    output.sync_all()?;
+                    image_budget -= length;
+                    Ok(None)
                 })();
-                if result.is_err() {
-                    let _ = fs::remove_file(target);
-                    continue;
+                match result {
+                    Ok(Some(reason)) => {
+                        omitted.insert(name.to_string_lossy().into_owned(), reason);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = fs::remove_file(target);
+                        continue;
+                    }
                 }
             } else {
                 let Ok(text) = read_text(input) else { continue };
                 let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
                     continue;
                 };
+                if let Some(shots) = value
+                    .get("МассивСкриншотов")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    referenced.extend(shots.iter().filter_map(|shot| {
+                        let path = shot.get("ИмяФайла")?.as_str()?;
+                        Some(path.rsplit(['/', '\\']).next()?.to_owned())
+                    }));
+                }
                 redact_json(&mut value, redactions);
                 fs::write(target, serde_json::to_vec(&value)?)?;
             }
@@ -131,6 +210,12 @@ pub(crate) fn stage_attempt(
         }
     }
     if present {
+        if !omitted.is_empty() {
+            fs::write(
+                pending.path().join("omitted.json"),
+                serde_json::to_vec(&omitted)?,
+            )?;
+        }
         if let Some(log) = runner_log(private) {
             fs::write(pending.path().join("runner.log"), redactions.redact(&log))?;
         }

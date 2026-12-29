@@ -323,6 +323,9 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 runner.resources_quiescent(),
             )
         };
+        let confirmed_va_failure = request.step == TestStep::Vanessa
+            && matches!(&runner_outcome, Ok(CommandOutcome::InfraFailed))
+            && allure_has_confirmed_failure(&attempt_root);
         if request.step == TestStep::Vanessa
             && self.telegram_diagnostics
             && resources_quiescent
@@ -332,15 +335,13 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 self.consumer_stage.as_ref().map_or(request.id, |stage| stage.as_str()),
                 request.attempt,
                 va_outputs,
+                confirmed_va_failure || matches!(&runner_outcome, Ok(CommandOutcome::TestFailed)),
                 &self.redactions,
             )
             && let Some(log) = &self.log
         {
             let _ = log.stage.message("ДИАГНОСТИКА", self.redactions.redact(&error.to_string())).await;
         }
-        let confirmed_va_failure = request.step == TestStep::Vanessa
-            && matches!(&runner_outcome, Ok(CommandOutcome::InfraFailed))
-            && allure_has_confirmed_failure(&attempt_root);
         let mut outcome = match runner_outcome {
             Ok(CommandOutcome::Succeeded) => TestOutcome::Succeeded,
             Ok(CommandOutcome::TestFailed) => TestOutcome::TestFailed,

@@ -1783,7 +1783,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             config.token.expose_secret().to_owned(),
             self.config.redactions.clone(),
             config.request_timeout,
-            45 * 1024 * 1024,
+            crate::va_diagnostics::ZIP_LIMIT as usize,
         ) {
             Ok(notifier) => notifier,
             Err(error) => {
@@ -1911,7 +1911,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         }
         let reports = crate::va_diagnostics::reports(store, &self.config.redactions);
         let parts = crate::diagnostics::build_va_archives(
-            notification_root, &sources, &reports, 45 * 1024 * 1024,
+            notification_root, &sources, &reports, crate::va_diagnostics::ZIP_LIMIT,
         ).map_err(std::io::Error::other)?;
         std::fs::remove_dir_all(source_root)?;
         Ok(parts)
@@ -5434,6 +5434,11 @@ mod va_block_tests {
                     fs::create_dir_all(&screenshots).unwrap();
                     fs::write(screenshots.join("same.png"), b"\x89PNG\r\n\x1a\nimage").unwrap();
                     fs::write(screenshots.join("second.png"), b"\x89PNG\r\n\x1a\nsecond").unwrap();
+                    fs::write(screenshots.join("unrelated.png"), b"\x89PNG\r\n\x1a\nunrelated").unwrap();
+                    let large = screenshots.join("large.png");
+                    fs::write(&large, b"\x89PNG\r\n\x1a\n").unwrap();
+                    fs::OpenOptions::new().write(true).open(large).unwrap()
+                        .set_len(crate::va_diagnostics::ZIP_LIMIT + 1).unwrap();
                     let error = serde_json::json!({
                         "ИмяСценария": "Проведение заявки",
                         "ИмяШага": "Когда я провожу заявку",
@@ -5442,7 +5447,8 @@ mod va_block_tests {
                         "ОписаниеОшибкиПодробно": "Стек исключения",
                         "МассивСкриншотов": [
                             {"ИмяФайла": "/v8-ci-run/private/screenshots/same.png"},
-                            {"ИмяФайла": "/v8-ci-run/private/screenshots/second.png"}
+                            {"ИмяФайла": "/v8-ci-run/private/screenshots/second.png"},
+                            {"ИмяФайла": "/v8-ci-run/private/screenshots/large.png"}
                         ]
                     });
                     fs::write(private.join("build/out/errors/Error_1.json"), error.to_string()).unwrap();
@@ -5899,6 +5905,12 @@ mod va_block_tests {
         }
         if mode == 14 {
             let stage = StepId::new("notify.send");
+            let staging = store.root().join(crate::va_diagnostics::STAGING);
+            for group in ["v8.test.va.1", "v8.test.va.2"] {
+                let attempt = staging.join(group).join("attempt-1");
+                assert!(attempt.join("omitted.json").is_file());
+                assert_eq!(fs::read_dir(attempt.join("screenshots")).unwrap().count(), 2);
+            }
             let outcome = executor.notify(&mut store, &stage, CancellationToken::new()).await;
             assert_eq!(outcome, StepExecutionOutcome::Succeeded);
             assert!(!store.root().join(crate::va_diagnostics::STAGING).exists());
@@ -5916,7 +5928,10 @@ mod va_block_tests {
                 ).unwrap();
                 assert!(markdown.contains("Форма недоступна"));
                 assert!(markdown.contains("Стек исключения"));
+                assert!(markdown.contains("Скриншот 3 — превышает лимит ZIP."));
+                assert!(!markdown.contains("unrelated.png"));
             }
+            assert_eq!(archive.file_names().filter(|name| name.ends_with(".png")).count(), 4);
             assert!(!store.root().join("steps/v8.test.va.1/attempt-1/private").exists());
             drop(archive);
             let bundle_id = uuid::Uuid::parse_str(folder.file_name().unwrap().to_str().unwrap()).unwrap();
