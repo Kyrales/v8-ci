@@ -23,13 +23,107 @@ public sealed class UninstallInventoryLiveTests
         var before = await service.PreviewAsync(ct);
         Assert.Empty(before.Blockers);
         var scanner = Assert.Single(before.Remove);
-        Assert.Equal("scanner:sonarsource/sonar-scanner-cli:latest", scanner.Evidence);
+        Assert.StartsWith(ServerUninstall.ScannerEvidencePrefix, scanner.Evidence);
         Assert.Contains(before.Keep, item => item.Kind == "timer");
         var result = await service.ExecuteAsync(before, ct);
         Assert.True(result.Verified);
         Assert.Equal(scanner.Id, Assert.Single(result.Removed));
         Assert.All(before.Keep, item => Assert.Contains(result.Preserved,
             kept => kept.Kind == item.Kind && kept.Id == item.Id));
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task ConfirmsScannerRemovalThroughBothPromptsOnAuthorizedStand()
+    {
+        var (profile, ssh) = OpenProfile();
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_APPLY") != profile.Host)
+            throw new InvalidOperationException("Set V8CI_UNINSTALL_PROBE_APPLY to the authorized test server.");
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var ct = limit.Token;
+        var fixture = await ssh.RunAsync("""
+            set -eu
+            test "$(systemd-detect-virt --container)" = lxc
+            test "$(id -u)" = 0
+            test -z "$(docker image ls --quiet --filter reference=sonarsource/sonar-scanner-cli:latest)"
+            test -f /run/v8-ci-maintenance.lock
+            test -f /srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock
+            target=$(mktemp -d /srv/v8-ci/ci-image-builds/.uninstall-acceptance-XXXXXXXX)
+            id=$(tar -c --files-from /dev/null | docker image import - sonarsource/sonar-scanner-cli:latest)
+            printf '{"Reference":"sonarsource/sonar-scanner-cli:latest","ImageId":"%s","ManifestDigest":"%s"}\n' "$id" "$id" >"$target/scanner-installed.json"
+            printf '%s\n' "$target"
+            """, ct);
+        Assert.Equal(0, fixture.ExitCode);
+        var service = new ServerUninstall(profile, ssh);
+        var before = await service.PreviewAsync(ct);
+        var scanner = Assert.Single(before.Remove);
+        await Sta.RunAsync(async () =>
+        {
+            var view = new ServersView();
+            var owner = new Window { Content = view, ShowInTaskbar = false };
+            owner.Show();
+            try
+            {
+                var type = typeof(ServersView);
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                type.GetField("selected", flags)!.SetValue(view, profile);
+                type.GetField("ssh", flags)!.SetValue(view, ssh);
+                var open = type.GetMethod("UninstallAsync", flags)!;
+                var observer = ObserveAsync();
+                await (Task)open.Invoke(view, [profile, ssh, ct])!;
+                await observer;
+
+                async Task ObserveAsync()
+                {
+                    var first = false;
+                    var second = false;
+                    while (true)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (owner.OwnedWindows.OfType<Window>().SingleOrDefault(window => window.IsVisible)
+                            is { Content: ScrollViewer { Content: StackPanel panel } } modal)
+                        {
+                            var buttons = panel.Children.OfType<Panel>()
+                                .SelectMany(row => row.Children.OfType<Button>()).ToArray();
+                            if (!first && buttons.FirstOrDefault(b => Equals(b.Content, "Удалить подтверждённое")) is { } preview)
+                            {
+                                first = true;
+                                Assert.Contains(panel.Children.OfType<TextBlock>(), item => item.Text.Contains(scanner.Id));
+                                Assert.False(preview.IsDefault);
+                                preview.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            }
+                            else if (first && !second && buttons.FirstOrDefault(b => Equals(b.Content, "Да, удалить")) is { } confirm)
+                            {
+                                var stillPresent = await service.PreviewAsync(ct);
+                                Assert.Contains(stillPresent.Remove, item => item.Id == scanner.Id);
+                                Assert.False(confirm.IsDefault);
+                                second = true;
+                                confirm.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            }
+                            else if (buttons.Any(button => Equals(button.Content, "Закрыть")))
+                            {
+                                modal.Close();
+                                Assert.True(first && second);
+                                Assert.Contains(panel.Children.OfType<TextBlock>(),
+                                    item => item.Text.StartsWith("Подтверждённое удаление проверено.", StringComparison.Ordinal));
+                                return;
+                            }
+                        }
+                        await Task.Delay(50, ct);
+                    }
+                }
+            }
+            finally { owner.Close(); }
+        });
+        var after = await service.PreviewAsync(ct);
+        Assert.True(ServerUninstallVerification.Verify(before, after.Source).Complete);
+        Assert.All(before.Keep, item => Assert.Contains(after.Keep,
+            kept => kept.Kind == item.Kind && kept.Id == item.Id));
+        var path = fixture.Output.Trim();
+        Assert.StartsWith("/srv/v8-ci/ci-image-builds/.uninstall-acceptance-", path);
+        var clean = await ssh.RunAsync("rm -- " + ServerSsh.Quote(path + "/scanner-installed.json")
+            + " && rmdir -- " + ServerSsh.Quote(path), ct);
+        Assert.Equal(0, clean.ExitCode);
     }
 
     [Fact]

@@ -7,7 +7,8 @@ namespace V8Ci.Gui.Servers;
 
 internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
 {
-    internal sealed record UninstallReport(string[] Removed, Resource[] Preserved, bool Verified);
+    internal const string ScannerEvidencePrefix = "scanner:";
+    internal sealed record UninstallReport(string[] Removed, Resource[] Preserved, bool Verified, string[] Issues);
 
     internal async Task<UninstallPlan> PreviewAsync(CancellationToken ct) =>
         Build(await new ServerUninstallInventory(profile, ssh).ReadAsync(ct));
@@ -18,7 +19,7 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             throw new InvalidOperationException("Нет однозначно подтверждённого списка удаления.");
 
         var scanner = approved.Remove[0];
-        if (scanner.Kind != "image" || scanner.Evidence != "scanner:sonarsource/sonar-scanner-cli:latest")
+        if (scanner.Kind != "image" || !scanner.Evidence.StartsWith(ScannerEvidencePrefix, StringComparison.Ordinal))
             throw new InvalidOperationException("Для этого ресурса безопасное удаление ещё не поддерживается.");
 
         var current = await PreviewAsync(ct);
@@ -28,7 +29,8 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
         var request = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new
         {
             Mode = "remove-scanner", RequireLocal = true, Config = profile.DockerConfigPath,
-            approved.Source.EngineId, ScannerId = scanner.Id
+            approved.Source.EngineId, ScannerId = scanner.Id,
+            ScannerTags = JsonSerializer.Deserialize<string[]>(scanner.Evidence[ScannerEvidencePrefix.Length..])
         }));
         var script = DockerRecipeTemplate.Render("project-files-images.py", new Dictionary<string, string>(), false);
         var result = await ssh.RunAsync("python3 - " + ServerSsh.Quote(request), ct, script, TimeSpan.FromMinutes(2));
@@ -42,6 +44,7 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
 
         var after = await new ServerUninstallInventory(profile, ssh).ReadAsync(ct);
         var verified = ServerUninstallVerification.Verify(approved, after);
-        return new([scanner.Id], Build(after).Keep, verified.Complete);
+        return new([scanner.Id], Build(after).Keep.Concat(verified.Remaining)
+            .DistinctBy(item => (item.Kind, item.Id)).ToArray(), verified.Complete, Build(after).Blockers);
     }
 }

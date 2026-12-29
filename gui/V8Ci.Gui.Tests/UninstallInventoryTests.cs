@@ -94,7 +94,7 @@ public sealed class UninstallInventoryTests
                     "policy" => JsonSerializer.Serialize("continuation:\n  managed_state_roots:\n    primary: /data/projects"),
                     "discover" => """{"Nodes":[],"NextOffset":null,"Errors":[]}""",
                     "list" => scanner
-                        ? """{"Local":true,"EngineId":"docker-engine","Ids":["image","scanner"],"SharedIds":["scanner"],"ScannerId":"scanner"}"""
+                        ? """{"Local":true,"EngineId":"docker-engine","Ids":["image","scanner"],"SharedIds":["scanner"],"ScannerId":"scanner","ScannerTags":["sonarsource/sonar-scanner-cli:latest"]}"""
                         : """{"Local":true,"EngineId":"docker-engine","Ids":["image"],"SharedIds":[]}""",
                     "containers" => JsonSerializer.Serialize(new
                     {

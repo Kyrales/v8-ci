@@ -80,7 +80,8 @@ public partial class ServersView
                 Message("Результат удаления",
                     (result.Verified ? "Подтверждённое удаление проверено." : "Результат удаления не подтверждён.")
                     + "\n\nОтвет сервера об удалении\n" + string.Join(Environment.NewLine, result.Removed)
-                    + "\n\nСохранённые объекты\n" + Describe(result.Preserved));
+                    + "\n\nСохранённые объекты\n" + Describe(result.Preserved)
+                    + (result.Issues.Length > 0 ? "\n\n" + string.Join(Environment.NewLine, result.Issues) : ""));
             }
             catch (Exception error) when (error is IOException or InvalidOperationException or JsonException
                 or OperationCanceledException or TimeoutException or Renci.SshNet.Common.SshException)

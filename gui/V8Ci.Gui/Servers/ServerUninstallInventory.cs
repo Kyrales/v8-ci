@@ -34,7 +34,8 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
                 || !string.Equals(images.EngineId, containers.EngineId, StringComparison.Ordinal))
                 throw new InvalidDataException("Список контейнеров неполный.");
             var items = images.Ids.Select(id => id == images.ScannerId && images.SharedIds.Contains(id)
-                ? new Resource("image", id, "scanner:sonarsource/sonar-scanner-cli:latest", [], null)
+                && images.ScannerTags is { Length: > 0 } tags
+                ? new Resource("image", id, ServerUninstall.ScannerEvidencePrefix + JsonSerializer.Serialize(tags), [], null)
                 : new Resource("image", id, "", [], "Принадлежность образа требует дополнительной проверки."));
             return storage with
             {
@@ -143,5 +144,5 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
     private sealed record TimerReport(Timer[]? Timers, string[]? Errors);
     private sealed record Timer(string Unit, string Service, string? ScriptPath, string? Evidence);
     private sealed record DockerReport(string EngineId, bool Local, string[]? Ids, string[]? SharedIds,
-        ServerUninstallDocker.Container[]? Containers, bool Partial, string[]? Errors, string? ScannerId);
+        ServerUninstallDocker.Container[]? Containers, bool Partial, string[]? Errors, string? ScannerId, string[]? ScannerTags);
 }
