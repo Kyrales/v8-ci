@@ -2027,7 +2027,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
                     if notification_intent_completed(outcome)
                         && !matches!(outcome, NotificationOutcome::Sent)
             )
-            && store.notification_delivery_checkpoint().0 == 0
+            && store.notification_bundle().is_none_or(|(bundle, _)| bundle.is_none())
             && let Err(error) = store.clear_notification_intent()
         {
             return infra(&self.config.redactions, "notify.intent", error);
