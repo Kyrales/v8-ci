@@ -945,9 +945,9 @@ impl<'store> Scheduler<'store> {
                         ready.insert((node.ordinal(), node.id().clone()));
                         changed = true;
                     }
-                    DependencyStatus::Excluded { controller, branch } => {
+                    DependencyStatus::Excluded { controller, branch, via } => {
                         let outcome =
-                            gateway::excluded(self.store, plan, &controller, branch, outcomes);
+                            gateway::excluded(self.store, plan, &controller, branch, &via, outcomes);
                         self.terminalize_without_execution(node.id(), outcome, statuses, outcomes).await?;
                         changed = true;
                     }
@@ -1039,6 +1039,7 @@ enum DependencyStatus {
     Excluded {
         controller: StepId,
         branch: GatewayBranch,
+        via: Vec<StepId>,
     },
 }
 
@@ -1070,7 +1071,7 @@ fn dependency_status(
     mut route: impl FnMut(&StepId) -> Option<GatewayBranch>,
 ) -> DependencyStatus {
     for dependency in node.dependencies() {
-        if let Dependency::Gateway { controller, branch, .. } = dependency {
+        if let Dependency::Gateway { controller, branch, via } = dependency {
             if !statuses.get(controller).is_some_and(NodeStatus::is_terminal) {
                 return DependencyStatus::Waiting;
             }
@@ -1081,6 +1082,7 @@ fn dependency_status(
                 return DependencyStatus::Excluded {
                     controller: controller.clone(),
                     branch: *branch,
+                    via: via.clone(),
                 };
             }
         }

@@ -43,12 +43,13 @@ public sealed class GatewayContractTests
         const string json = """
             {"nodes":[
               {"id":"unit","ordinal":0,"step":{"type":"built-in","kind":"v8.test.yaxunit"},"dependencies":[]},
-              {"id":"gate","ordinal":1,"step":{"type":"gateway","phase":"result","inputs":["unit"],"checked":["unit"],"yes":["build"],"no":[]},"dependencies":[{"pipeline-terminal":{"nodes":["unit"]}}]},
+              {"id":"gate","ordinal":1,"step":{"type":"gateway","name":"v8.make.cf","phase":"result","inputs":["unit"],"checked":["unit"],"yes":["build"],"no":[]},"dependencies":[{"pipeline-terminal":{"nodes":["unit"]}}]},
               {"id":"build","ordinal":2,"step":{"type":"built-in","kind":"v8.make.cf"},"dependencies":[{"gateway":{"controller":"gate","branch":"yes"}}]}
             ]}
             """;
         var stages = CliPlan.Parse(json);
-        Assert.Equal("gate", stages[1].Name);
+        Assert.Equal("v8.make.cf", stages[1].Name);
+        Assert.Equal("Сборка CF", stages[2].Name);
         Assert.Equal(["unit"], stages[1].Gateway!.Checked);
         Assert.Empty(stages[2].PredecessorIds);
         var edge = Assert.Single(PipelineGraphLayout.Build(stages, false).Edges, edge => edge.TargetId == "build");
@@ -58,6 +59,44 @@ public sealed class GatewayContractTests
 
 public sealed class GatewayDraftTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ResultStartCannotAddAnotherExitFromAGatewayInput(bool withGateway)
+    {
+        var root = Directory.CreateTempSubdirectory("v8ci-gateway-result-start-").FullName;
+        try
+        {
+            var yaml = Path.Combine(root, "v8ci.yaml");
+            var gate = withGateway ? "- {id: gate, step: gateway, phase: result, needs: [unit], then: [build]}" : "";
+            await File.WriteAllTextAsync(yaml, $$"""
+                version: 2
+                pipelines:
+                  ci:
+                    steps:
+                      - {id: prep, step: v8.prepare}
+                      - {id: unit, step: v8.test.yaxunit, needs: [prep]}
+                      {{gate}}
+                      - {id: build, step: v8.make.cf}
+                """);
+            var documents = await DocumentSet.LoadAsync(ProjectCatalog.Resolve(root), yaml, CancellationToken.None);
+            var draft = new PipelineDraft(new ConfigurationForm(documents, yaml, "orchestrator"), "ci");
+            Assert.Equal(!withGateway, PipelineDraft.CanInsertAtResultStart(draft.Steps));
+            if (withGateway)
+            {
+                Assert.Throws<InvalidOperationException>(() => draft.Insert("report.publish", PipelineDraft.ResultStart));
+                Assert.Equal(["unit"], draft.ReadGateway("gate").Checked);
+                Assert.DoesNotContain(draft.Steps, step => step.Kind == "report.publish");
+            }
+            else
+            {
+                var report = draft.Insert("report.publish", PipelineDraft.ResultStart);
+                Assert.Equal(["unit"], draft.Steps.Single(step => step.Id == report).Needs);
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

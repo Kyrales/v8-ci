@@ -361,6 +361,20 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
     internal static bool IsCheckStart(string? target) =>
         target?.StartsWith(BranchBefore, StringComparison.Ordinal) == true;
 
+    private static string[] ResultStartParents(IEnumerable<PipelineDraftStep> steps)
+    {
+        var before = steps.Where(step => Phase(step) < 2).ToArray();
+        var ancestors = before.SelectMany(step => step.Needs).ToHashSet(StringComparer.Ordinal);
+        return before.Select(step => step.Block ?? step.Id).Distinct().Where(id => !ancestors.Contains(id)).ToArray();
+    }
+
+    internal static bool CanInsertAtResultStart(IEnumerable<PipelineDraftStep> steps)
+    {
+        var stages = steps.ToArray();
+        var parents = ResultStartParents(stages);
+        return !stages.Any(step => step.Gateway is { } gate && gate.Needs.Any(parents.Contains));
+    }
+
     internal static bool CanAttachOrdinaryStageAfter(string anchorId, bool anchorIsGateway, IEnumerable<GatewayDraft> gates) =>
         !anchorIsGateway && gates.All(gate => !gate.Needs.Contains(anchorId));
 
@@ -803,9 +817,10 @@ public sealed class PipelineDraft(ConfigurationForm form, string name)
         {
             var results = nodes.Where(node => NodePhase(node) == 2).ToArray();
             var resultIds = results.Select(GroupId).ToHashSet(StringComparer.Ordinal);
-            var before = nodes.Where(node => NodePhase(node) < 2).ToArray();
-            var ancestors = before.SelectMany(Needs).ToHashSet(StringComparer.Ordinal);
-            var parents = before.Select(GroupId).Distinct().Where(id => !ancestors.Contains(id)).ToArray();
+            var stages = nodes.Select(ReadStep).ToArray();
+            if (!CanInsertAtResultStart(stages))
+                throw new InvalidOperationException("Настройте эту связь в свойствах шлюза.");
+            var parents = ResultStartParents(stages);
             foreach (var root in results.Where(node => !Needs(node).Any(resultIds.Contains)))
                 AppendNeed(root, identity);
             var index = Array.FindIndex(nodes, node => NodePhase(node) >= 2);

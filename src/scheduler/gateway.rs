@@ -6,6 +6,7 @@ pub(super) fn excluded(
     plan: &Plan,
     controller: &StepId,
     branch: GatewayBranch,
+    via: &[StepId],
     outcomes: &BTreeMap<StepId, StepExecutionOutcome>,
 ) -> StepExecutionOutcome {
     let cause = match store.gateway_decision(controller) {
@@ -33,6 +34,13 @@ pub(super) fn excluded(
                     if let Some(StepExecutionOutcome::Skipped { cause }) = outcomes.get(input) {
                         message.push_str(&format!(" Причина пропуска: {}", cause.message));
                     }
+                }
+            }
+            for id in via {
+                if let Some(StepExecutionOutcome::Skipped { cause }) = outcomes.get(id)
+                    && cause.code == ReasonCode::Gateway
+                {
+                    message.push_str(&format!(" Обходной этап {id} пропущен. Причина пропуска: {}", cause.message));
                 }
             }
             StateReason::new(ReasonCode::Gateway, message)

@@ -916,6 +916,9 @@ public partial class PipelineDesigner : UserControl
     {
         if (kind != "gateway")
         {
+            if (movingId is null && after == PipelineDraft.ResultStart &&
+                !PipelineDraft.CanInsertAtResultStart(cards.SelectMany(card => card.Steps)))
+                return false;
             if (movingId is not null && PipelineDraft.IsCheckStart(after) &&
                 !PipelineDraft.CanMoveToCheckStart(movingId, cards.SelectMany(card => card.Steps)))
                 return false;

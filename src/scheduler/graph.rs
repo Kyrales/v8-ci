@@ -329,8 +329,8 @@ async fn run_epoch(
                                 DependencyStatus::Blocked(producer) => StepExecutionOutcome::Skipped {
                                     cause: dependency_skip_reason(&producer, outcomes.get(&producer)),
                                 },
-                                DependencyStatus::Excluded { controller, branch } => store.with(|store| {
-                                    gateway::excluded(store, plan, &controller, branch, outcomes)
+                                DependencyStatus::Excluded { controller, branch, via } => store.with(|store| {
+                                    gateway::excluded(store, plan, &controller, branch, &via, outcomes)
                                 }),
                                 _ => unreachable!(),
                             };

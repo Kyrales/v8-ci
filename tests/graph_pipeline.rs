@@ -1049,9 +1049,10 @@ pipelines:
       - {id: syntax, step: v8.syntax, needs: [prep]}
       - {id: outer, step: gateway, phase: checks, needs: [syntax], then: [inner], else: [report]}
       - {id: sonar, step: sonar.scan}
-      - {id: inner, step: gateway, phase: checks, needs: [sonar], then: [unit]}
+      - {id: inner, step: gateway, phase: checks, needs: [sonar], then: [unit, va]}
       - {id: unit, step: v8.test.yaxunit}
-      - {id: report, step: report.publish, needs: [unit]}
+      - {id: va, step: v8.test.va}
+      - {id: report, step: report.publish, needs: [unit, va]}
       - {id: cleanup, step: v8.cleanup}
 "#).unwrap();
     let mut policy = HostPolicy::deny_all();
@@ -1098,7 +1099,14 @@ pipelines:
             assert!(order.iter().position(|id| id == &unit) < order.iter().position(|id| id == &report));
         }
         if !runs_report {
-            assert!(matches!(store.state_snapshot().get(&report), Some(StepState::Skipped { .. })));
+            let Some(StepState::Skipped { reason }) = states.get(&report) else {
+                panic!("expected report to be skipped");
+            };
+            assert!(reason.message.contains("Шлюз outer выбрал «Да»"));
+            assert!(reason.message.contains("Обходной этап unit пропущен"));
+            assert!(reason.message.contains("Обходной этап va пропущен"));
+            assert!(reason.message.contains("Шлюз inner выбрал «Нет»"));
+            assert!(reason.message.contains("этап sonar завершился ошибкой проверки"));
         }
     }
 }
