@@ -31,6 +31,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod report;
+pub(crate) use report::reports;
+
 pub(crate) const STAGING: &str = "staging/va-telegram";
 
 pub(crate) fn stage_attempt(
