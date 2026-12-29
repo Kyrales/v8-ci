@@ -1,0 +1,60 @@
+import hashlib
+import os
+import stat
+
+def open_parent(path):
+    parts = path.split('/')
+    if len(parts) < 3 or parts[0] != '' or any(p in ('', '.', '..') for p in parts[1:]):
+        raise ValueError('Unsafe managed file path')
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[1:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd, parts[-1]
+    except BaseException:
+        os.close(fd)
+        raise
+
+def mount_id(fd):
+    with open(f'/proc/self/fdinfo/{fd}', encoding='ascii') as info:
+        return next(line.split()[1] for line in info if line.startswith('mnt_id:'))
+
+def metadata_key(info):
+    return [info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_size,
+            info.st_ctime_ns, info.st_mtime_ns]
+
+def identity_at(parent, name):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=parent), 'rb') as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or mount_id(file.fileno()) != mount_id(parent):
+            raise ValueError('Unconfirmed file')
+        digest = hashlib.file_digest(file, 'sha256').hexdigest()
+        if metadata_key(os.fstat(file.fileno())) != metadata_key(info):
+            raise ValueError('File changed during verification')
+        p = os.fstat(parent)
+        return [[p.st_dev, p.st_ino, mount_id(parent)], metadata_key(info), digest]
+
+def file_identity(path):
+    parent, name = open_parent(path)
+    try:
+        return identity_at(parent, name)
+    finally:
+        os.close(parent)
+
+def remove_file(path, expected):
+    try:
+        parent, name = open_parent(path)
+        try:
+            if identity_at(parent, name) != expected:
+                return False
+            if metadata_key(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected[1]:
+                return False
+            os.unlink(name, dir_fd=parent)
+            return True
+        finally:
+            os.close(parent)
+    except (OSError, ValueError):
+        return False
