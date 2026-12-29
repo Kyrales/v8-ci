@@ -1,11 +1,32 @@
 using System.Diagnostics;
 using System.Text.Json;
 using V8Ci.Gui.Docker;
+using V8Ci.Gui.Servers;
+using static V8Ci.Gui.Servers.ServerUninstallPlan;
 
 namespace V8Ci.Gui.Tests;
 
 public sealed class UninstallDockerTests
 {
+    [Fact]
+    public void StoppedForeignContainerProtectsMountsAndImages()
+    {
+        var image = new Resource("image", "sha256:image-a", "v8-ci image metadata", [], null);
+        var volume = new Resource("volume", "volume-a", "v8-ci volume metadata", [], null);
+        var directory = new Resource("path", "/srv/v8-ci/data", "v8-ci managed data", [], null);
+        var ownImage = new Resource("image", "sha256:image-b", "v8-ci image metadata", [], null);
+        var container = new ServerUninstallDocker.Container("foreign", image.Id, false,
+            [volume.Id], ["/srv/v8-ci/data/nested"], [], null);
+
+        var result = ServerUninstallDocker.Merge([image, volume, directory, ownImage], [container]);
+        var plan = Build(new("pinned", "engine", true, ["/srv/v8-ci"], result, []));
+
+        Assert.Equal(ownImage.Id, Assert.Single(plan.Remove).Id);
+        Assert.Contains(plan.Keep, item => item.Id == image.Id);
+        Assert.Contains(plan.Keep, item => item.Id == volume.Id);
+        Assert.Contains(plan.Keep, item => item.Id == directory.Id);
+    }
+
     [Fact]
     [Trait("Category", "Workstation")]
     public async Task RemoteEndpointIsRejectedBeforeInspectingDockerEngine()
