@@ -153,6 +153,35 @@ public sealed partial class ServerProfileStore(string? root = null, SecretStore?
         });
     }
 
+    internal void SaveDiscoveredPaths(ServerProfile expected, ServerInstallationDiscovery.InstallationPaths paths)
+    {
+        foreach (var path in new[] { paths.BinaryPath, paths.PolicyPath, paths.StateRoot })
+            if (ServerSsh.ValidateAbsolutePath(path) == "/")
+                throw new ArgumentException("Ожидался путь внутри файловой системы.", nameof(paths));
+
+        WithWriteLock(() =>
+        {
+            var profiles = Load().ToArray();
+            var index = Array.FindIndex(profiles, profile => profile.Id == expected.Id);
+            if (index < 0)
+                throw new IOException("Профиль сервера больше не существует.");
+            var current = profiles[index];
+            if (!SameEndpoint(expected, current) || expected.BinaryPath != current.BinaryPath
+                || expected.PolicyPath != current.PolicyPath || expected.StateRoot != current.StateRoot)
+                throw new IOException("Подключение или пути изменились. Повторите поиск установки.");
+            if (ServerProjectProfiles.HasOperations(current))
+                throw new IOException("Сначала завершите операции проектов на этом сервере.");
+
+            profiles[index] = current with
+            {
+                BinaryPath = paths.BinaryPath,
+                PolicyPath = paths.PolicyPath,
+                StateRoot = paths.StateRoot
+            };
+            Write(profiles);
+        });
+    }
+
     internal ServerProfile ClearRemovedDistributionPaths(ServerProfile connected,IReadOnlySet<string> removed)
     {
         ServerProfile? result=null;
