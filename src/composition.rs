@@ -5445,8 +5445,10 @@ mod va_block_tests {
                             {"ИмяФайла": "/v8-ci-run/private/screenshots/second.png"}
                         ]
                     });
-                    fs::write(private.join("build/out/errors/Ошибка_1.json"), error.to_string()).unwrap();
-                    fs::write(private.join("runner.log"), concat!(
+                    fs::write(private.join("build/out/errors/Error_1.json"), error.to_string()).unwrap();
+                    let runner_output = private.join("runner-work/temp/all/runs/01");
+                    fs::create_dir_all(&runner_output).unwrap();
+                    fs::write(runner_output.join("runner.log"), concat!(
                         "Фича: /workspace/features/Создание заявки.feature\n",
                         "ИмяСценария: Проведение заявки\n",
                         "НомерСтрокиФичи: 212\n",
