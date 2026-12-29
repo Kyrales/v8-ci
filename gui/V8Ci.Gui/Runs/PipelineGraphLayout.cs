@@ -58,8 +58,8 @@ public static class PipelineGraphLayout
         bool AlternatePath(PipelineGraphEdge edge)
         {
             var visited = new HashSet<string>(StringComparer.Ordinal);
-            var pending = new Stack<string>(edges.Where(e => e.SourceId == edge.SourceId && e != edge &&
-                (edge.Branch is null || edge.Branch == e.Branch)).Select(e => e.TargetId));
+            var pending = new Stack<string>(edges.Where(e => e.SourceId == edge.SourceId && e != edge)
+                .Select(e => e.TargetId));
             while (pending.TryPop(out var id))
             {
                 if (id == edge.TargetId) return true;
@@ -67,7 +67,8 @@ public static class PipelineGraphLayout
             }
             return false;
         }
-        var visibleEdges = edges.Where(e => !AlternatePath(e)).ToList();
+        // A direct gateway output remains visible even if another route leads to the same stage.
+        var visibleEdges = edges.Where(e => e.Branch is not null || !AlternatePath(e)).ToList();
         var nodes = new List<PipelineGraphNode>();
         foreach (var column in source.GroupBy(s => layers[s.Id]).OrderBy(g => g.Key))
         {

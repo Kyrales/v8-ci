@@ -30,6 +30,9 @@ pub(super) fn excluded(
                 });
                 if let Some((input, status, _)) = failed.min_by_key(|(_, _, priority)| *priority) {
                     message.push_str(&format!(" Учитываемый этап {input} {status}."));
+                    if let Some(StepExecutionOutcome::Skipped { cause }) = outcomes.get(input) {
+                        message.push_str(&format!(" Причина пропуска: {}", cause.message));
+                    }
                 }
             }
             StateReason::new(ReasonCode::Gateway, message)

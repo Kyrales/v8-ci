@@ -2159,6 +2159,7 @@ fn continuation_completions(
                 Some(domain::Completion::artifact_succeeded(id.clone()))
             }
             domain::StepState::Succeeded => Some(domain::Completion::succeeded(id.clone())),
+            state if state.skipped_by_gateway() => Some(domain::Completion::GatewaySkipped(id.clone())),
             state if state.is_terminal() => Some(domain::Completion::terminal(id.clone())),
             _ => None,
         })

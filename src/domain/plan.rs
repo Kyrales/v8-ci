@@ -34,10 +34,6 @@ pub enum Dependency {
 }
 
 impl Dependency {
-    pub(crate) fn gateway_admits(&self, decision: Option<GatewayBranch>) -> bool {
-        self.gateway_admits_with(decision, |_| false)
-    }
-
     pub(crate) fn gateway_admits_with(
         &self,
         decision: Option<GatewayBranch>,
@@ -122,6 +118,8 @@ pub enum Completion {
     ArtifactSucceeded(StepId),
     Succeeded(StepId),
     Terminal(StepId),
+    /// The stage is terminal because a gateway excluded it from the route.
+    GatewaySkipped(StepId),
 }
 
 impl Completion {
@@ -135,6 +133,12 @@ impl Completion {
 
     pub fn succeeded(id: StepId) -> Self {
         Self::Succeeded(id)
+    }
+
+    fn id(&self) -> &StepId {
+        match self {
+            Self::ArtifactSucceeded(id) | Self::Succeeded(id) | Self::Terminal(id) | Self::GatewaySkipped(id) => id,
+        }
     }
 }
 
@@ -995,11 +999,7 @@ impl Plan {
     ) -> Result<(), PlannerError> {
         let terminal = persisted_completions
             .iter()
-            .map(|completion| match completion {
-                Completion::ArtifactSucceeded(id)
-                | Completion::Succeeded(id)
-                | Completion::Terminal(id) => id,
-            })
+            .map(Completion::id)
             .collect::<BTreeSet<_>>();
         for node in &prefix.nodes {
             if terminal.contains(&node.id) {
@@ -1035,27 +1035,32 @@ impl Plan {
         self.ready_after_with_routes(completions, &BTreeMap::new())
     }
 
+    /// Use `Completion::GatewaySkipped` for stages excluded by a gateway.
+    /// Other terminal outcomes can still satisfy an alternate route's wait.
     pub fn ready_after_with_routes(&self, completions: &[Completion], routes: &BTreeMap<StepId, GatewayBranch>) -> Vec<StepId> {
         let artifact_success = completions
             .iter()
             .filter_map(|completion| match completion {
                 Completion::ArtifactSucceeded(id) => Some(id),
-                Completion::Succeeded(_) | Completion::Terminal(_) => None,
+                _ => None,
             })
             .collect::<BTreeSet<_>>();
         let successful = completions
             .iter()
             .filter_map(|completion| match completion {
                 Completion::ArtifactSucceeded(id) | Completion::Succeeded(id) => Some(id),
-                Completion::Terminal(_) => None,
+                _ => None,
             })
             .collect::<BTreeSet<_>>();
         let terminal = completions
             .iter()
-            .map(|completion| match completion {
-                Completion::ArtifactSucceeded(id)
-                | Completion::Succeeded(id)
-                | Completion::Terminal(id) => id,
+            .map(Completion::id)
+            .collect::<BTreeSet<_>>();
+        let excluded = completions
+            .iter()
+            .filter_map(|completion| match completion {
+                Completion::GatewaySkipped(id) => Some(id),
+                _ => None,
             })
             .collect::<BTreeSet<_>>();
         self.nodes
@@ -1064,7 +1069,8 @@ impl Plan {
             .filter(|node| {
                 node.dependencies.iter().all(|dependency| match dependency {
                     Dependency::Gateway { controller, .. } =>
-                        successful.contains(controller) && dependency.gateway_admits(routes.get(controller).copied()),
+                        successful.contains(controller)
+                            && dependency.gateway_admits_with(routes.get(controller).copied(), |id| excluded.contains(id)),
                     Dependency::Artifact { producer, .. } => artifact_success.contains(producer),
                     Dependency::AllSelectedTestsTerminal { tests } => {
                         tests.iter().all(|id| terminal.contains(id))

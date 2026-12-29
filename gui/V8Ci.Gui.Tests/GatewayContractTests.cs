@@ -23,6 +23,21 @@ public sealed class GatewayContractTests
     }
 
     [Fact]
+    public void NestedGatewayDoesNotHideTheDirectRouteFromTheSameOutput()
+    {
+        var outer = new PlannedStage("outer", 1, "Outer", "");
+        var inner = new PlannedStage("inner", 2, "Inner", "") { Route = new("outer", "yes") };
+        var build = new PlannedStage("build", 3, "Build", "") { Route = new("inner", "yes") };
+        var notify = new PlannedStage("notify", 4, "Notify", "") { Route = new("outer", "yes"), PredecessorIds = ["build"] };
+
+        var graph = PipelineGraphLayout.Build([outer, inner, build, notify], false);
+
+        Assert.Contains(new PipelineGraphEdge("outer", "notify", "yes"), graph.Edges);
+        Assert.Contains(new PipelineGraphEdge("inner", "build", "yes"), graph.Edges);
+        Assert.Contains(new PipelineGraphEdge("build", "notify"), graph.Edges);
+    }
+
+    [Fact]
     public void ReadsConditionalLinksSeparately()
     {
         const string json = """

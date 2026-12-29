@@ -868,7 +868,12 @@ pipelines:
                 }
             }
             if prepare_fails {
-                assert!(skip_reason("build").contains("этап unit пропущен"));
+                let reason = skip_reason("build");
+                assert!(reason.contains("этап unit пропущен"));
+                let Some(v8_ci::domain::StepState::Skipped { reason: unit_reason }) = states.get(&StepId::new("unit")) else {
+                    panic!("expected unit to be skipped");
+                };
+                assert!(reason.contains(&format!("Причина пропуска: {}", unit_reason.message)));
             }
             if !prepare_fails && !test_fails && !build_fails {
                 assert_eq!(skip_reason("notify"), "Шлюз gate2 выбрал «Да». Ветка «Нет» пропущена.");
@@ -1024,7 +1029,7 @@ pipelines:
 
 #[tokio::test]
 async fn allure_runs_only_when_a_direct_or_nested_gateway_route_reaches_it() {
-    use v8_ci::domain::{Dependency, ExecutablePlanSnapshot, StepState};
+    use v8_ci::domain::{Completion, Dependency, ExecutablePlanSnapshot, ReasonCode, StepState};
 
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("v8ci.yaml");
@@ -1076,6 +1081,17 @@ pipelines:
         let summary = Scheduler::new(&mut store, CancellationToken::new())
             .run_graph(&plan, None, &checks, &mut serial).await.unwrap();
         let order = summary.start_order();
+        let states = store.state_snapshot();
+        let completions = states.iter().filter(|(id, _)| *id != &report).filter_map(|(id, state)| match state {
+            StepState::Succeeded if id.as_str() == "prep" => Some(Completion::artifact_succeeded(id.clone())),
+            StepState::Succeeded => Some(Completion::succeeded(id.clone())),
+            StepState::Skipped { reason } if reason.code == ReasonCode::Gateway => Some(Completion::GatewaySkipped(id.clone())),
+            state if state.is_terminal() => Some(Completion::terminal(id.clone())),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let routes = ["outer", "inner"].into_iter().map(StepId::new)
+            .filter_map(|id| store.gateway_branch(&id).map(|branch| (id, branch))).collect();
+        assert_eq!(plan.ready_after_with_routes(&completions, &routes).contains(&report), runs_report, "failure={failure:?}");
         assert_eq!(order.contains(&unit), runs_unit, "failure={failure:?}");
         assert_eq!(order.iter().filter(|id| *id == &report).count(), usize::from(runs_report), "failure={failure:?}");
         if runs_unit {
