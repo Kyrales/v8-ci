@@ -180,12 +180,8 @@ public sealed class UninstallInventoryLiveTests
             set -eu
             path=/etc/tmpfiles.d/v8-ci-maintenance.conf
             definition='f /run/v8-ci-maintenance.lock 0644 root root -'
-            if [ ! -e "$path" ] && [ ! -L "$path" ]; then
-                (umask 022; set -C; printf '%s\n' "$definition" >"$path")
-            fi
             test ! -L "$path"
             test "$(cat "$path")" = "$definition"
-            systemd-tmpfiles --create "$path"
             test "$(stat -c '%u:%a:%h' /run/v8-ci-maintenance.lock)" = 0:644:1
             """, ct);
         Assert.Equal(0, provision.ExitCode);

@@ -276,6 +276,21 @@ public sealed partial class ServerMaintenance
         umask 077
         parent=$(dirname -- "$bin")
         maintenance=/run/v8-ci-maintenance.lock
+        if [ "$bin" = /usr/local/bin/v8-ci ] && command -v systemd-tmpfiles >/dev/null 2>&1 &&
+           [ -d /etc/tmpfiles.d ] && [ -d /run/systemd/system ]; then
+            definition=/etc/tmpfiles.d/v8-ci-maintenance.conf
+            expected_definition='f /run/v8-ci-maintenance.lock 0644 root root -'
+            [ ! -L "$definition" ] || exit 75
+            if [ ! -e "$definition" ]; then
+                (umask 022; set -C; printf '%s\n' "$expected_definition" > "$definition")
+            fi
+            [ -f "$definition" ] &&
+                [ "$(stat -c '%u:%a:%h' "$definition")" = 0:644:1 ] &&
+                [ "$(cat "$definition")" = "$expected_definition" ] || exit 75
+            if [ ! -e "$maintenance" ] && [ ! -L "$maintenance" ]; then
+                systemd-tmpfiles --create "$definition"
+            fi
+        fi
         if [ -e "$maintenance" ] || [ -L "$maintenance" ]; then
             [ ! -L "$maintenance" ] && [ -f "$maintenance" ] || exit 75
             [ "$(stat -c '%u:%a:%h' "$maintenance")" = 0:644:1 ] || exit 75
