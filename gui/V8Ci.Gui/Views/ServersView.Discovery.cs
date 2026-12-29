@@ -23,6 +23,9 @@ public partial class ServersView
             SystemMaintenanceButton("Перезагрузить сервер",
                 "Перезагрузить сервер. Соединение прервётся, работающие процессы будут остановлены.",
                 () => RunSystemMaintenanceAsync(profile, transport, ct, update: false))));
+        actions.Children.Add(Buttons(SystemMaintenanceButton("Удалить v8-ci с сервера",
+            "Проверить, какие ресурсы v8-ci можно удалить с сервера. Docker останется.",
+            () => UninstallAsync(profile, transport, ct))));
         ContentPanel.Children.Add(new Expander
         {
             Header = "Управление", Content = actions, Margin = new Thickness(0, 0, 0, 8)

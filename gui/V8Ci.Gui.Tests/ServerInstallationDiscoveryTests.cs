@@ -23,11 +23,12 @@ public sealed class ServerInstallationDiscoveryTests
             Assert.False(menu.IsExpanded);
             var buttons = Assert.IsAssignableFrom<Panel>(menu.Content).Children.OfType<Panel>()
                 .SelectMany(row => row.Children.OfType<Button>()).ToArray();
-            Assert.Equal(3, buttons.Length);
+            Assert.Equal(4, buttons.Length);
             var button = buttons[0];
             Assert.Equal("Обнаружить существующую установку v8-ci", button.Content);
             Assert.Equal("Обновить пакеты на сервере", buttons[1].Content);
             Assert.Equal("Перезагрузить сервер", buttons[2].Content);
+            Assert.Equal("Удалить v8-ci с сервера", buttons[3].Content);
             Assert.Equal(0, ssh.Reads);
             return Task.CompletedTask;
         });

@@ -38,6 +38,24 @@ public sealed class UninstallInventoryTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ScannerNeedsOwnershipEvidenceAndMustHaveNoForeignConsumer(bool used)
+    {
+        var profile = new ServerProfile { HostKeyFingerprint = "pinned-host" };
+        var inventory = new ServerUninstallInventory(profile, new InventorySsh(false, scanner: true, scannerUsed: used));
+        var plan = ServerUninstallPlan.Build(await inventory.ReadAsync(default));
+        if (used)
+        {
+            Assert.Empty(plan.Remove);
+            Assert.Contains(plan.Keep, item => item.Id == "scanner");
+        }
+        else
+            Assert.Equal("scanner", Assert.Single(plan.Remove).Id);
+        Assert.Contains(plan.Keep, item => item.Id == "image");
+    }
+
     [Fact]
     public async Task KnownRootsOnlyAndIncompleteTimerResponse()
     {
@@ -56,7 +74,7 @@ public sealed class UninstallInventoryTests
         Assert.All(ssh.Commands, command => Assert.Contains("python3 -", command));
     }
 
-    private sealed class InventorySsh(bool? changedEngine = null) : IServerSsh
+    private sealed class InventorySsh(bool? changedEngine = null, bool scanner = false, bool scannerUsed = false) : IServerSsh
     {
         public List<string> Commands { get; } = [];
 
@@ -75,12 +93,18 @@ public sealed class UninstallInventoryTests
                 {
                     "policy" => JsonSerializer.Serialize("continuation:\n  managed_state_roots:\n    primary: /data/projects"),
                     "discover" => """{"Nodes":[],"NextOffset":null,"Errors":[]}""",
-                    "list" => """{"Local":true,"EngineId":"docker-engine","Ids":["image"],"SharedIds":[]}""",
+                    "list" => scanner
+                        ? """{"Local":true,"EngineId":"docker-engine","Ids":["image","scanner"],"SharedIds":["scanner"],"ScannerId":"scanner"}"""
+                        : """{"Local":true,"EngineId":"docker-engine","Ids":["image"],"SharedIds":[]}""",
                     "containers" => JsonSerializer.Serialize(new
                     {
                         Local = true,
                         EngineId = changedEngine == true ? "changed-engine" : "docker-engine",
-                        Containers = new[] { new ServerUninstallDocker.Container("foreign-container", "image", false, [], [], [], null) }
+                        Containers = new[]
+                        {
+                            new ServerUninstallDocker.Container("foreign-container", scannerUsed ? "scanner" : "image",
+                                false, [], [], [], null)
+                        }
                     }),
                     _ => throw new InvalidOperationException("Unexpected inventory command")
                 };

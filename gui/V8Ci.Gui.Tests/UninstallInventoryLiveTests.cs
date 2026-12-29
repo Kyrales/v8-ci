@@ -12,6 +12,28 @@ public sealed class UninstallInventoryLiveTests
 {
     [Fact]
     [Trait("Category", "Workstation")]
+    public async Task ScannerRemovalPreservesOtherResourcesOnAuthorizedStand()
+    {
+        var (profile, ssh) = OpenProfile();
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_APPLY") != profile.Host)
+            throw new InvalidOperationException("Set V8CI_UNINSTALL_PROBE_APPLY to the authorized test server.");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var ct = timeout.Token;
+        var service = new ServerUninstall(profile, ssh);
+        var before = await service.PreviewAsync(ct);
+        Assert.Empty(before.Blockers);
+        var scanner = Assert.Single(before.Remove);
+        Assert.Equal("scanner:sonarsource/sonar-scanner-cli:latest", scanner.Evidence);
+        Assert.Contains(before.Keep, item => item.Kind == "timer");
+        var result = await service.ExecuteAsync(before, ct);
+        Assert.True(result.Verified);
+        Assert.Equal(scanner.Id, Assert.Single(result.Removed));
+        Assert.All(before.Keep, item => Assert.Contains(result.Preserved,
+            kept => kept.Kind == item.Kind && kept.Id == item.Id));
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
     public async Task ReadInventoryThroughPinnedSsh()
     {
         var (profile, ssh) = OpenProfile();

@@ -1,4 +1,4 @@
-import base64,hashlib,json,os,pathlib,re,socket,stat,struct,subprocess,sys
+import base64,fcntl,hashlib,json,os,pathlib,re,socket,stat,struct,subprocess,sys
 p=json.loads(base64.b64decode(sys.argv[1]))
 docker=['docker']+(['--config',p['Config']] if p.get('Config') else [])
 def query(args):
@@ -40,6 +40,46 @@ if p.get('RequireLocal'):
   reject('Не удалось проверить локальное подключение к Docker.')
 engine=query(['info','--format','{{.ID}}'])
 if not engine: raise ValueError('Unknown Docker Engine')
+scanner_reference='sonarsource/sonar-scanner-cli:latest'
+def scanner_identity():
+ scanner_lock=pathlib.Path('/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock')
+ old_lock=pathlib.Path('/srv/v8-ci/.scanner-'+hashlib.sha256(scanner_reference.encode()).hexdigest()+'.lock')
+ if not any(physical(lock) and lock.is_file() for lock in [scanner_lock,old_lock]):
+  return None,None
+ if not query(['image','ls','--quiet','--filter','reference='+scanner_reference]):
+  return None,None
+ scanner=json.loads(query(['image','inspect','--',scanner_reference]))[0]
+ tags=set(scanner.get('RepoTags') or [])
+ known=scanner_reference in tags and all(
+  tag==scanner_reference or re.fullmatch(r'local/v8-ci-scanner-import:[a-f0-9]{64}',tag)
+  or re.fullmatch(r'sonarsource/sonar-scanner-cli@sha256:[a-f0-9]{64}',tag) for tag in tags)
+ return scanner['Id'],scanner['Id'] if known else None
+
+if p['Mode']=='remove-scanner':
+ if not local or engine!=p['EngineId']: raise ValueError('Docker Engine changed')
+ fd=os.open('/run/v8-ci-maintenance.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+ metadata=os.fstat(fd)
+ if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid!=0 or metadata.st_nlink!=1 or stat.S_IMODE(metadata.st_mode)!=0o644:
+  raise ValueError('Unconfirmed maintenance gate')
+ fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ if query(['info','--format','{{.ID}}'])!=engine: raise ValueError('Docker Engine changed')
+ _,scanner_id=scanner_identity()
+ if not scanner_id or scanner_id!=p['ScannerId'] or not re.fullmatch(r'sha256:[a-f0-9]{64}',scanner_id):
+  raise ValueError('Scanner image changed')
+ if query(['container','ls','--all','--quiet','--filter','ancestor='+scanner_id]):
+  raise ValueError('Scanner image has consumers')
+ # Docker requires removing the explicitly verified aliases individually.
+ references=json.loads(query(['image','inspect','--',scanner_reference]))[0]
+ if references['Id']!=scanner_id: raise ValueError('Scanner image changed')
+ for tag in sorted(references['RepoTags'],key=lambda value:value==scanner_reference):
+  if tag==scanner_reference or re.fullmatch(r'local/v8-ci-scanner-import:[a-f0-9]{64}',tag):
+   if json.loads(query(['image','inspect','--',tag]))[0]['Id']!=scanner_id:
+    raise ValueError('Scanner alias changed')
+   query(['image','rm','--no-prune','--',tag])
+ if scanner_id in query(['image','ls','--all','--quiet','--no-trunc']).splitlines():
+  query(['image','rm','--no-prune','--',scanner_id])
+ print(json.dumps(dict(Removed=scanner_id,EngineId=engine)))
+ sys.exit(0)
 if p['Mode']=='containers':
  if engine!=p['EngineId']: raise ValueError('Docker Engine changed')
  rows=[];partial=False
@@ -65,7 +105,7 @@ elif p['Mode']=='list':
   if len(parts)==2 and re.fullmatch(r'sha256:[a-f0-9]{64}',parts[0]): sizes[parts[0]]=parts[1]
   elif strict: partial=True
  ids=sorted(sizes)
- shared=[];cache=pathlib.Path('/srv/v8-ci/offline-cache/images')/hashlib.sha256(engine.encode()).hexdigest()
+ shared=[];scanner_id=None;cache=pathlib.Path('/srv/v8-ci/offline-cache/images')/hashlib.sha256(engine.encode()).hexdigest()
  if physical(cache) and cache.is_dir():
   for item in cache.iterdir():
    if not re.fullmatch(r'(?:base|system)-[a-f0-9]{64}\.image',item.name): continue
@@ -79,14 +119,13 @@ elif p['Mode']=='list':
      value=stream.read().strip()
      if value in ids: shared.append(value)
    except (OSError,UnicodeError): partial=partial or strict
- scanner_lock=pathlib.Path('/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock')
- legacy=pathlib.Path('/srv/v8-ci/.scanner-'+hashlib.sha256(b'sonarsource/sonar-scanner-cli:latest').hexdigest()+'.lock')
- if any(physical(lock) and lock.is_file() for lock in [scanner_lock,legacy]):
-  try:
-   scanner=json.loads(query(['image','inspect','--','sonarsource/sonar-scanner-cli:latest']))[0]
-   if scanner['Id'] in ids: shared.append(scanner['Id'])
-  except (ValueError,KeyError,IndexError,subprocess.SubprocessError): partial=partial or strict
- print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=partial,ListedSizes=sizes,Local=local)))
+ try:
+  discovered,exclusive=scanner_identity()
+  if discovered in ids:
+   shared.append(discovered)
+   scanner_id=exclusive
+ except (ValueError,KeyError,IndexError,subprocess.SubprocessError): partial=partial or strict
+ print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=partial,ListedSizes=sizes,Local=local,ScannerId=scanner_id)))
 else:
  if engine!=p['EngineId']: raise ValueError('Docker Engine changed')
  rows=[];partial=False
