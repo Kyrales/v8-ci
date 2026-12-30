@@ -214,6 +214,7 @@ public sealed class UninstallInventoryLiveTests
         var reviewFixture = Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_REVIEW") == "1";
         const string directRun = "/srv/v8-ci/direct/issue47-review/89a3baa5-14a5-43d1-b68b-5dbfa7a9e403";
         const string orphanService = "/etc/systemd/system/v8-ci-direct-clean.service";
+        string? managedRun = null;
         if (reviewFixture)
         {
             var prepared = await ssh.RunAsync("""
@@ -232,8 +233,30 @@ public sealed class UninstallInventoryLiveTests
                 printf '%s\n' 0 > "$run/exit.txt"
                 printf '%s\n' log > "$run/workspace/execution.log"
                 touch "$run/workspace/config.yaml" "$run/policy.yaml" "$run/worker.lock" "$project/.launch.lock"
+                python3 - <<'PY'
+                import hashlib, json, pathlib, re
+                base = pathlib.Path('/srv/v8-ci')
+                runner = re.search(r'^  runner_instance_id: (.+)$', (base/'policy.yaml').read_text(), re.M)[1]
+                project = 'https://example.test/issue47/managed'
+                run_id = 'e4caf8f9-17c4-48b3-a8c0-2508bd5dff09'
+                pipeline = base / hashlib.sha256(project.encode()).hexdigest() / '42'
+                run = pipeline / run_id
+                run.mkdir(parents=True, exist_ok=True)
+                identity = dict(project=project,pipeline_id='42',commit_sha='a'*40,runner_instance_id=runner,
+                    run_id=run_id,ci_context_sha256='b'*64,config_fingerprint='c'*64,plan_sha256='d'*64,
+                    binary=dict(product='v8-ci',version='0.2.3',sha256='e'*64,canonical_path='/usr/local/bin/v8-ci'))
+                (run/'identity.json').write_text(json.dumps(identity))
+                (run/'run.json').write_text(json.dumps(dict(version=1,started_unix_ms=1000,states={},artifacts={},
+                    database_payloads=[],cleanup=dict(removed=[],remaining=[],retained=False,entries=[],
+                        total_bytes=0,total_duration_ms=0),lifecycle=dict(phase='terminal',exit='success',retained=False))))
+                (run/'execution.log').write_text('managed run')
+                (pipeline/'.leases').mkdir(exist_ok=True)
+                (pipeline/'.leases'/(run_id+'.lock')).touch()
+                print(run)
+                PY
                 """, ct);
             Assert.True(prepared.ExitCode == 0, prepared.Error);
+            managedRun = prepared.Output.Trim().Split('\n').Last().Trim();
         }
         if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_REAL_SCANNER") == "1")
         {
@@ -380,6 +403,7 @@ public sealed class UninstallInventoryLiveTests
         {
             Assert.Contains(before.Remove, item => item.Id == directRun);
             Assert.Contains(before.Remove, item => item.Id == orphanService);
+            Assert.Contains(before.Remove, item => item.Id == managedRun);
         }
         if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_DOCKER_RESOURCES") == "1")
         {
