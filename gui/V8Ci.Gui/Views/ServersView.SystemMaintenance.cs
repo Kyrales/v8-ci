@@ -10,7 +10,7 @@ public partial class ServersView
     private Button SystemMaintenanceButton(string title, string description, Func<Task> command)
     {
         var button = Button(title, command);
-        button.SetResourceReference(ForegroundProperty, "ErrorBrush");
+        button.SetResourceReference(ContentTemplateProperty, "ServerMaintenanceButtonLabel");
         button.ToolTip = description;
         ToolTipService.SetShowsToolTipOnKeyboardFocus(button, true);
         return button;

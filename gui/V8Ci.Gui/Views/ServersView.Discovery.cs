@@ -14,7 +14,7 @@ public partial class ServersView
             () => DiscoverInstallationAsync(profile, transport, ct, hasUnsavedPaths));
         discover.ToolTip = "Найти v8-ci на сервере и сравнить пути с настройками профиля";
         ToolTipService.SetShowsToolTipOnKeyboardFocus(discover, true);
-        var actions = new StackPanel();
+        var actions = new StackPanel { Margin = new Thickness(24, 4, 0, 0) };
         actions.Children.Add(Buttons(discover));
         actions.Children.Add(Buttons(
             SystemMaintenanceButton("Обновить пакеты на сервере",

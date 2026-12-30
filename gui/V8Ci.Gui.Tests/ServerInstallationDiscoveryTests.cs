@@ -1,6 +1,8 @@
 using System.IO;
 using System.Reflection;
+using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using V8Ci.Gui.Servers;
 using V8Ci.Gui.Views;
 
@@ -14,24 +16,60 @@ public sealed class ServerInstallationDiscoveryTests
         await Sta.RunAsync(() =>
         {
             var view = new ServersView();
-            var ssh = new DiscoverySsh("{}");
-            typeof(ServersView).GetMethod("AppendServerManagement", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(view, [new ServerProfile(), ssh, CancellationToken.None, (Func<bool>)(() => false)]);
-            var panel = Assert.IsType<StackPanel>(view.FindName("ContentPanel"));
-            var menu = Assert.Single(panel.Children.OfType<Expander>());
-            Assert.Equal("Управление", menu.Header);
-            Assert.False(menu.IsExpanded);
-            var buttons = Assert.IsAssignableFrom<Panel>(menu.Content).Children.OfType<Panel>()
-                .SelectMany(row => row.Children.OfType<Button>()).ToArray();
-            Assert.Equal(4, buttons.Length);
-            var button = buttons[0];
-            Assert.Equal("Обнаружить существующую установку v8-ci", button.Content);
-            Assert.Equal("Обновить пакеты на сервере", buttons[1].Content);
-            Assert.Equal("Перезагрузить сервер", buttons[2].Content);
-            Assert.Equal("Удалить v8-ci с сервера", buttons[3].Content);
-            Assert.Equal(0, ssh.Reads);
+            foreach (var name in new[] { "Colors", "Controls" })
+                view.Resources.MergedDictionaries.Add(new ResourceDictionary
+                {
+                    Source = new Uri($"/v8-ci_gui;component/Theme/{name}.xaml", UriKind.Relative)
+                });
+            var window = new Window { Content = view, Width = 900, Height = 600, ShowInTaskbar = false };
+            window.Show();
+            try
+            {
+                CheckManagement();
+            }
+            finally { window.Close(); }
             return Task.CompletedTask;
+
+            void CheckManagement()
+            {
+                var ssh = new DiscoverySsh("{}");
+                typeof(ServersView).GetMethod("AppendServerManagement", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(view, [new ServerProfile(), ssh, CancellationToken.None, (Func<bool>)(() => false)]);
+                var panel = Assert.IsType<StackPanel>(view.FindName("ContentPanel"));
+                var menu = Assert.Single(panel.Children.OfType<Expander>());
+                Assert.Equal("Управление", menu.Header);
+                Assert.False(menu.IsExpanded);
+                var actions = Assert.IsAssignableFrom<Panel>(menu.Content);
+                Assert.Equal(24, actions.Margin.Left);
+                var buttons = actions.Children.OfType<Panel>()
+                    .SelectMany(row => row.Children.OfType<Button>()).ToArray();
+                Assert.Equal(4, buttons.Length);
+                var button = buttons[0];
+                Assert.Equal("Обнаружить существующую установку v8-ci", button.Content);
+                Assert.Equal("Обновить пакеты на сервере", buttons[1].Content);
+                Assert.Equal("Перезагрузить сервер", buttons[2].Content);
+                Assert.Equal("Удалить v8-ci с сервера", buttons[3].Content);
+                menu.IsExpanded = true;
+                window.UpdateLayout();
+                for (var i = 0; i < buttons.Length; i++)
+                {
+                    var label = Assert.Single(Labels(buttons[i]));
+                    Assert.Equal(buttons[i].Content, label.Text);
+                    var expected = (SolidColorBrush)view.FindResource(i == 0 ? "TextBrush" : "ErrorBrush");
+                    Assert.Equal(expected.Color, Assert.IsType<SolidColorBrush>(label.Foreground).Color);
+                }
+                Assert.Equal(0, ssh.Reads);
+            }
         });
+
+        static IEnumerable<TextBlock> Labels(DependencyObject parent)
+        {
+            if (parent is TextBlock label)
+                yield return label;
+            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+                foreach (var child in Labels(VisualTreeHelper.GetChild(parent, i)))
+                    yield return child;
+        }
     }
 
     [Fact]
