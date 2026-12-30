@@ -14,9 +14,10 @@ public partial class ServersView
         if (Window.GetWindow(this) is not { } owner)
             return Task.CompletedTask;
         var panel = new StackPanel { Margin = new Thickness(20) };
+        const double normalWidth = 680;
         var dialog = new Window
         {
-            Owner = owner, Title = "Удалить v8-ci с сервера", Width = 680, MaxHeight = SystemParameters.WorkArea.Height,
+            Owner = owner, Title = "Удалить v8-ci с сервера", Width = normalWidth, MaxHeight = SystemParameters.WorkArea.Height,
             SizeToContent = SizeToContent.Height, ShowInTaskbar = false, ResizeMode = ResizeMode.NoResize,
             Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
             WindowStartupLocation = WindowStartupLocation.CenterOwner
@@ -29,18 +30,23 @@ public partial class ServersView
         void Header(string title)
         {
             panel.Children.Clear();
-            panel.Children.Add(new TextBlock { Text = title, FontSize = 18, FontWeight = FontWeights.SemiBold });
+            panel.Children.Add(new TextBlock
+            {
+                Text = title, FontSize = 18, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap
+            });
             panel.Children.Add(Text($"{profile.Name} · {profile.Host}"));
         }
 
         void Progress(string message)
         {
+            dialog.Width = normalWidth;
             Header(message);
             panel.Children.Add(new ProgressBar { Height = 6, IsIndeterminate = true, Margin = new Thickness(0, 12, 0, 0) });
         }
 
         void Message(string title, string text)
         {
+            dialog.Width = normalWidth;
             Header(title);
             panel.Children.Add(Text(text));
             var close = new Button { Content = "Закрыть", IsCancel = true, Margin = new Thickness(0, 12, 0, 0) };
@@ -77,12 +83,21 @@ public partial class ServersView
                     || current.StateRoot != profile.StateRoot)
                     throw new IOException("Состояние профиля изменилось. Повторите обследование.");
                 var result = await operation.ExecuteAsync(approved, ct);
+                var sections = new List<string>
+                {
+                    result.Verified ? "Подтверждённое удаление проверено. Docker доступен."
+                        : "Результат удаления не подтверждён."
+                };
+                if (result.Removed.Length > 0)
+                    sections.Add($"Удалено ({result.Removed.Length})\n" + string.Join(Environment.NewLine, result.Removed));
+                if (result.Preserved.Length > 0)
+                    sections.Add($"Осталось ({result.Preserved.Length})\n" + Describe(result.Preserved));
+                else if (result.Verified)
+                    sections.Add("В проверенных ресурсах остатки v8-ci не найдены.");
+                if (result.Issues.Length > 0)
+                    sections.Add(string.Join(Environment.NewLine, result.Issues));
                 Message("Результат удаления",
-                    (result.Verified ? "Подтверждённое удаление проверено. Docker доступен."
-                        : "Результат удаления не подтверждён.")
-                    + "\n\nОтвет сервера об удалении\n" + string.Join(Environment.NewLine, result.Removed)
-                    + "\n\nОставшиеся объекты\n" + Describe(result.Preserved)
-                    + (result.Issues.Length > 0 ? "\n\n" + string.Join(Environment.NewLine, result.Issues) : ""));
+                    string.Join("\n\n", sections));
             }
             catch (Exception error) when (error is IOException or InvalidOperationException or JsonException
                 or OperationCanceledException or TimeoutException or Renci.SshNet.Common.SshException)
