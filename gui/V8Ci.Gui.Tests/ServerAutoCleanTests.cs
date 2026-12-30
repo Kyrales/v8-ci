@@ -282,6 +282,7 @@ with tempfile.TemporaryDirectory() as root:
     }
 
     [Fact]
+    [Trait("Category", "Workstation")]
     public async Task SystemdWorkerCompletesAndWritesReceiptAfterLauncherLosesConnection()
     {
         string? launcher=null;
