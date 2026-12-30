@@ -56,12 +56,24 @@ except (OSError, ValueError, subprocess.SubprocessError):
     issues.append('Не удалось полностью проверить службы v8-ci.')
 
 candidates = []
-for binary, policy in sorted(pairs):
+incomplete = set()
+configured = {(request['BinaryPath'], request.get('PolicyPath')),
+              ('/usr/local/bin/v8-ci', '/srv/v8-ci/policy.yaml')}
+for binary, policy in sorted(pairs | {pair for pair in configured if pair[1]}):
     try:
-        with open_file(binary) as executable, open_file(policy) as document:
+        with open_file(binary) as executable:
             if not os.fstat(executable.fileno()).st_mode & 0o111:
                 raise ValueError('File is not executable')
-            data = document.read(262145)
+            if (binary, policy) not in pairs:
+                data = executable.read(64 * 1024 * 1024 + 1)
+                if len(data) > 64 * 1024 * 1024 or not data.startswith(b'\x7fELF') or b'v8-ci version ' not in data:
+                    continue
+            try:
+                with open_file(policy) as document:
+                    data = document.read(262145)
+            except FileNotFoundError:
+                incomplete.add(binary)
+                continue
             if len(data) > 262144:
                 raise ValueError('Policy limit exceeded')
             candidates.append(dict(BinaryPath=binary, PolicyPath=policy, Policy=data.decode('utf-8')))
@@ -70,4 +82,5 @@ for binary, policy in sorted(pairs):
     except (OSError, ValueError):
         issues.append('Не удалось проверить один из известных путей установки.')
 
-print(json.dumps(dict(Candidates=candidates, Issues=issues)))
+print(json.dumps(dict(Candidates=candidates, Issues=issues,
+                      IncompleteBinaries=sorted(incomplete - {candidate['BinaryPath'] for candidate in candidates}))))

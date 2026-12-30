@@ -1,6 +1,7 @@
 import hashlib
 import base64
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -9,6 +10,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import uuid
 
@@ -504,8 +506,12 @@ def managed_runs(request):
             if state.get('lifecycle', {}).get('phase') == 'terminal':
                 yield path
 
+def directory_identity(fd):
+    info = os.fstat(fd)
+    return [info.st_dev, info.st_ino, info.st_uid, mount_id(fd)]
+
 def run_tree(path, managed=False):
-    folders, files = [], {}
+    folders, files = {}, {}
     with open_tree(path) as tree:
         for folder, directories, entries, fd in tree:
             if not folders:
@@ -519,7 +525,7 @@ def run_tree(path, managed=False):
                     os.close(parent)
             if mount_id(fd) != device or os.fstat(fd).st_uid != owner:
                 raise ValueError('Run contains a mounted or foreign directory')
-            folders.append(folder)
+            folders[folder] = directory_identity(fd)
             for name in directories:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if not stat.S_ISDIR(info.st_mode):
@@ -546,16 +552,100 @@ def run_tree(path, managed=False):
                     ancillary[side] = file_identity(side, scope=parent)
                 except FileNotFoundError:
                     pass
-    return {'Folders': sorted(folders), 'Files': files, 'Ancillary': ancillary, 'Managed': managed}
+    return {'Folders': folders, 'Files': files, 'Ancillary': ancillary, 'Managed': managed}
 
-def run_inventory(request):
+RUN_RECOVERY = '/var/lib/v8-ci-uninstall-runs'
+
+def recovery_dir(create=False):
+    if create:
+        try:
+            os.mkdir(RUN_RECOVERY, 0o700)
+        except FileExistsError:
+            pass
+    try:
+        info = os.lstat(RUN_RECOVERY)
+    except FileNotFoundError:
+        return False
+    if (os.path.realpath(RUN_RECOVERY) != RUN_RECOVERY or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError('Untrusted run recovery directory')
+    return True
+
+def recovery_name(root, engine):
+    return RUN_RECOVERY + '/' + hashlib.sha256((engine + '\0' + root).encode()).hexdigest() + '.json'
+
+def read_recoveries(engine):
+    records = {}
+    if recovery_dir():
+        for name in sorted(os.listdir(RUN_RECOVERY)):
+            if not re.fullmatch(r'[a-f0-9]{64}\.json', name):
+                continue
+            path = RUN_RECOVERY + '/' + name
+            identity = file_identity(path, scope=RUN_RECOVERY)
+            if identity[1][2] != 0 or stat.S_IMODE(identity[1][3]) != 0o600:
+                raise ValueError('Untrusted run recovery record')
+            document = json.loads(read_metadata(path, 64 * 1024 * 1024))
+            root = document['Root']
+            if document['Engine'] != engine or recovery_name(root, engine) != path:
+                raise ValueError('Run recovery belongs to a different Docker Engine')
+            records[root] = document['Snapshot']
+    return records
+
+def save_run_recovery(root, snapshot, engine):
+    recovery_dir(create=True)
+    fd, pending = tempfile.mkstemp(prefix='.pending-', dir=RUN_RECOVERY)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump({'Root': root, 'Engine': engine, 'Snapshot': snapshot}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(pending, recovery_name(root, engine))
+        sync_directory(RUN_RECOVERY)
+    finally:
+        if os.path.lexists(pending):
+            os.unlink(pending)
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def remaining_run(root, snapshot):
+    current = run_tree(root, snapshot['Managed'])
+    for key in ('Folders', 'Files'):
+        if any(snapshot[key].get(path) != identity for path, identity in current[key].items()):
+            raise ValueError('Run contains a new or changed path')
+    ancillary = {}
+    for path, expected in snapshot['Ancillary'].items():
+        try:
+            identity = file_identity(path, scope=os.path.dirname(root))
+        except FileNotFoundError:
+            continue
+        if identity != expected:
+            raise ValueError('Run index or lease changed')
+        ancillary[path] = identity
+    current['Ancillary'] = ancillary
+    return current
+
+def run_inventory(request, recoveries=None):
     direct = {request['StateRoot'].rstrip('/') + '/direct', '/srv/v8-ci/direct'}
     result = {}
-    managed = set(managed_runs(request))
-    for path in managed | {run for root in direct for run in direct_runs(root)}:
+    if recoveries is None:
+        recoveries = read_recoveries(request['EngineId'])
+    if not recoveries:
+        managed = set(managed_runs(request))
+        for path in managed | {run for root in direct for run in direct_runs(root)}:
+            try:
+                result[path] = run_evidence(run_tree(path, path in managed))
+            except ValueError:
+                result[path] = None
+    for path, snapshot in recoveries.items():
         try:
-            result[path] = run_evidence(run_tree(path, path in managed))
-        except ValueError:
+            remaining_run(path, snapshot)
+            result[path] = run_evidence(snapshot)
+        except (OSError, ValueError):
             result[path] = None
     return result
 
@@ -563,26 +653,42 @@ def run_evidence(snapshot):
     digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return {'Digest': digest, 'Managed': snapshot['Managed'], 'Ancillary': sorted(snapshot['Ancillary'])}
 
-def remove_runs(runs, engine):
+def remove_runs(runs, engine, recoveries=None):
+    recoveries = recoveries or {}
     for root, snapshot in runs.items():
-        if run_tree(root, snapshot['Managed']) != snapshot:
+        if root in recoveries:
+            current = remaining_run(root, snapshot)
+        elif run_tree(root, snapshot['Managed']) != snapshot:
             raise ValueError('Run changed')
+        else:
+            current = snapshot
         assert_not_mounted([root, *snapshot['Ancillary']], engine)
+        if root not in recoveries:
+            save_run_recovery(root, snapshot, engine)
         proof = {'submission.json', 'exit.txt', 'identity.json', 'ci-context.json', 'run.json'}
-        for path, identity in sorted(snapshot['Files'].items(), key=lambda item: (
+        for path, identity in sorted(current['Files'].items(), key=lambda item: (
                 os.path.dirname(item[0]) == root and os.path.basename(item[0]) in proof, item[0])):
             if not remove_file(path, identity, scope=root):
                 raise ValueError('Run changed')
-        remove_empty_folders(dict.fromkeys(snapshot['Folders'], root), docker_sources(engine))
+        remove_empty_folders(dict.fromkeys(current['Folders'], root), docker_sources(engine), current['Folders'])
         if os.path.lexists(root):
             raise ValueError('Run directory remains')
-        for path, identity in snapshot['Ancillary'].items():
+        for path, identity in current['Ancillary'].items():
             if not remove_file(path, identity, scope=os.path.dirname(root)):
                 raise ValueError('Run index or lease changed')
         if not snapshot['Managed']:
             parent = os.path.dirname(root)
             remove_empty_folders({parent: parent}, docker_sources(engine))
+        os.unlink(recovery_name(root, engine))
+        sync_directory(RUN_RECOVERY)
         yield root
+    try:
+        os.rmdir(RUN_RECOVERY)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        if error.errno != errno.ENOTEMPTY:
+            raise
 
 DISTRIBUTION_GATES = {
     '/srv/v8-ci/locks/inputs.lock': '/srv/v8-ci/.input-store.lock',
@@ -1043,11 +1149,24 @@ def local_docker(*args):
     env.pop('DOCKER_CONTEXT', None)
     return subprocess.check_output(docker + list(args), env=env, text=True, timeout=15).strip()
 
-def docker_sources(engine, removing=()):
+def docker_sources(engine, removing=(), include_containers=True):
     query = local_docker
     if query('info', '--format', '{{.ID}}') != engine:
         raise ValueError('Docker Engine changed')
     mounted = set()
+    for name in query('volume', 'ls', '--quiet').splitlines():
+        volume, = json.loads(query('volume', 'inspect', '--', name))
+        if volume['Name'] != name:
+            raise ValueError('Docker volume changed')
+        options = volume.get('Options') or {}
+        flags = set(options.get('o', '').split(','))
+        if volume['Driver'] == 'local' and flags.intersection(('bind', 'rbind')):
+            device = options.get('device', '')
+            if not os.path.isabs(device):
+                raise ValueError('Unconfirmed bind volume backing path')
+            mounted.add(os.path.realpath(device).rstrip('/') + '/')
+    if not include_containers:
+        return mounted
     for container in query('container', 'ls', '--all', '--quiet', '--no-trunc').splitlines():
         if not re.fullmatch(r'[a-f0-9]{64}', container):
             raise ValueError('Invalid Docker container identity')
@@ -1133,7 +1252,7 @@ def storage_gate():
     fd = os.open('/srv', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -1246,12 +1365,17 @@ def apply(request, root):
             services = {entry['Service'] for entry, _ in planned}
             orphaned = request.get('Orphaned', {})
             runs = {}
+            recoveries = read_recoveries(engine)
             for path, evidence in request.get('Runs', {}).items():
-                snapshot = run_tree(path, evidence['Managed'])
+                if path in recoveries:
+                    snapshot = recoveries[path]
+                    current_run = remaining_run(path, snapshot)
+                else:
+                    snapshot = current_run = run_tree(path, evidence['Managed'])
                 if run_evidence(snapshot) != evidence:
                     raise ValueError('Run changed')
                 runs[path] = snapshot
-                legacy_gates = ([name for name in snapshot['Ancillary'] if name.endswith('.lock')]
+                legacy_gates = ([name for name in current_run['Ancillary'] if name.endswith('.lock')]
                                 if snapshot['Managed'] else
                                 [os.path.dirname(path) + '/.launch.lock', path + '/worker.lock'])
                 for lock_path in legacy_gates:
@@ -1297,7 +1421,8 @@ def apply(request, root):
                 docker_operation(request['ImageScript'], entry, engine, gate, True, scanner_gate)
             for entry, _ in planned:
                 systemctl('disable', '--now', entry['Unit'])
-            removed.extend(remove_runs(runs, engine))
+            if runs:
+                removed.extend(remove_runs(runs, engine, recoveries))
             for entry in request['Images']:
                 removed.append(docker_operation(request['ImageScript'], entry, engine, gate, False, scanner_gate))
             receipts = [path for path in expected if path.startswith('/srv/v8-ci/offline-cache/') and path.endswith('.image')]
@@ -1361,7 +1486,7 @@ def prune_empty_folders(files, engine):
     mounted = docker_sources(engine)
     remove_empty_folders(folders, mounted)
 
-def remove_empty_folders(folders, mounted):
+def remove_empty_folders(folders, mounted, identities=None):
     for folder, scope in sorted(folders.items(), key=lambda item: -item[0].count('/')):
         if overlaps(folder, mounted):
             continue
@@ -1370,8 +1495,10 @@ def remove_empty_folders(folders, mounted):
             try:
                 child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
                 try:
+                    if identities is not None and directory_identity(child) != identities[folder]:
+                        continue
                     if mount_id(child) == mount_id(parent):
-                        if readable_operation_name(folder.removeprefix('/srv/v8-ci/ci-image-builds/')):
+                        if identities is None and readable_operation_name(folder.removeprefix('/srv/v8-ci/ci-image-builds/')):
                             try:
                                 os.rmdir('launch', dir_fd=child)
                             except (FileNotFoundError, NotADirectoryError):
@@ -1418,6 +1545,11 @@ if globals().get('__name__') == '__main__':
     if request['Mode'] != 'apply' and (issue := maintenance_issue()):
         print(json.dumps({'Files': {}, 'Removed': [], 'Issue': issue}, ensure_ascii=False))
         sys.exit(0)
+    if request['Mode'] != 'apply' and (recoveries := read_recoveries(request['EngineId'])):
+        result = {'Files': {}, 'Removed': [], 'Runs': run_inventory(request, recoveries), 'Recovery': True,
+                  'ProtectedPaths': sorted(docker_sources(request['EngineId'], include_containers=False))}
+        print(json.dumps(result, ensure_ascii=False))
+        sys.exit(0)
     services = set(request.get('Services', []))
     orphans = {}
     if request['Mode'] != 'apply' and request.get('InspectInstallation'):
@@ -1426,10 +1558,14 @@ if globals().get('__name__') == '__main__':
     result = apply(request, software_root) if request['Mode'] == 'apply' else {
         'Files': managed_inputs(software_root, request['EngineId'], request['Images'], request.get('Bases', [])), 'Removed': [],
         'Orphaned': orphans,
+        'ProtectedPaths': sorted(docker_sources(request['EngineId'], include_containers=False)),
         'Runs': run_inventory(request),
         'Installation': installation_inventory(request['BinaryPath'], request['PolicyPath'],
                                               request.get('BootstrapPolicyHash'), services)
         if request.get('InspectInstallation') else {}}
+    if (request['Mode'] != 'apply' and request['PolicyPath'] not in result['Installation']
+            and os.path.lexists(request['PolicyPath'])):
+        result['PreservedPolicy'] = request['PolicyPath']
     if request['Mode'] != 'apply' and request.get('StandardPaths') and (
             result['Installation'] or not os.path.lexists('/usr/local/bin/v8-ci')):
         result['Files'].update(installer_residue())

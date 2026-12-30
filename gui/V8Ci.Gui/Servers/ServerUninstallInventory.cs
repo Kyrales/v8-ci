@@ -8,13 +8,28 @@ namespace V8Ci.Gui.Servers;
 
 internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh ssh)
 {
+    internal const string RootPython = """
+        run_as_root() {
+            if [ "$(id -u)" = 0 ]; then exec "$@"; fi
+            command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1 || exit 77
+            shift
+            exec sudo -n -- /usr/bin/env DOCKER_HOST="${DOCKER_HOST-}" DOCKER_CONTEXT="${DOCKER_CONTEXT-}" \
+                DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}" /usr/bin/python3 "$@"
+        }
+        run_as_root python3
+        """;
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
     private const string StorageRoot = "/srv/v8-ci";
 
     internal async Task<Inventory> ReadAsync(CancellationToken ct)
     {
-        var storage = await ReadStorageAsync(ct).ConfigureAwait(false);
+        Inventory storage;
+        try { storage = await ReadStorageAsync(ct).ConfigureAwait(false); }
+        catch (UninstallPrivilegesException error)
+        {
+            return new(profile.HostKeyFingerprint, "", false, [], [], [error.Message]);
+        }
         var script = DockerRecipeTemplate.Render("project-files-images.py", new Dictionary<string, string>(), false);
         try
         {
@@ -106,7 +121,8 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
             if (ServerProjectFilesTimers.DurableLockRoot(policyText, strict: true) is { } locks)
                 AddPath(locks);
         }
-        catch (Exception error) when (error is IOException or InvalidDataException or TimeoutException or JsonException or ArgumentException)
+        catch (Exception error) when (error is not UninstallPrivilegesException &&
+            error is IOException or InvalidDataException or TimeoutException or JsonException or ArgumentException)
         {
             errors.Add("Не удалось проверить политику v8-ci.");
         }
@@ -160,12 +176,18 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
     private async Task<T> ProbeAsync<T>(object payload, string script, CancellationToken ct)
     {
         var argument = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(payload));
-        var result = await ssh.RunAsync("python3 - " + ServerSsh.Quote(argument), ct, script, Timeout).WaitAsync(ct);
+        var result = await ssh.RunAsync((RootPython + " - " + ServerSsh.Quote(argument)).ReplaceLineEndings("\n"),
+            ct, script, Timeout).WaitAsync(ct);
+        if (result.ExitCode == 77)
+            throw new UninstallPrivilegesException();
         if (result.ExitCode != 0)
             throw new IOException("Сервер не подтвердил успешное обследование.");
         return JsonSerializer.Deserialize<T>(result.Output, Json)
             ?? throw new InvalidDataException("Отсутствует результат обследования сервера.");
     }
+
+    private sealed class UninstallPrivilegesException() :
+        IOException("Для обследования и удаления v8-ci нужны root или sudo без запроса пароля.");
 
     private sealed record TimerReport(Timer[]? Timers, string[]? Errors);
     private sealed record Timer(string Unit, string Service, string? ScriptPath, string? Evidence,

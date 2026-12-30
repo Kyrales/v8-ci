@@ -18,6 +18,11 @@ api={}
 exec(source, api)
 with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as location:
  root=pathlib.Path(location)
+ api['RUN_RECOVERY']=str(root/'recovery')
+ with api['storage_gate']() as fd:
+  assert os.fstat(fd).st_ino==os.stat('/srv').st_ino
+  assert subprocess.check_output([sys.executable,'-c','import os,sys; print(os.fstat(int(sys.argv[1])).st_ino)',
+      str(fd)],pass_fds=(fd,),text=True).strip()==str(os.stat('/srv').st_ino)
  assert list(api['walk_tree'](str(root/'absent')))==[]
  gate=root/'layout.lock'
  gate.touch()
@@ -66,7 +71,22 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as location:
  assert list(api['direct_runs'](str(direct)))==[str(run)]
  snapshot=api['run_tree'](str(run))
  (run/'unexpected').write_text('new')
- api['docker_sources']=lambda engine, removing=(): set()
+ def docker_query(*args):
+  if args[0]=='info': return 'engine'
+  if args[:2]==('volume','ls'): return 'external'
+  if args[:2]==('volume','inspect'):
+   return json.dumps([dict(Name='external',Driver='local',Options=dict(o='bind',device=str(run)))])
+  if args[:2]==('container','ls'): return ''
+  raise AssertionError(args)
+ api['local_docker']=docker_query
+ assert api['docker_sources']('engine')=={str(run)+'/'}
+ try:
+  api['assert_not_mounted']([str(run)],'engine')
+ except ValueError:
+  pass
+ else:
+  raise AssertionError('detached bind volume data could be deleted')
+ api['docker_sources']=lambda engine, removing=(), include_containers=True: set()
  try:
   list(api['remove_runs']({str(run):snapshot},'engine'))
  except ValueError:
@@ -74,7 +94,24 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as location:
  else:
   raise AssertionError('changed run accepted')
  (run/'unexpected').unlink()
- assert list(api['remove_runs']({str(run):snapshot},'engine'))==[str(run)]
+ original_prune=api['remove_empty_folders']
+ def interrupt_prune(*args):
+  (run/'late').write_text('external')
+ api['remove_empty_folders']=interrupt_prune
+ try:
+  list(api['remove_runs']({str(run):snapshot},'engine'))
+ except ValueError:
+  assert not (run/'submission.json').exists()
+ else:
+  raise AssertionError('unexpected successful cleanup')
+ finally:
+  api['remove_empty_folders']=original_prune
+ saved=api['read_recoveries']('engine')
+ assert saved=={str(run):snapshot}
+ assert api['run_inventory'](dict(StateRoot=str(root),EngineId='engine'))=={str(run):None}
+ assert (run/'late').read_text()=='external'
+ (run/'late').unlink()
+ assert list(api['remove_runs']({str(run):snapshot},'engine',saved))==[str(run)]
  assert not run.exists()
  pipeline=root/'managed-ci'/('b'*64)/'42'
  run=pipeline/str(uuid.uuid4()); run.mkdir(parents=True)
@@ -99,7 +136,18 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as location:
  snapshot=api['run_tree'](str(run),True)
  assert set(snapshot['Ancillary'])=={str(index),str(lease)}
  assert api['run_evidence'](snapshot)['Managed']
- assert list(api['remove_runs']({str(run):snapshot},'engine'))==[str(run)]
+ original_remove=api['remove_file']
+ api['remove_file']=lambda path,*args,**kwargs: path!=str(index) and original_remove(path,*args,**kwargs)
+ try:
+  list(api['remove_runs']({str(run):snapshot},'engine'))
+ except ValueError:
+  assert not run.exists() and index.exists()
+ else:
+  raise AssertionError('unexpected successful cleanup')
+ finally:
+  api['remove_file']=original_remove
+ saved=api['read_recoveries']('engine')
+ assert list(api['remove_runs']({str(run):snapshot},'engine',saved))==[str(run)]
  assert not (run.exists() or index.exists() or lease.exists())
  alias=root/'legacy.lock'
  os.link(gate,alias)

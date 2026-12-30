@@ -44,6 +44,7 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             }, ct);
             if (report.Issue is { } issue)
                 return Build(inventory with { Errors = [.. inventory.Errors, issue] });
+            var protectedPaths = report.ProtectedPaths ?? [];
             var resources = DescribeFiles(report.Files, DistributionEvidencePrefix)
                 .Concat(DescribeFiles(report.Installation ?? [], InstallationEvidencePrefix)
                     .Select(item => item with { KeepReason = report.InstallationKeepReason }))
@@ -52,30 +53,45 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
                     Dependencies = report.Orphaned!.Keys.Where(path => path != item.Id).ToArray()
                 }))
                 .Concat((report.Runs ?? []).Select(pair => pair.Value.ValueKind == JsonValueKind.Null
-                    ? new Resource("path", pair.Key, "", [], "Содержимое каталога запуска не удалось подтвердить.")
+                    ? new Resource("path", pair.Key, "", [], "В каталоге запуска есть новые или изменённые данные.")
                     : new Resource("path", pair.Key, RunEvidencePrefix + pair.Value.GetRawText(), [],
                         pair.Value.GetProperty("Ancillary").EnumerateArray().Any(file => inventory.Containers.Any(container =>
                             container.BindSources.Any(source => file.GetString() is { } path &&
-                                ServerUninstallDocker.Overlap(source, path))))
-                            ? "Служебные файлы запуска используются контейнером." : null)));
+                                ServerUninstallDocker.Overlap(source, path)))
+                            || protectedPaths.Any(source => file.GetString() is { } path &&
+                                ServerUninstallDocker.Overlap(source, path)))
+                            ? "Служебные файлы запуска используются Docker." : null)));
+            if (report.PreservedPolicy is { } policy)
+                resources = resources.Append(new Resource("path", policy, "", [],
+                    "Принадлежность файла политики установке v8-ci не подтверждена."));
             var items = inventory.Items.Where(item => item.Kind != "container" &&
                     (item.Kind != "path" || report.Runs?.ContainsKey(item.Id) != true))
                 .Select(item => item.Kind == "timer" && item.KeepReason is null
-                    && inventory.Containers.Any(container => container.BindSources.Any(source =>
-                        item.Dependencies.Append(item.Id).Any(path =>
+                    && protectedPaths.Concat(inventory.Containers.SelectMany(container => container.BindSources))
+                        .Any(source => item.Dependencies.Append(item.Id).Any(path =>
                             ServerUninstallDocker.Overlap(source,
-                                path.StartsWith('/') ? path : "/etc/systemd/system/" + path))))
-                    ? item with { KeepReason = "Файлы задания используются контейнером." } : item)
+                                path.StartsWith('/') ? path : "/etc/systemd/system/" + path)))
+                    ? item with { KeepReason = "Файлы задания используются Docker." } : item)
                 .ToArray();
+            if (report.Recovery)
+                items = items.Select(item => item with
+                {
+                    KeepReason = item.KeepReason ?? "Сначала завершите ранее начатое удаление запуска."
+                }).ToArray();
             if (items.Any(item => item.Kind == "timer" && item.KeepReason is not null))
                 resources = resources.Where(item => !item.Evidence.StartsWith(InstallationEvidencePrefix, StringComparison.Ordinal));
             resources = resources.Select(item => item.Id.EndsWith("/.v8-ci-owner", StringComparison.Ordinal)
                 && inventory.Containers.Any(container => container.BindSources.Any(source =>
                     ServerUninstallDocker.Overlap(source, item.Id[..item.Id.LastIndexOf('/')])))
                     ? item with { KeepReason = "Каталог используется контейнером." } : item);
+            resources = resources.Select(item => protectedPaths.Any(source =>
+                    ServerUninstallDocker.Overlap(source, item.Id))
+                ? item with { KeepReason = "Путь используется контейнером или томом Docker." } : item);
             var combined = inventory with
             {
-                Items = ServerUninstallDocker.Merge([.. items, .. resources], inventory.Containers, inventory.Volumes)
+                Items = ServerUninstallDocker.Merge([.. items, .. resources],
+                    report.Recovery ? inventory.Containers.Select(container => container with { Evidence = null })
+                        : inventory.Containers, inventory.Volumes)
             };
             var plan = Build(combined);
             if (plan.Keep.Any(item => item.Kind == "path" &&
@@ -223,7 +239,11 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
         var after = await PreviewAsync(ct);
         var verified = ServerUninstallVerification.Verify(approved, after.Source);
         string[] issues = report.Issue is { } issue ? [issue, .. after.Blockers] : after.Blockers;
-        return new(report.Removed, after.Keep.Concat(verified.Remaining)
+        var newCandidates = after.Remove.Select(item => item with
+        {
+            KeepReason = "Объект остался после операции. Проверьте новый список перед удалением."
+        });
+        return new(report.Removed, after.Keep.Concat(newCandidates).Concat(verified.Remaining)
             .DistinctBy(item => (item.Kind, item.Id)).ToArray(), verified.Complete && issues.Length == 0
                 && report.Removed.Length == approved.Remove.Length, issues);
     }
@@ -233,7 +253,8 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
         var script = DockerRecipeTemplate.Render("uninstall-files.py", new Dictionary<string, string>(), false);
         const string launcher = "import json, sys; request = json.loads(sys.stdin.buffer.readline()); exec(sys.stdin.buffer.read())";
         var input = JsonSerializer.Serialize(payload) + "\n" + script;
-        var result = await ssh.RunAsync("python3 -c " + ServerSsh.Quote(launcher), ct, input, TimeSpan.FromMinutes(10));
+        var command = (ServerUninstallInventory.RootPython + " -c " + ServerSsh.Quote(launcher)).ReplaceLineEndings("\n");
+        var result = await ssh.RunAsync(command, ct, input, TimeSpan.FromMinutes(10));
         if (result.ExitCode != 0)
             throw new IOException("Сервер не подтвердил состояние файлов и заданий.");
         var report = JsonSerializer.Deserialize<FileReport>(result.Output);
@@ -244,5 +265,6 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
 
     private sealed record FileReport(Dictionary<string, JsonElement> Files, string[] Removed, string? Issue,
         Dictionary<string, JsonElement>? Installation, Dictionary<string, JsonElement>? Orphaned,
-        Dictionary<string, JsonElement>? Runs, string? InstallationKeepReason);
+        Dictionary<string, JsonElement>? Runs, string? InstallationKeepReason,
+        string[]? ProtectedPaths, string? PreservedPolicy, bool Recovery);
 }

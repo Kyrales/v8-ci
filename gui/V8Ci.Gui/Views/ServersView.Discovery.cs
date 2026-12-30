@@ -120,12 +120,19 @@ public partial class ServersView
                 }
                 if (found.Alternatives.Length == 0)
                 {
+                    if (found.Current is null && found.Notices.Length > 0)
+                    {
+                        Result(string.Join(Environment.NewLine, found.Notices));
+                        return;
+                    }
                     Result(found.Current is null ? "Установка v8-ci не найдена в известных путях и службах."
                         : "Установка v8-ci уже настроена.");
                     return;
                 }
                 panel.Children.Clear();
                 panel.Children.Add(Text(found.Current is null ? "Найдена установка v8-ci." : "Найдена ещё одна установка v8-ci."));
+                foreach (var notice in found.Notices)
+                    panel.Children.Add(Text(notice));
                 var choices = new ComboBox
                 {
                     ItemsSource = found.Alternatives, DisplayMemberPath = "BinaryPath",

@@ -7,10 +7,13 @@ namespace V8Ci.Gui.Servers;
 internal static class ServerInstallationDiscovery
 {
     internal sealed record InstallationPaths(string BinaryPath, string StateRoot, string PolicyPath);
-    internal sealed record DiscoveryResult(InstallationPaths? Current, InstallationPaths[] Alternatives, string[] Issues);
+    internal sealed record DiscoveryResult(InstallationPaths? Current, InstallationPaths[] Alternatives, string[] Issues)
+    {
+        internal string[] Notices { get; init; } = [];
+    }
 
     private sealed record Candidate(string BinaryPath, string PolicyPath, string? Policy);
-    private sealed record Report(Candidate[]? Candidates, string[]? Issues);
+    private sealed record Report(Candidate[]? Candidates, string[]? Issues, string[]? IncompleteBinaries);
 
     internal static async Task<DiscoveryResult> DiscoverAsync(ServerProfile profile, IServerSsh ssh, CancellationToken ct)
     {
@@ -51,7 +54,11 @@ internal static class ServerInstallationDiscovery
             return new(found.Contains(current) ? current : null, found.Where(item => item != current)
                 .OrderBy(item => item.BinaryPath, StringComparer.Ordinal)
                 .ThenBy(item => item.PolicyPath, StringComparer.Ordinal).ToArray(),
-                issues.Distinct(StringComparer.Ordinal).ToArray());
+                issues.Distinct(StringComparer.Ordinal).ToArray())
+            {
+                Notices = (report.IncompleteBinaries ?? []).Select(path =>
+                    $"Найден бинарник v8-ci {CheckPath(path)}, но файл политики отсутствует.").ToArray()
+            };
         }
         catch (Exception error) when (error is IOException or TimeoutException or JsonException or ArgumentException)
         {
