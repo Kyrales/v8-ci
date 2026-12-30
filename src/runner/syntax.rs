@@ -155,11 +155,8 @@ fn parse(bytes: &[u8]) -> Result<(Envelope<CheckData>, SyntaxReport), Unsupporte
         let finding = SyntaxIssue {
             object: object.clone(),
             message: issue.message.clone(),
-            display_group: (grouped
-                && issue.kind == "module"
-                && issue.line.is_some()
-                && issue.column.is_some())
-            .then(|| full_text.clone()),
+            display_group: (grouped && issue.kind == "module" && issue.line.is_some())
+                .then(|| full_text.clone()),
             full_text,
             severity: issue.severity,
             context: None,
@@ -272,12 +269,11 @@ fn reconcile_log(
     let mut consumed = vec![false; lines.len()];
     let mut entries: HashMap<_, VecDeque<_>> = HashMap::new();
     let mut index = 0;
-    while index < lines.len() {
+    while report.occurrences.is_some() && index < lines.len() {
         let start = index;
         index += 1;
         let module = lines[start].trim_start().starts_with('{') && lines[start].contains("}:");
-        let context = if report.occurrences.is_some()
-            && module
+        let context = if module
             && let Some(line) = lines.get(index).map(|line| line.trim())
             && is_module_context(line)
         {
@@ -289,7 +285,7 @@ fn reconcile_log(
         while index < lines.len()
             && lines[index].starts_with(char::is_whitespace)
             && !lines[index].trim().is_empty()
-            && (report.occurrences.is_none() || !lines[index].trim_start().starts_with('{'))
+            && !lines[index].trim_start().starts_with('{')
         {
             index += 1;
         }
@@ -298,8 +294,12 @@ fn reconcile_log(
             Some(set) => set.redact(&header),
             None => header,
         };
+        let context_key = context.map(|text| match redactions {
+            Some(set) => set.redact(text),
+            None => text.to_owned(),
+        });
         entries
-            .entry(header)
+            .entry((header, context_key))
             .or_default()
             .push_back((start, index, context));
     }
@@ -309,9 +309,6 @@ fn reconcile_log(
         if redactions.is_some() {
             expected = expected.replace("***", "[REDACTED]");
         }
-        let candidates = entries
-            .get_mut(&expected)
-            .ok_or_else(|| invalid("platform log does not contain a structured diagnostic"))?;
         let grouped = report
             .occurrences
             .as_ref()
@@ -336,39 +333,39 @@ fn reconcile_log(
         };
         if let Some(group) = grouped {
             for occurrence in group {
+                let context_key = occurrence.context.as_ref().map(|text| {
+                    if redactions.is_some() {
+                        text.replace("***", "[REDACTED]")
+                    } else {
+                        text.clone()
+                    }
+                });
+                let candidates = entries
+                    .get_mut(&(expected.clone(), context_key))
+                    .ok_or_else(|| {
+                        invalid("platform log does not contain the expected diagnostic context")
+                    })?;
                 for _ in 0..occurrence.count {
-                    let position = candidates
-                        .iter()
-                        .position(|(_, _, context)| {
-                            if let Some(set) = redactions {
-                                occurrence
-                                    .context
-                                    .as_ref()
-                                    .map(|text| text.replace("***", "[REDACTED]"))
-                                    == context.map(|text| set.redact(text))
-                            } else {
-                                occurrence.context.as_deref() == *context
-                            }
-                        })
-                        .ok_or_else(|| {
-                            invalid("platform log does not contain the expected diagnostic context")
-                        })?;
-                    let (start, end, context) = candidates.remove(position).ok_or_else(|| {
-                        invalid("platform log does not contain a structured diagnostic")
+                    let (start, end, context) = candidates.pop_front().ok_or_else(|| {
+                        invalid("platform log does not contain the expected diagnostic context")
                     })?;
                     append(start, end, context)?;
                 }
             }
         } else {
-            while candidates
-                .front()
-                .is_some_and(|(start, _, _)| *start < offset)
-            {
-                candidates.pop_front();
-            }
-            let (start, end, _) = candidates
-                .pop_front()
+            let start = lines
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .find_map(|(index, line)| (normalize(line) == expected).then_some(index))
                 .ok_or_else(|| invalid("platform log does not contain a structured diagnostic"))?;
+            let mut end = start + 1;
+            while end < lines.len()
+                && lines[end].starts_with(char::is_whitespace)
+                && !lines[end].trim().is_empty()
+            {
+                end += 1;
+            }
             append(start, end, None)?;
             offset = end;
         }
