@@ -5,7 +5,7 @@ namespace V8Ci.Gui.Tests;
 
 internal static class Sta
 {
-    public static async Task RunAsync(Func<Task> action)
+    public static async Task RunAsync(Func<Task> action, TimeSpan? timeout = null)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
@@ -22,7 +22,7 @@ internal static class Sta
         }) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        await completion.Task.WaitAsync(TimeSpan.FromSeconds(45));
+        await completion.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(45));
     }
 
     public static void Run(Action action)

@@ -1,4 +1,4 @@
-import base64,hashlib,json,os,pathlib,re,stat,subprocess,sys
+import base64,contextlib,fcntl,hashlib,json,os,pathlib,re,socket,stat,struct,subprocess,sys
 p=json.loads(base64.b64decode(sys.argv[1]))
 docker=['docker']+(['--config',p['Config']] if p.get('Config') else [])
 def query(args):
@@ -11,15 +11,350 @@ def physical(path):
   current=current/part
   if current.is_symlink(): return False
  return True
+local=False
+if p.get('RequireLocal'):
+ def reject(reason):
+  print(json.dumps(dict(Local=False,EngineId='',Errors=[reason])))
+  sys.exit(0)
+ try:
+  endpoint=os.environ.get('DOCKER_HOST')
+  if os.environ.get('DOCKER_CONTEXT') or not endpoint:
+   context=query(['context','show'])
+   endpoint=query(['context','inspect','--format','{{.Endpoints.docker.Host}}','--',context])
+  if not endpoint.startswith('unix:///'):
+   reject('Docker настроен на удалённый движок.')
+  path=endpoint.removeprefix('unix://')
+  if os.path.realpath(path) not in ('/run/docker.sock','/var/run/docker.sock'):
+   reject('Локальный сокет Docker не подтверждён.')
+  with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as peer:
+   peer.settimeout(3)
+   peer.connect(path)
+   pid,uid,gid=struct.unpack('3i',peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
+   command=os.readlink('/proc/'+str(pid)+'/exe')
+   if uid!=0 or os.path.basename(command) not in ('dockerd','systemd'):
+    reject('Локальный процесс Docker не подтверждён.')
+  os.environ.pop('DOCKER_CONTEXT',None)
+  docker+=['--host',endpoint]
+  local=True
+ except (OSError,ValueError,subprocess.SubprocessError):
+  reject('Не удалось проверить локальное подключение к Docker.')
 engine=query(['info','--format','{{.ID}}'])
 if not engine: raise ValueError('Unknown Docker Engine')
-if p['Mode']=='list':
- sizes={}
+scanner_reference='sonarsource/sonar-scanner-cli:latest'
+scanner_lock=pathlib.Path('/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock')
+old_lock=pathlib.Path('/srv/v8-ci/.scanner-'+hashlib.sha256(scanner_reference.encode()).hexdigest()+'.lock')
+def scanner_identity():
+ if not p.get('RequireLocal') and not any(physical(lock) and lock.is_file() for lock in [scanner_lock,old_lock]):
+  return None,None,None
+ reference=scanner_reference
+ if not query(['image','ls','--quiet','--filter','reference='+reference]):
+  candidates=[line for line in query(['image','ls','--digests','--format','{{.Repository}}@{{.Digest}}']).splitlines()
+              if re.fullmatch(r'sonarsource/sonar-scanner-cli@sha256:[a-f0-9]{64}',line)]
+  if len(set(candidates))!=1: return None,None,None
+  reference=candidates[0]
+ scanner=json.loads(query(['image','inspect','--',reference]))[0]
+ tags=set(scanner.get('RepoTags') or [])
+ known=reference in tags and all(
+  tag==scanner_reference or re.fullmatch(r'local/v8-ci-scanner-import:[a-f0-9]{64}',tag)
+  or re.fullmatch(r'sonarsource/sonar-scanner-cli@sha256:[a-f0-9]{64}',tag) for tag in tags)
+ eligible=p.get('RequireLocal') and known
+ return scanner['Id'],scanner['Id'] if eligible else None,sorted(tags) if eligible else None
+
+def scanner_aliases(image):
+ row=json.loads(query(['image','inspect','--',image]))[0]
+ if row['Id']!=image: raise ValueError('Scanner image changed')
+ tags=sorted(row.get('RepoTags') or [])
+ reference=lambda tag: tag==scanner_reference or re.fullmatch(r'sonarsource/sonar-scanner-cli@sha256:[a-f0-9]{64}',tag)
+ if any(reference(tag) for tag in tags) and all(reference(tag) or re.fullmatch(r'local/v8-ci-scanner-import:[a-f0-9]{64}',tag) for tag in tags):
+  return tags
+ return None
+
+def maintenance_gate():
+ inherited=p.get('Gate')
+ if inherited is not None:
+  metadata=os.fstat(inherited)
+  try:
+   current=os.stat('/run/v8-ci-maintenance.lock',follow_symlinks=False)
+  except FileNotFoundError:
+   if os.path.lexists('/usr/local/bin/v8-ci'): raise ValueError('Installed v8-ci has no maintenance gate')
+   current=os.stat('/srv',follow_symlinks=False)
+  if (metadata.st_dev,metadata.st_ino)!=(current.st_dev,current.st_ino):
+   raise ValueError('Maintenance gate changed')
+  if query(['info','--format','{{.ID}}'])!=engine: raise ValueError('Docker Engine changed')
+  return inherited
+ fd=os.open('/run/v8-ci-maintenance.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+ metadata=os.fstat(fd)
+ if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid!=0 or metadata.st_nlink!=1 or stat.S_IMODE(metadata.st_mode)!=0o644:
+  raise ValueError('Unconfirmed maintenance gate')
+ fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ if query(['info','--format','{{.ID}}'])!=engine: raise ValueError('Docker Engine changed')
+ return fd
+
+def operation_record(image, operation, repository):
+ root=pathlib.Path('/srv/v8-ci/ci-image-builds')
+ if not physical(root) or not root.is_dir(): return False
+ def read(path,limit):
+  if not physical(path): return None
+  with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'r',encoding='utf-8') as stream:
+   info=os.fstat(stream.fileno())
+   if not stat.S_ISREG(info.st_mode) or info.st_size>limit: return None
+   return stream.read(limit+1)
+ for folder, directories, entries in os.walk(root,followlinks=False):
+  if pathlib.Path(folder).relative_to(root).parts and len(pathlib.Path(folder).relative_to(root).parts)>=3:
+   directories.clear()
+  if not {'operation.json','status','reference'}.issubset(entries): continue
+  try:
+   path=pathlib.Path(folder)
+   receipt=json.loads(read(path/'operation.json',65536) or '{}')
+   if receipt.get('Version')!=1 or receipt.get('Id')!=operation: continue
+   status=(read(path/'status',2048) or '').strip().split('\t')
+   reference=(read(path/'reference',2048) or '').strip()
+   if len(status)>=3 and status[0]=='succeeded' and status[2]==image and reference.rsplit(':',1)[0]==repository:
+    return True
+  except (FileNotFoundError,ValueError,TypeError):
+   continue
+ return False
+
+def managed_image(image):
+ row=json.loads(query(['image','inspect','--',image]))[0]
+ if row['Id']!=image: raise ValueError('Image changed')
+ tags=sorted(row.get('RepoTags') or [])
+ if not tags: return None
+ labels=(row.get('Config') or {}).get('Labels') or {}
+ project=labels.get('v8-ci.project','')
+ operation=labels.get('v8-ci.build-operation','')
+ version=labels.get('onec.version','')
+ repositories={tag.rsplit(':',1)[0] for tag in tags}
+ if (re.fullmatch(r'[a-f0-9]{64}',project) and re.fullmatch(r'[a-f0-9]{32}',operation)
+     and re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}',version)
+     and len(repositories)==1
+     and all(re.fullmatch(r'(?:'+operation+'|'+re.escape(version)+r'_(?:no-edt|[0-9.]+)_(?:dt|1cd))',tag.rsplit(':',1)[-1]) for tag in tags)
+     and operation_record(image,operation,next(iter(repositories)))):
+  return tags
+ cache=pathlib.Path('/srv/v8-ci/offline-cache/images')/hashlib.sha256(engine.encode()).hexdigest()
+ if not physical(cache) or not cache.is_dir(): return None
+ for tag in tags:
+  entry=re.fullmatch(r'local/v8-ci-offline-(astra|system):([a-f0-9]{12}|[a-f0-9]{64})',tag)
+  if not entry: return None
+  kind, revision=entry.groups()
+  prefix='base' if kind=='astra' else 'system'
+  receipts=[file for file in cache.glob(prefix+'-'+revision+'*.image')
+            if re.fullmatch(prefix+r'-[a-f0-9]{64}\.image',file.name)]
+  if len(receipts)!=1 or not physical(receipts[0]): return None
+  with os.fdopen(os.open(receipts[0],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'r',encoding='ascii') as receipt:
+   metadata=os.fstat(receipt.fileno())
+   if not stat.S_ISREG(metadata.st_mode) or metadata.st_size>100 or receipt.read().strip()!=image: return None
+ return tags
+
+if p['Mode']=='remove-managed-image':
+ if not local or engine!=p['EngineId']: raise ValueError('Docker Engine changed')
+ gate=maintenance_gate()
+ image=p['ImageId']
+ if not re.fullmatch(r'sha256:[a-f0-9]{64}',image): raise ValueError('Invalid Docker identity')
+ tags=managed_image(image)
+ if not tags or tags!=p['Tags']: raise ValueError('Managed image changed')
+ if query(['container','ls','--all','--quiet','--filter','ancestor='+image]): raise ValueError('Image has consumers')
+ if p.get('ValidateOnly'):
+  print(json.dumps(dict(Ready=image,EngineId=engine)))
+  sys.exit(0)
+ remaining=set(tags)
+ for tag in tags:
+  current=json.loads(query(['image','inspect','--',tag]))[0]
+  if current['Id']!=image or set(current.get('RepoTags') or [])!=remaining: raise ValueError('Image aliases changed')
+  query(['image','rm','--no-prune','--',tag])
+  remaining.remove(tag)
+ if image in query(['image','ls','--all','--quiet','--no-trunc']).splitlines(): raise ValueError('Image still exists')
+ print(json.dumps(dict(Removed=image,EngineId=engine)))
+ sys.exit(0)
+
+if p['Mode']=='remove-scanner':
+ if not local or engine!=p['EngineId']: raise ValueError('Docker Engine changed')
+ gate=maintenance_gate()
+ with contextlib.ExitStack() as locks:
+  inodes=set()
+  inherited=p.get('ScannerGate')
+  if inherited is not None:
+   held=os.fstat(inherited)
+   known=set()
+   for path in (scanner_lock,old_lock):
+    try: current=path.lstat()
+    except FileNotFoundError: continue
+    known.add((current.st_dev,current.st_ino))
+   if not stat.S_ISREG(held.st_mode) or (held.st_dev,held.st_ino) not in known:
+    raise ValueError('Scanner lock changed')
+   inodes.add((held.st_dev,held.st_ino))
+  for path in [scanner_lock,old_lock]:
+   if not physical(path): raise ValueError('Redirected scanner lock')
+   try: lock=os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb')
+   except FileNotFoundError: continue
+   locks.enter_context(lock)
+   info=os.fstat(lock.fileno())
+   if not stat.S_ISREG(info.st_mode): raise ValueError('Invalid scanner lock')
+   identity=(info.st_dev,info.st_ino)
+   if identity not in inodes: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+   inodes.add(identity)
+  scanner_id=p['ScannerId']
+  tags=scanner_aliases(scanner_id)
+  if not scanner_id or scanner_id!=p['ScannerId'] or tags!=p['ScannerTags'] or not re.fullmatch(r'sha256:[a-f0-9]{64}',scanner_id):
+   raise ValueError('Scanner image changed')
+  if query(['container','ls','--all','--quiet','--filter','ancestor='+scanner_id]):
+   raise ValueError('Scanner image has consumers')
+  if p.get('ValidateOnly'):
+   print(json.dumps(dict(Ready=scanner_id,EngineId=engine)))
+   sys.exit(0)
+  for tag in sorted(tags,key=lambda value:(value==scanner_reference,'@' in value)):
+   if scanner_id not in query(['image','ls','--all','--quiet','--no-trunc']).splitlines(): break
+   report=json.loads(query(['image','inspect','--',scanner_id]))[0]
+   if report['Id']!=scanner_id or not set(report['RepoTags']).issubset(tags):
+    raise ValueError('Scanner alias changed')
+   if tag in report['RepoTags']:
+    query(['image','rm','--no-prune','--',tag])
+  if scanner_id in query(['image','ls','--all','--quiet','--no-trunc']).splitlines():
+   raise ValueError('Scanner image still has references')
+ print(json.dumps(dict(Removed=scanner_id,EngineId=engine)))
+ sys.exit(0)
+def docker_inspect(kind, identity):
+ row,=json.loads(query([kind,'inspect','--',identity]))
+ if row['Name' if kind=='volume' else 'Id']!=identity: raise ValueError('Docker resource changed')
+ return row
+
+def managed_resource(kind, row):
+ if kind=='network':
+  labels=row['Labels'] or {}
+  scope=p.get('NetworkScope','')
+  nonce=labels.get('io.v8-ci.network.nonce','')
+  if (row['Scope']!='local' or row['Driver']!='bridge'
+      or labels.get('io.v8-ci.network.schema')!='1'
+      or not re.fullmatch(r'[a-f0-9]{64}',scope) or labels.get('io.v8-ci.network.installation')!=scope
+      or not re.fullmatch(r'[a-f0-9]{32}',nonce) or row['Name']!='v8-ci-network-'+nonce):
+   return None
+  snapshot=[row['Id'],row['Name'],row['Created'],labels]
+  return hashlib.sha256(json.dumps(snapshot,sort_keys=True).encode()).hexdigest()
+ if kind=='container':
+  labels=row['Config']['Labels'] or {}
+  name=row['Name'].removeprefix('/')
+ else:
+  labels=row['Labels'] or {}
+  name=row['Name']
+  if row['Driver']!='local' or row['Options'] or row['Scope']!='local': return None
+ run=labels.get('v8-ci.run','')
+ step=labels.get('v8-ci.step','')
+ nonce=labels.get('v8-ci.nonce','')
+ owner=labels.get('io.v8-ci.sonar.owner','')
+ prepare=(run and step=='v8.prepare' and re.fullmatch(r'[a-f0-9]{32}',nonce))
+ prepare_name=r'v8-ci-prepare-'+re.escape(run)+r'-[0-9]+-'+nonce if prepare else None
+ managed=False
+ if kind=='container' and run and step:
+  def sanitize(value):
+   return re.sub(r'[^a-zA-Z0-9_-]','-',value).lower().strip('-')[:32]
+  prefix='v8-ci-'+sanitize(run)+'-'+sanitize(step)+'-'
+  managed=re.fullmatch(re.escape(prefix)+r'[0-9]+-[a-f0-9]{8}',name) is not None
+  if prepare_name: managed=managed or re.fullmatch(prepare_name+'-helper',name) is not None
+ elif kind=='volume' and prepare_name:
+  managed=re.fullmatch(prepare_name,name) is not None
+ if labels.get('io.v8-ci.sonar.schema')=='1':
+  if re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}',owner):
+   suffix=r'c[0-9]+' if kind=='container' else r'(?:work|source|scm|hidden-output)'
+   managed=managed or re.fullmatch('v8-ci-sonar-'+owner+'-'+suffix,name) is not None
+  elif (kind=='volume' and owner=='v8-ci-sonar' and labels.get('io.v8-ci.sonar.cache')=='analyzers'
+        and re.fullmatch(r'[a-f0-9]{64}',labels.get('io.v8-ci.sonar.endpoint',''))):
+   managed=re.fullmatch(r'v8-ci-sonar-cache-[A-Za-z0-9_.-]+',name) is not None
+ if not managed: return None
+ snapshot=[name,labels,row['Created' if kind=='container' else 'CreatedAt']]
+ if kind=='volume': snapshot.append(row['Mountpoint'])
+ return hashlib.sha256(json.dumps(snapshot,sort_keys=True).encode()).hexdigest()
+
+if p['Mode']=='remove-docker-resource':
+ if not local or engine!=p['EngineId']: raise ValueError('Docker Engine changed')
+ kind,identity=p['Kind'],p['ResourceId']
+ pattern={'container':r'[a-f0-9]{64}','volume':r'[A-Za-z0-9][A-Za-z0-9_.-]*','network':r'[a-f0-9]{64}'}.get(kind)
+ if not pattern or not re.fullmatch(pattern,identity): raise ValueError('Invalid Docker resource')
+ row=docker_inspect(kind,identity)
+ if not p['Proof'] or managed_resource(kind,row)!=p['Proof']: raise ValueError('Docker resource changed')
+ if kind=='container' and row['State']['Status'] not in ('created','exited','dead'):
+  raise ValueError('Docker container is in use')
+ if kind=='network':
+  endpoints=set(row['Containers'] or {})
+  # Network inspect can omit stopped containers. Check all container configurations too.
+  for container in query(['container','ls','--all','--quiet','--no-trunc']).splitlines():
+   attached=docker_inspect('container',container)['NetworkSettings']['Networks'] or {}
+   if any(details['NetworkID']==identity or name==row['Name'] for name,details in attached.items()):
+    endpoints.add(container)
+  allowed=set(p.get('ApprovedContainers',[])) if p.get('ValidateOnly') else set()
+  if endpoints-allowed: raise ValueError('Docker network is in use')
+ if p.get('ValidateOnly'):
+  print(json.dumps(dict(Ready=identity,EngineId=engine)))
+ else:
+  if query([kind,'rm','--',identity])!=identity: raise ValueError('Docker resource removal unconfirmed')
+  print(json.dumps(dict(Removed=identity,EngineId=engine)))
+ sys.exit(0)
+
+if p['Mode']=='containers':
+ if engine!=p['EngineId']: raise ValueError('Docker Engine changed')
+ rows=[];volumes={};volume_rows={};partial=False
+ def volume_data(name):
+  if name not in volume_rows: volume_rows[name]=docker_inspect('volume',name)
+  return volume_rows[name]
+ for container in sorted(set(query(['container','ls','--all','--quiet','--no-trunc']).splitlines())):
+  if not re.fullmatch(r'[a-f0-9]{64}',container): raise ValueError('Invalid container identity')
+  try:
+   row=docker_inspect('container',container)
+   if row['Id']!=container or not isinstance(row['State']['Running'],bool): raise ValueError('Container changed')
+   mounts=row['Mounts']
+   sources=set()
+   for mount in mounts:
+    if mount['Type'] not in ('bind','volume'): continue
+    sources.add(os.path.realpath(mount['Source']))
+    if mount['Type']=='volume':
+     volume=volume_data(mount['Name'])
+     device=(volume['Options'] or {}).get('device','')
+     if device.startswith('/'): sources.add(os.path.realpath(device))
+   networks=row['NetworkSettings']['Networks'] or {}
+   network_ids=[]
+   for name,network in networks.items():
+    network_id=network.get('NetworkID')
+    if not network_id:
+     network_info,=json.loads(query(['network','inspect','--',name]))
+     if network_info['Name']!=name or not network_info['Id']: raise ValueError('Unresolved container network')
+     network_id=network_info['Id']
+    network_ids.append(network_id)
+   rows.append(dict(Id=container,ImageId=row['Image'],Running=row['State']['Status'] not in ('created','exited','dead'),
+    Volumes=[mount['Name'] for mount in mounts if mount['Type']=='volume'],
+    BindSources=sorted(sources),
+    Networks=network_ids,Evidence=managed_resource('container',row)))
+  except (ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError): partial=True
+ for volume in query(['volume','ls','--quiet']).splitlines():
+  if not volume.startswith('v8-ci-'): continue
+  if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*',volume): raise ValueError('Invalid volume name')
+  try:
+   row=volume_data(volume)
+   proof=managed_resource('volume',row)
+   volumes[volume]=dict(Proof=proof,Mountpoint=os.path.realpath(row['Mountpoint']))
+  except (ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError): partial=True
+ networks={}
+ for line in query(['network','ls','--no-trunc','--format','{{.ID}}\t{{.Name}}']).splitlines():
+  identity,separator,name=line.partition('\t')
+  if not separator or not re.fullmatch(r'[a-f0-9]{64}',identity) or not name:
+   partial=True
+   continue
+  if name not in ('bridge','host','none'):
+   try:
+    proof=None
+    if name.startswith('v8-ci-network-'):
+     row=docker_inspect('network',identity)
+     if row['Name']!=name: raise ValueError('Docker network changed')
+     proof=managed_resource('network',row)
+    networks[identity]=dict(Name=name,Proof=proof)
+   except (ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError): partial=True
+ print(json.dumps(dict(EngineId=engine,Local=local,Containers=rows,Volumes=volumes,Networks=networks,Partial=partial)))
+elif p['Mode']=='list':
+ sizes={};partial=False;strict=p.get('RequireLocal',False)
  for line in query(['image','ls','--no-trunc','--format','{{.ID}}\t{{.Size}}']).splitlines():
   parts=line.split('\t',1)
   if len(parts)==2 and re.fullmatch(r'sha256:[a-f0-9]{64}',parts[0]): sizes[parts[0]]=parts[1]
+  elif strict: partial=True
  ids=sorted(sizes)
- shared=[];cache=pathlib.Path('/srv/v8-ci/offline-cache/images')/hashlib.sha256(engine.encode()).hexdigest()
+ shared=[];scanner_id=None;scanner_tags=None;cache=pathlib.Path('/srv/v8-ci/offline-cache/images')/hashlib.sha256(engine.encode()).hexdigest()
  if physical(cache) and cache.is_dir():
   for item in cache.iterdir():
    if not re.fullmatch(r'(?:base|system)-[a-f0-9]{64}\.image',item.name): continue
@@ -27,18 +362,31 @@ if p['Mode']=='list':
     fd=os.open(item,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     with os.fdopen(fd,'r',encoding='utf-8') as stream:
      info=os.fstat(stream.fileno())
-     if not stat.S_ISREG(info.st_mode) or info.st_size>100: continue
+     if not stat.S_ISREG(info.st_mode) or info.st_size>100:
+      partial=partial or strict
+      continue
      value=stream.read().strip()
      if value in ids: shared.append(value)
-   except OSError: continue
- scanner_lock=pathlib.Path('/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock')
- legacy=pathlib.Path('/srv/v8-ci/.scanner-'+hashlib.sha256(b'sonarsource/sonar-scanner-cli:latest').hexdigest()+'.lock')
- if any(physical(lock) and lock.is_file() for lock in [scanner_lock,legacy]):
-  try:
-   scanner=json.loads(query(['image','inspect','--','sonarsource/sonar-scanner-cli:latest']))[0]
-   if scanner['Id'] in ids: shared.append(scanner['Id'])
-  except (ValueError,KeyError,IndexError,subprocess.SubprocessError): pass
- print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=False,ListedSizes=sizes)))
+   except (OSError,UnicodeError): partial=partial or strict
+ try:
+  discovered,exclusive,tags=scanner_identity()
+  if discovered in ids:
+   shared.append(discovered)
+   scanner_id=exclusive
+   scanner_tags=tags
+ except (OSError,ValueError,KeyError,IndexError,subprocess.SubprocessError): partial=partial or strict
+ managed={};scanners={}
+ if strict:
+  for image in ids:
+   try:
+    aliases=scanner_aliases(image)
+    if aliases:
+     scanners[image]=aliases
+     continue
+    tags=managed_image(image)
+    if tags: managed[image]=tags
+   except (OSError,ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError): partial=True
+ print(json.dumps(dict(EngineId=engine,Ids=ids,SharedIds=shared,Images=[],Partial=partial,ListedSizes=sizes,Local=local,ScannerId=scanner_id,ScannerTags=scanner_tags,Managed=managed,Scanners=scanners)))
 else:
  if engine!=p['EngineId']: raise ValueError('Docker Engine changed')
  rows=[];partial=False
@@ -53,4 +401,4 @@ else:
    projected['Config']={'Labels':{key:labels[key] for key in ['v8-ci.project','v8-ci.offline-recipe'] if isinstance(labels.get(key),str) and len(labels[key])<=256}}
    rows.append(projected)
   except (ValueError,KeyError,IndexError,subprocess.SubprocessError): partial=True
- print(json.dumps(dict(EngineId=engine,Ids=p['Ids'],SharedIds=[],Images=rows,Partial=partial)))
+ print(json.dumps(dict(EngineId=engine,Ids=p['Ids'],SharedIds=[],Images=rows,Partial=partial,Local=local)))

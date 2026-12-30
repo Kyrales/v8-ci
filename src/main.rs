@@ -2,9 +2,31 @@ use clap::Parser;
 use std::process::ExitCode;
 use v8_ci::{cli::Cli, domain::AppExitCode};
 
+#[cfg(target_os = "linux")]
+mod maintenance_lock;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    let _maintenance = if matches!(
+        cli.command,
+        v8_ci::cli::Command::Run { .. }
+            | v8_ci::cli::Command::Continue { .. }
+            | v8_ci::cli::Command::Clean { .. }
+            | v8_ci::cli::Command::Cleanup { .. }
+            | v8_ci::cli::Command::ReconcileAllure { .. }
+    ) {
+        match maintenance_lock::enter() {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("v8-ci: обслуживание сервера или недоступна его блокировка ({error}).");
+                return exit_code(AppExitCode::Infra);
+            }
+        }
+    } else {
+        None
+    };
     if matches!(
         cli.command,
         v8_ci::cli::Command::Clean { .. } | v8_ci::cli::Command::Cleanup { .. }

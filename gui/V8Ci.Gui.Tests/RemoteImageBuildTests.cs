@@ -714,7 +714,7 @@ public sealed class RemoteImageBuildTests
         var payload=System.Text.Json.JsonSerializer.Serialize(new{Functions=script[script.IndexOf("copy_file()",StringComparison.Ordinal)..script.IndexOf("state()",StringComparison.Ordinal)]+script[script.IndexOf("physical_directory()",StringComparison.Ordinal)..script.IndexOf("stage=save-inputs",StringComparison.Ordinal)],
             Promotion=promotion,Read=read,Destination=plan.BasePath,Seed=format==RemoteBaseFormat.Dump?"base.dt":"1Cv8.1CD"});
         var python="""
-import json,pathlib,subprocess,tempfile
+import errno,hashlib,json,os,pathlib,subprocess,tempfile
 p=json.loads(PAYLOAD)
 with tempfile.TemporaryDirectory() as folder:
     root=pathlib.Path(folder)
@@ -735,6 +735,19 @@ with tempfile.TemporaryDirectory() as folder:
         assert destination.read_text()==contents
         subprocess.run(['bash','-c',p['Read'].replace('/srv/v8-ci',str(root))],check=True)
         assert marker.read_text()=='legacy-owner'
+        try:
+            os.getxattr(destination,'user.v8-ci.base')
+        except OSError as error:
+            assert error.errno==errno.ENODATA
+        else:
+            raise AssertionError('pre-existing base was claimed')
+    destination.unlink()
+    for contents in ('first owned upload','second owned upload'):
+        source.write_text(contents)
+        subprocess.run(['bash','-c',shell],cwd=root,check=True)
+        info=destination.stat()
+        assert json.loads(os.getxattr(destination,'user.v8-ci.base'))==[
+            str(destination),'a'*64,info.st_dev,info.st_ino,hashlib.sha256(contents.encode()).hexdigest()]
 """.Replace("PAYLOAD",System.Text.Json.JsonSerializer.Serialize(payload),StringComparison.Ordinal);
         using var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("wsl.exe","--exec python3 -")
             {UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardError=true})!;

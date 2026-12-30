@@ -282,6 +282,7 @@ with tempfile.TemporaryDirectory() as root:
     }
 
     [Fact]
+    [Trait("Category", "Workstation")]
     public async Task SystemdWorkerCompletesAndWritesReceiptAfterLauncherLosesConnection()
     {
         string? launcher=null;
@@ -330,12 +331,19 @@ with tempfile.TemporaryDirectory() as root:
                 assert receipt['Output']=='committed\n'
                 print('passed')
             """;
-        Assert.Equal("passed",RunPython(harness.Replace("SCRIPT",System.Text.Json.JsonSerializer.Serialize(launcher))).Trim());
+        Assert.Equal("passed",RunPython(harness.Replace("SCRIPT",System.Text.Json.JsonSerializer.Serialize(launcher)),
+            runOnLinux: true).Trim());
     }
 
-    private static string RunPython(string script)
+    private static string RunPython(string script, bool runOnLinux = false)
     {
-        var start = new System.Diagnostics.ProcessStartInfo("python","-") { RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,UseShellExecute=false };
+        var start = runOnLinux && OperatingSystem.IsWindows()
+            ? new System.Diagnostics.ProcessStartInfo("wsl.exe", "-d Ubuntu --exec python3 -")
+            : new System.Diagnostics.ProcessStartInfo("python", "-");
+        start.RedirectStandardInput = true;
+        start.RedirectStandardOutput = true;
+        start.RedirectStandardError = true;
+        start.UseShellExecute = false;
         using var process=System.Diagnostics.Process.Start(start)!;
         process.StandardInput.Write(script);
         process.StandardInput.Close();

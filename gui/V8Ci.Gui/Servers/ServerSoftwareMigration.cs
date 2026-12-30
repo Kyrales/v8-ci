@@ -24,6 +24,7 @@ internal static class ServerSoftwareMigration
     // Caller holds the endpoint input lease through publication, local save and unlink.
     internal static async Task<ServerProfile> RunAsync(IServerSsh ssh,ServerProfileStore store,ServerProfile connected,CancellationToken ct)
     {
+        ssh = ServerStorageSsh.Protect(ssh);
         var profiles=store.Load().Where(item=>SameServer(item,connected)).ToArray();
         var root=profiles.Single(item=>item.Id==connected.Id);
         var clientIdentity=store.SoftwareMigrationClientIdentity();

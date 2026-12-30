@@ -152,11 +152,17 @@ def text_record(path):
   return stream.read().strip()
 
 def discover():
- result=[];offset=p.get('Offset',0);next_offset=None;page_size=128
+ result=[];errors=[];offset=p.get('Offset',0);next_offset=None;page_size=128
+ strict=p.get('Strict',False)
+ def unavailable(path):
+  if strict: errors.append('Недоступен путь: '+path)
  for base,field,marker in [('/srv/v8-ci/inputs','inputs','.v8-ci-owner'),('/srv/v8-ci/ci-image-builds','Scope','.project.json'),(p['State'].rstrip('/')+'/direct','identity','.project.json')]:
   if p.get('DiscoverRoots') is not None and base not in p['DiscoverRoots']: continue
   try: fd=open_physical(base,True)
-  except (OSError,ValueError): continue
+  except FileNotFoundError: continue
+  except (OSError,ValueError):
+   unavailable(base)
+   continue
   try:
    names=sorted(os.listdir(fd))
    if len(names)>offset+page_size: next_offset=offset+page_size
@@ -173,12 +179,25 @@ def discover():
       else:
        value=record(path+'/'+marker).get(field)
        owners=[item['Owner'] for item in p['Projects'] if item['Scope']==value] if field=='Scope' else [item['Owner'] for item in p['Projects'] if isinstance(value,str) and hashlib.sha256(value.encode()).hexdigest()==item['ProjectId']]
-     except (OSError,ValueError,TypeError,AttributeError):
+     except FileNotFoundError:
       if field=='identity': owners=[item['Owner'] for item in p['Projects'] if item['LegacyDirect']==path]
+     except (OSError,ValueError,TypeError,AttributeError):
+      unavailable(path+'/'+marker)
+      if not strict and field=='identity': owners=[item['Owner'] for item in p['Projects'] if item['LegacyDirect']==path]
+     if not owners and strict and field=='identity':
+      try:
+       identity=record(path+'/'+marker,info.st_uid).get('identity')
+       if isinstance(identity,str) and re.match(r'^(?:[A-Z]:[\\/]|/|\\\\)',identity) and name==hashlib.sha256(identity.encode()).hexdigest():
+        row=node(path,info,0)
+        row['Evidence']='direct-project:'+name
+        result.append(row)
+      except FileNotFoundError: pass
+      except (OSError,ValueError,TypeError,AttributeError): unavailable(path+'/'+marker)
      if len(set(owners))!=1: continue
      row=node(path,info,0);row['Owner']=owners[0];row['Description']='Исходные файлы для образа проекта' if field=='inputs' else 'Операции сборки проекта' if field=='Scope' else 'Запуски проекта по SSH'
      result.append(row)
-    except OSError: continue
+    except OSError: unavailable(path)
+  except OSError: unavailable(base)
   finally: os.close(fd)
  for path in sorted(set(item['LegacyBuild'] for item in p['Projects'])) if offset==0 else []:
   if p.get('DiscoverRoots') is not None and not any(path.startswith(root.rstrip('/')+'/') for root in p['DiscoverRoots']): continue
@@ -189,8 +208,11 @@ def discover():
    try:
     row=node(path,os.fstat(fd),0);row['Owner']=owners[0];row['Description']='Прежние операции сборки проекта';result.append(row)
    finally: os.close(fd)
-  except (OSError,ValueError): continue
- return dict(Nodes=result,NextOffset=next_offset)
+  except FileNotFoundError: continue
+  except (OSError,ValueError): unavailable(path)
+ response=dict(Nodes=result,NextOffset=next_offset)
+ if strict: response['Errors']=errors
+ return response
 
 def metadata():
  path=p['Path']
@@ -218,4 +240,11 @@ def metadata():
   return dict(Nodes=[row],NextOffset=next_offset)
  finally: os.close(fd)
 
-print(json.dumps(text_record(p['Path']) if p['Mode']=='policy' else discover() if p['Mode']=='discover' else metadata(),ensure_ascii=False))
+if p['Mode']=='policy':
+ try: result=text_record(p['Path'])
+ except FileNotFoundError:
+  if not p.get('AllowMissing'): raise
+  result=None
+else:
+ result=discover() if p['Mode']=='discover' else metadata()
+print(json.dumps(result,ensure_ascii=False))

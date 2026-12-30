@@ -254,6 +254,8 @@ public partial class ServersView : UserControl
             await ConnectAsync(updated, sessionCredential, false);
         },CanRebind(profile)));
         ContentPanel.Children.Add(new Expander { Header = "Пути на сервере", Content = paths, Margin = new Thickness(0,10,0,8) });
+        AppendServerManagement(profile, transport, token, () =>
+            stateRoot.Text != profile.StateRoot || binary.Text != profile.BinaryPath || policy.Text != profile.PolicyPath);
         ContentPanel.Children.Add(Buttons(
             Button("История", () => Shell.OpenRemoteSection(new RemoteWorkspace(CurrentProfile(profile),transport,token), 7)),
             Button("Запуск", () => Shell.OpenRemoteSection(new RemoteWorkspace(CurrentProfile(profile),transport,token), 0))));

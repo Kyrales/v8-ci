@@ -1,4 +1,4 @@
-import base64,json,os,pathlib,re,shlex,stat,subprocess,sys
+import base64,hashlib,json,os,pathlib,re,shlex,stat,subprocess,sys
 p=json.loads(base64.b64decode(sys.argv[1]))
 def run(*args):
  return subprocess.run(args,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=4)
@@ -15,6 +15,19 @@ def directives(text,key):
    if value: values.append(value)
    else: values=[]
  return values
+def known_unit(text,sections):
+ section=None
+ for line in text.splitlines():
+  line=line.strip()
+  if not line or line.startswith(('#',';')): continue
+  if line.startswith('[') and line.endswith(']'):
+   section=line[1:-1]
+   if section not in sections: return False
+  else:
+   key,separator,value=line.partition('=')
+   if not separator or key.strip() not in sections.get(section,()): return False
+   if key.strip()=='WantedBy' and value.strip()!='timers.target': return False
+ return True
 def read(path,limit=1048576):
  parts=pathlib.Path(path).parts
  if not os.path.isabs(path) or '..' in parts: raise ValueError('Invalid path')
@@ -28,7 +41,7 @@ def read(path,limit=1048576):
   if not stat.S_ISREG(info.st_mode) or info.st_size>limit: raise ValueError('Invalid metadata')
   with os.fdopen(os.dup(fd),'r',encoding='utf-8') as stream: return stream.read(limit+1)
  finally: os.close(fd)
-result=[]
+result=[];errors=[];strict=p.get('Strict',False)
 try: timezone=checked('timedatectl','show','--property=Timezone','--value')
 except (OSError,ValueError,subprocess.SubprocessError): timezone=None
 for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','--no-pager').splitlines():
@@ -36,12 +49,14 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
  if not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.timer',name): continue
  try:
   active=run('systemctl','is-enabled',name).stdout.strip()=='enabled' and run('systemctl','is-active',name).stdout.strip()=='active'
-  if not active: continue
+  if not active and not strict: continue
   for service in checked('systemctl','show',name,'--property=Triggers','--value').split():
    if not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.service',service): continue
-   commands=directives(checked('systemctl','cat',service,'--no-pager'),'ExecStart')
+   service_content=checked('systemctl','cat',service,'--no-pager')
+   commands=directives(service_content,'ExecStart')
    if not commands: continue
    if len(commands)>1 and directives(checked('systemctl','cat',service,'--no-pager'),'Type')!=['oneshot']: continue
+   matching=[]
    for command in commands:
     args=shlex.split(command);args=[item.replace('$$','$') for item in args]
     args=[part for item in args for part in (item.split('=',1) if item.startswith('--') and '=' in item else [item])]
@@ -65,9 +80,34 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
      script_path=args[1]
     else: continue
     if not retention or not re.fullmatch(r'[1-9][0-9]*(?:h|d| дн\.)',retention): continue
-    calendar='; '.join(directives(checked('systemctl','cat',name,'--no-pager'),'OnCalendar'))
+    timer_content=checked('systemctl','cat',name,'--no-pager')
+    calendar='; '.join(directives(timer_content,'OnCalendar'))
     next_run=checked('systemctl','show',name,'--property=NextElapseUSecRealtime','--value')
-    if not re.search(r'\d{4}-\d{2}-\d{2}',next_run): continue
-    result.append(dict(Unit=name,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone,ScriptPath=script_path))
- except (OSError,ValueError,IndexError,subprocess.SubprocessError): continue
-print(json.dumps(result,ensure_ascii=False))
+    if not strict and not re.search(r'\d{4}-\d{2}-\d{2}',next_run): continue
+    row=dict(Unit=name,Service=service,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone,ScriptPath=script_path)
+    if strict:
+     row['ServiceActive']=checked('systemctl','show',service,'--property=ActiveState','--value') not in ('inactive','failed')
+     row['Evidence']=hashlib.sha256((timer_content+'\0'+service_content).encode()).hexdigest()
+     timer_path='/etc/systemd/system/'+name
+     service_path='/etc/systemd/system/'+service
+     managed_description=(name.startswith('v8-ci-') and service.startswith('v8-ci-') and
+      all(any(description.startswith('v8-ci ') for description in directives(content,'Description'))
+       for content in (timer_content,service_content)))
+     row['ManagedFiles']=(
+      managed_description and
+      known_unit(timer_content,{'Unit':('Description',),'Timer':('OnCalendar','Persistent','Unit'),'Install':('WantedBy',)}) and
+      known_unit(service_content,{'Unit':('Description',),'Service':('Type','User','ExecStart','TimeoutStartSec')}) and
+      timer_content.startswith('# '+timer_path+'\n') and
+      service_content.startswith('# '+service_path+'\n') and
+      checked('systemctl','show',name,'--property=DropInPaths','--value')=='' and
+      checked('systemctl','show',service,'--property=DropInPaths','--value')=='')
+     if script_path:
+      row['ScriptHash']=hashlib.sha256(text.encode()).hexdigest()
+    matching.append(row)
+   if strict and matching and len(matching)!=len(commands):
+    errors.append('Задание содержит команды вне подтверждённой установки v8-ci: '+name)
+   else:
+    result.extend(matching)
+ except (OSError,ValueError,IndexError,subprocess.SubprocessError):
+  if strict: errors.append('Не удалось проверить задание '+name)
+print(json.dumps(dict(Timers=result,Errors=errors) if strict else result,ensure_ascii=False))
