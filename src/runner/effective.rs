@@ -922,7 +922,15 @@ impl EffectiveConfigBuilder {
         let local_effective =
             serde_yaml::to_string(&local_output).map_err(EffectiveConfigError::Yaml)?;
         let mut files = Vec::new();
+        let mut va_outputs = (false, false);
         if let Some((params_path, params)) = va_params {
+            let value: serde_json::Value = serde_json::from_str(&params)?;
+            let enabled = |key| value.get(key).and_then(serde_json::Value::as_str)
+                .is_some_and(|path| !path.trim().is_empty());
+            va_outputs = (
+                enabled("КаталогВыгрузкиСкриншотов"),
+                enabled("ИмяКаталогаЛогОшибок"),
+            );
             write_private(&params_path, &params)?;
             files.push(params_path);
         }
@@ -943,6 +951,7 @@ impl EffectiveConfigBuilder {
         }
         files.push(local_path);
         Ok(EffectiveConfigGuard {
+            va_outputs,
             path,
             files,
             source_root,
@@ -1063,6 +1072,7 @@ fn windows_edt_roots() -> Vec<PathBuf> {
 }
 
 pub struct EffectiveConfigGuard {
+    pub(crate) va_outputs: (bool, bool),
     path: PathBuf,
     files: Vec<PathBuf>,
     source_root: Option<PathBuf>,

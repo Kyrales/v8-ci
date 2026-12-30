@@ -6,6 +6,7 @@ mod composition;
 pub mod config;
 pub mod continuation;
 pub mod diagnostics;
+mod va_diagnostics;
 pub mod domain;
 pub mod executor;
 pub mod gui_preflight;
