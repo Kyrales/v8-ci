@@ -211,6 +211,7 @@ pub(crate) struct PipelineStepExecutor<'config, 'executor, 'context> {
     progress_message: Option<String>,
     operation_log: Arc<Mutex<Option<ProcessLogContext>>>,
     graph_mode: bool,
+    test_stage_ids: BTreeMap<String, StepId>,
     sonar_options: crate::executor::DockerExecutionOptions,
 }
 
@@ -288,6 +289,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
             progress_message: None,
             operation_log,
             graph_mode: false,
+            test_stage_ids: BTreeMap::new(),
             sonar_options: crate::executor::DockerExecutionOptions {
                 context: executor.docker_identity().map(|id| id.context.clone()),
                 expected_endpoint: executor.docker_identity().map(|id| id.endpoint.clone()),
@@ -304,7 +306,8 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         plan: &crate::domain::Plan,
     ) -> Result<Self, CompositionError> {
         let mut value = Self::new(config, executor, run_id)?;
-        value.test_artifacts = restored_store_test_artifacts(store);
+        value.test_stage_ids = test_stage_ids(plan);
+        value.test_artifacts = restored_store_test_artifacts(store, &value.test_stage_ids);
         let states = store.state_snapshot();
         if plan.nodes().iter().any(|node| {
             node.payload().built_in_kind() == Some(StepKind::MakeCf)
@@ -1409,7 +1412,7 @@ impl<'config, 'executor, 'context> PipelineStepExecutor<'config, 'executor, 'con
         store: &mut RunStore,
         cancellation: CancellationToken,
     ) -> StepExecutionOutcome {
-        self.test_artifacts = restored_store_test_artifacts(store);
+        self.test_artifacts = restored_store_test_artifacts(store, &self.test_stage_ids);
         let Some(config) = &self.config.allure else {
             return persist_disabled_publication(
                 store,
@@ -2209,14 +2212,20 @@ pub(crate) fn test_artifact_attempt(artifact: &ArtifactMetadata) -> Option<(Stri
     (attempt > 0).then_some((step, attempt))
 }
 
-fn restored_store_test_artifacts(store: &RunStore) -> Vec<ArtifactMetadata> {
+fn test_stage_ids(plan: &crate::domain::Plan) -> BTreeMap<String, StepId> {
+    plan.nodes().iter()
+        .filter_map(|node| crate::scheduler::consumer_stage(node).map(|key| (key, node.id().clone())))
+        .collect()
+}
+
+fn restored_store_test_artifacts(store: &RunStore, stages: &BTreeMap<String, StepId>) -> Vec<ArtifactMetadata> {
     restored_test_artifacts(store.artifact_metadata_with_prefix("results/tests/"))
         .into_iter()
         .filter(|artifact| {
             test_artifact_attempt(artifact).is_some_and(|(step, attempt)| {
                 // A later failed attempt may have no artifacts; do not resurrect an earlier success.
                 store
-                    .latest_completed_attempt(&step)
+                    .latest_completed_attempt(stages.get(&step).map_or(step.as_str(), StepId::as_str))
                     .is_none_or(|latest| attempt == latest)
             })
         })
@@ -2241,7 +2250,7 @@ impl StoreStepExecutor for PipelineStepExecutor<'_, '_, '_> {
     ) -> StepExecutionOutcome {
         self.progress_message = None;
         if self.graph_mode {
-            self.test_artifacts = restored_store_test_artifacts(store);
+            self.test_artifacts = restored_store_test_artifacts(store, &self.test_stage_ids);
         }
         if cancellation.is_cancelled() {
             return StepExecutionOutcome::Cancelled;
@@ -4862,11 +4871,36 @@ mod tests {
         store
             .record_attempt(&StepId::new("v8.syntax"), 1, "succeeded", 1)
             .unwrap();
-        assert_eq!(restored_store_test_artifacts(&store).len(), 1);
+        assert_eq!(restored_store_test_artifacts(&store, &BTreeMap::new()).len(), 1);
         store
             .record_attempt(&StepId::new("v8.syntax"), 2, "infra-failed", 1)
             .unwrap();
-        assert!(restored_store_test_artifacts(&store).is_empty());
+        assert!(restored_store_test_artifacts(&store, &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn report_drops_artifacts_from_old_attempts_of_renamed_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).unwrap();
+        let source = store.root().join("staging/report");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "{}").unwrap();
+        let stages = BTreeMap::from([
+            ("v8.test.yaxunit".to_owned(), StepId::new("unit")),
+            ("v8.test.va.1".to_owned(), StepId::new("smoke")),
+        ]);
+        for (alias, path) in [
+            ("unit", "results/tests/yaxunit/attempt-1/junit.xml"),
+            ("smoke", "results/tests/va/v8.test.va.1/attempt-1/old-result.json"),
+        ] {
+            std::fs::write(&source, "{}").unwrap();
+            store.publish_artifact(&source, &ArtifactDestination::new(path).unwrap()).unwrap();
+            store.record_attempt(&StepId::new(alias), 1, "test-failed", 1).unwrap();
+        }
+        assert_eq!(restored_store_test_artifacts(&store, &stages).len(), 2);
+        store.record_attempt(&StepId::new("unit"), 2, "infra-failed", 1).unwrap();
+        store.record_attempt(&StepId::new("smoke"), 2, "succeeded", 1).unwrap();
+        assert!(restored_store_test_artifacts(&store, &stages).is_empty());
     }
 
     #[test]

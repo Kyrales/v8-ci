@@ -280,8 +280,32 @@ public sealed class RunReader
         => !string.IsNullOrWhiteSpace(path) && path.Length <= 4096 && !Path.IsPathRooted(path) && !path.Contains(':') && !path.Any(char.IsControl) &&
             path.Split(['/', '\\']).All(part => part.Length != 0 && part is not ("." or "..") && !part.EndsWith('.') && !part.EndsWith(' '));
 
-    private static string? SyntaxRemarks(JsonElement summary)
+    internal static string? SyntaxRemarks(JsonElement summary)
     {
+        if (summary.TryGetProperty("issues", out var groupedIssues) && groupedIssues.ValueKind == JsonValueKind.Array &&
+            groupedIssues.EnumerateArray().Any(issue => SyntaxIssueText(issue, "display_group") is { Length: > 0 }))
+        {
+            var groups = groupedIssues.EnumerateArray()
+                .Select(issue => (Header: SyntaxIssueText(issue, "display_group"),
+                    Severity: SyntaxIssueText(issue, "severity"), Text: SyntaxIssueText(issue, "full_text"),
+                    Context: SyntaxIssueText(issue, "context")))
+                .Where(issue => issue.Text is { Length: > 0 })
+                .GroupBy(issue => (issue.Header, issue.Severity, Text: issue.Header is null ? issue.Text : null));
+            var displayed = groups.Select(group =>
+            {
+                if (group.Key.Header is not { } header) return NormalizeSyntaxText(group.Key.Text!);
+                var contexts = group.GroupBy(issue => issue.Context, StringComparer.Ordinal).ToArray();
+                if (contexts.Length == 1 && string.IsNullOrEmpty(contexts[0].Key))
+                    return contexts[0].Count() == 1 ? NormalizeSyntaxText(group.First().Text!) : $"{header} · Повторы ×{contexts[0].Count()}";
+                var labels = contexts.Where(context => !string.IsNullOrEmpty(context.Key))
+                    .Select(context => $"{context.Key} ×{context.Count()}");
+                var suffix = string.Join(", ", labels);
+                return contexts.Any(context => string.IsNullOrEmpty(context.Key))
+                    ? $"{header} · {suffix} (всего ×{group.Count()})"
+                    : $"{header} · {suffix}";
+            });
+            return string.Join("\n", displayed) + "\n";
+        }
         if (summary.TryGetProperty("remarks", out var remarks) && remarks.ValueKind == JsonValueKind.String)
             return remarks.GetString();
         if (!summary.TryGetProperty("issues", out var issues) || issues.ValueKind != JsonValueKind.Array)
@@ -291,13 +315,19 @@ public sealed class RunReader
         var lines = issues.EnumerateArray()
             .Where(issue => issue.ValueKind == JsonValueKind.Object &&
                 issue.TryGetProperty("full_text", out var text) && text.ValueKind == JsonValueKind.String)
-            .Select(issue => string.Join(" ", issue.GetProperty("full_text").GetString()!.TrimStart('\uFEFF')
-                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)))
+            .Select(issue => NormalizeSyntaxText(issue.GetProperty("full_text").GetString()!))
             .Where(line => line.Length != 0)
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         return lines.Length == 0 ? null : string.Join("\n", lines) + "\n";
     }
+
+    private static string? SyntaxIssueText(JsonElement issue, string property)
+        => issue.ValueKind == JsonValueKind.Object && issue.TryGetProperty(property, out var value) &&
+            value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static string NormalizeSyntaxText(string text)
+        => string.Join(" ", text.TrimStart('\uFEFF').Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     private static async Task<string> ReadBoundedAsync(string root, string name, CancellationToken ct)
     {

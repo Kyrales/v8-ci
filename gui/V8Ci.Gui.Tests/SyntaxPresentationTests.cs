@@ -8,6 +8,21 @@ namespace V8Ci.Gui.Tests;
 
 public sealed class SyntaxPresentationTests
 {
+    [Fact]
+    public void GroupedSyntaxDisplaysContextCountsAndKeepsDifferentLocationsSeparate()
+    {
+        using var summary = JsonDocument.Parse("""
+            {"remarks":"plain export","issues":[
+                {"display_group":"{Модуль(11,9)}: Ошибка","full_text":"{Модуль(11,9)}: Ошибка\n  <<?>> A (Проверка: Сервер)","severity":"ERROR","context":"Сервер"},
+                {"display_group":"{Модуль(12,9)}: Ошибка","full_text":"{Модуль(12,9)}: Ошибка\n  <<?>> B (Проверка: Сервер)","severity":"ERROR","context":"Сервер"},
+                {"display_group":"{Модуль(11,9)}: Ошибка","full_text":"{Модуль(11,9)}: Ошибка\n  <<?>> A (Проверка: Тонкий клиент)","severity":"ERROR","context":"Тонкий клиент"},
+                {"display_group":"{Модуль(11,9)}: Ошибка","full_text":"{Модуль(11,9)}: Ошибка\n  <<?>> A (Проверка: Сервер)","severity":"ERROR","context":"Сервер"}
+            ]}
+            """);
+        Assert.Equal("{Модуль(11,9)}: Ошибка · Сервер ×2, Тонкий клиент ×1\n" +
+                     "{Модуль(12,9)}: Ошибка · Сервер ×1\n", RunReader.SyntaxRemarks(summary.RootElement));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -41,6 +56,9 @@ public sealed class SyntaxPresentationTests
             else
             {
                 Assert.Equal("Синтаксическая проверка · Ошибок: 2 · пропущено: 3", text);
+                var stage = Assert.Single(observation.Stages);
+                var warningsOnly = observation with { Stages = [stage with { Counters = new TestCounters(5, 2, 0, 3, 0) }] };
+                Assert.Contains("Ошибок: 0", ResultSummary.TestResults(warningsOnly));
                 Assert.Equal(remarks, Assert.Single(observation.Stages).Syntax?.Remarks);
                 await File.WriteAllTextAsync(Path.Combine(root, relative), "{}");
                 Assert.True((await new RunReader().ReadAsync(root, CancellationToken.None)).IsStale);

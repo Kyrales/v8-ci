@@ -328,7 +328,7 @@ mod tests {
         );
         std::fs::remove_file(root.join("sonar-project.properties")).unwrap();
         let mut serial = PipelineStepExecutor::new(&config, &executor, "test".into()).unwrap();
-        serial.enable_graph();
+        serial.enable_graph(&plan);
         let workers =
             crate::composition::GraphPipelineExecutor::new(&config, &executor, "test".into());
         let mut scheduler = crate::scheduler::Scheduler::new(&mut store, CancellationToken::new());

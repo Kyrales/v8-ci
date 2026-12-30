@@ -6,7 +6,7 @@ use crate::process::ProcessLogContext;
 use crate::run_store::{ArtifactDestination, ArtifactMetadata, RunStoreAccess};
 use crate::runner::{
     AssignedCredentials, AssignedDbms, CommandOutcome, EffectiveConfigBuilder, RunnerClient,
-    TestSummary, enrich_syntax_report,
+    TestSummary, enrich_redacted_syntax_report,
 };
 use crate::scheduler::{FailureReason, StepExecutionOutcome};
 use std::path::{Component, Path, PathBuf};
@@ -196,7 +196,8 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
                             .ok_or("syntax platform log is missing".to_string())
                             .and_then(|path| self.read_log(&attempt_root, path));
                         log.and_then(|text| {
-                            enrich_syntax_report(raw, &text).map_err(|e| e.to_string())?;
+                            enrich_redacted_syntax_report(raw, &text, &self.redactions)
+                                .map_err(|e| e.to_string())?;
                             self.publish(
                                 store,
                                 &format!(
@@ -234,6 +235,12 @@ impl<'p, 'e, 'c> SyntaxStepExecutor<'p, 'e, 'c> {
                                 issue.object = self.redactions.redact(&issue.object);
                                 issue.message = self.redactions.redact(&issue.message);
                                 issue.full_text = self.redactions.redact(&issue.full_text);
+                                if let Some(context) = &mut issue.context {
+                                    *context = self.redactions.redact(context);
+                                }
+                                if let Some(header) = &mut issue.display_group {
+                                    *header = self.redactions.redact(header);
+                                }
                             }
                             report = Some(filtered);
                         }

@@ -3,6 +3,14 @@ use crate::infobase::PreparedInfobase;
 use crate::run_store::SharedRunStore;
 use std::time::Instant;
 
+pub(crate) fn consumer_stage(node: &PlanNode) -> Option<String> {
+    let kind = node.payload().built_in_kind().filter(|kind| kind.is_test())?;
+    Some(match node.va_group() {
+        Some(group) => format!("v8.test.va.{}", group.index + 1),
+        None => kind.identity().to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod progress_tests;
 
@@ -492,16 +500,7 @@ async fn run_epoch(
             }
             if let Err(failure) = store.with(|store| {
                 let node = plan.node(&finished.id);
-                let consumer = node.and_then(|node| {
-                    let kind = node
-                        .payload()
-                        .built_in_kind()
-                        .filter(|kind| kind.is_test())?;
-                    Some(match node.va_group() {
-                        Some(group) => format!("v8.test.va.{}", group.index + 1),
-                        None => kind.identity().to_owned(),
-                    })
-                });
+                let consumer = node.and_then(consumer_stage);
                 if store.identity().is_some() {
                     store.record_cleanup_blocker(
                     &finished.id,
@@ -589,7 +588,14 @@ async fn run_epoch(
             // Release this completed attempt's locks before restoring a fresh
             // consumer. Other active workers and the prepared lease stay owned.
             drop(result.materialized);
-            match store.with(|store| store.cleanup_consumer_infobases(finished.id.as_str())) {
+            let cleanup = match consumer_stage(node) {
+                Some(consumer) => store.with(|store| {
+                    store.cleanup_consumer_infobases(&consumer)?;
+                    store.clear_test_statistics(finished.id.as_str())
+                }),
+                None => Ok(()),
+            };
+            match cleanup {
                 Ok(()) => {
                     let attempt = finished.attempt + 1;
                     let stage = GraphStage {

@@ -33,8 +33,9 @@ impl<'config, 'executor, 'context> GraphPipelineExecutor<'config, 'executor, 'co
 }
 
 impl PipelineStepExecutor<'_, '_, '_> {
-    pub(crate) fn enable_graph(&mut self) {
+    pub(crate) fn enable_graph(&mut self, plan: &crate::domain::Plan) {
         self.graph_mode = true;
+        self.test_stage_ids = test_stage_ids(plan);
     }
 }
 
@@ -92,10 +93,8 @@ impl GraphStepExecutor for GraphPipelineExecutor<'_, '_, '_> {
         };
         *pipeline.operation_log.lock().expect("stage log lock") = Some(log.clone());
         let kind = stage.node.payload().built_in_kind();
-        let mut consumer_stage = kind.map(StepKind::identity).unwrap_or(id.as_str()).to_owned();
-        if let Some(group) = stage.node.va_group() {
-            consumer_stage = format!("v8.test.va.{}", group.index + 1);
-        }
+        let consumer_stage = crate::scheduler::consumer_stage(&stage.node)
+            .unwrap_or_else(|| kind.map(StepKind::identity).unwrap_or(id.as_str()).to_owned());
         let outcome = match stage.node.payload() {
             StepPayload::BuiltIn { kind, timeout, .. } => match kind {
                 StepKind::Prepare => {
@@ -227,6 +226,8 @@ mod tests {
         checks: tokio::sync::Barrier,
         pushed: std::sync::atomic::AtomicUsize,
         syntax_infra: bool,
+        fail_first_yaxunit: bool,
+        yaxunit_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
@@ -271,6 +272,19 @@ mod tests {
                     if let Some(index) = args.iter().position(|arg| arg == "--junit-output") {
                         let junit = PathBuf::from(&args[index + 1]);
                         fs::create_dir_all(junit.parent().unwrap()).unwrap();
+                        let attempt = self.yaxunit_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if self.fail_first_yaxunit && attempt == 0 {
+                            fs::write(&junit, b"<testsuite tests=\"1\" failures=\"1\"><testcase name=\"unit\"><failure/></testcase></testsuite>").unwrap();
+                            return Ok(ProcessOutput {
+                                status: ProcessStatus::Exited(3),
+                                stdout: CapturedOutput {
+                                    text: include_str!("../../tests/fixtures/runner/test-failed.json").into(),
+                                    truncated: false,
+                                },
+                                stderr: CapturedOutput::default(),
+                                duration: Duration::from_millis(1),
+                            });
+                        }
                         fs::write(
                             junit,
                             b"<testsuite tests=\"1\"><testcase name=\"unit\"/></testsuite>",
@@ -325,19 +339,24 @@ mod tests {
 
     #[tokio::test]
     async fn expanded_graph_runs_prepare_and_tests_by_kind() {
-        runtime_lifecycle_form(false, false, false, true).await;
+        runtime_lifecycle_form(false, false, false, true, false).await;
     }
 
     #[tokio::test]
     async fn expanded_graph_resumes_with_persisted_identifiers() {
-        runtime_lifecycle_form(true, false, false, true).await;
+        runtime_lifecycle_form(true, false, false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn graph_retries_aliased_yaxunit_without_cancelling_other_checks() {
+        runtime_lifecycle_form(false, false, false, true, true).await;
     }
 
     async fn runtime_lifecycle_mode(resume: bool, syntax_infra: bool, legacy: bool) {
-        runtime_lifecycle_form(resume, syntax_infra, legacy, false).await;
+        runtime_lifecycle_form(resume, syntax_infra, legacy, false, false).await;
     }
 
-    async fn runtime_lifecycle_form(resume: bool, syntax_infra: bool, legacy: bool, expanded: bool) {
+    async fn runtime_lifecycle_form(resume: bool, syntax_infra: bool, legacy: bool, expanded: bool, retry_yaxunit: bool) {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         fs::create_dir_all(&project).unwrap();
@@ -371,6 +390,9 @@ mod tests {
                 "version: 2\nscheduling: {{max_parallel: 3}}\ninfobase: {{type: file, seed: '{}'}}\npipelines:\n  ci:\n    steps:\n      - {{id: prep, step: v8.prepare}}\n      - {{id: syntax, step: v8.syntax, needs: [prep]}}\n      - {{id: unit, step: v8.test.yaxunit, needs: [prep]}}\n      - {{id: smoke, step: v8.test.va, block: checks, needs: [syntax]}}\n      - {{id: sales, step: v8.test.va, block: business, needs: [unit]}}\n      - {{id: report, step: report.publish, needs: [checks, business]}}\n      - {{id: finish, step: v8.cleanup}}\n",
                 seed.display(),
             )
+        } else { yaml };
+        let yaml = if retry_yaxunit {
+            yaml.replace("id: unit, step: v8.test.yaxunit, needs: [prep]", "id: unit, step: v8.test.yaxunit, needs: [prep], retry: 1")
         } else { yaml };
         let mut config = crate::config::resolve_config(
             serde_yaml::from_str(&yaml).unwrap(),
@@ -464,6 +486,8 @@ mod tests {
             checks: tokio::sync::Barrier::new(if legacy || expanded { 1 } else { 3 }),
             pushed: Default::default(),
             syntax_infra,
+            fail_first_yaxunit: retry_yaxunit,
+            yaxunit_calls: Default::default(),
         };
         let context = ExecutorContext::Local(
             LocalExecutor::prepare(
@@ -487,7 +511,7 @@ mod tests {
         let checks = GraphPipelineExecutor::new(&config, &context, "graph".into());
         let mut serial = PipelineStepExecutor::new(&config, &context, "graph".into()).unwrap();
         if !legacy {
-            serial.enable_graph();
+            serial.enable_graph(&plan);
         }
         let resumed_plan;
         let plan = if resume {
@@ -517,7 +541,7 @@ mod tests {
                 &resumed_plan,
             )
             .unwrap();
-            serial.enable_graph();
+            serial.enable_graph(&resumed_plan);
             &resumed_plan
         } else {
             &plan
@@ -546,6 +570,9 @@ mod tests {
             assert_eq!(result.exit_code(), crate::domain::AppExitCode::Success, "{:?}", result.outcomes());
             for id in ["prep", "syntax", "unit", "smoke", "sales", "report", "finish", "v8.test.va.barrier.checks", "v8.test.va.barrier.business"] {
                 assert!(matches!(result.outcome(&StepId::new(id)), Some(StepExecutionOutcome::Succeeded)), "{id}: {:?}", result.outcomes());
+            }
+            if retry_yaxunit {
+                assert_eq!(port.yaxunit_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
             }
             return;
         }

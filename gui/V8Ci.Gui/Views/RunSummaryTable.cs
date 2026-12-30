@@ -138,7 +138,8 @@ public sealed class RunSummaryTable : UserControl
     }
 
     private FrameworkElement Count(RunTestRow row, long? count, string category, object? focused) =>
-        count > 0 && !row.IsVanessaTotal ? Link(row, Label(count), category, focused) :
+        (count > 0 || row.HasSyntaxRemarks && category == "errors") && !row.IsVanessaTotal
+            ? Link(row, Label(count), category, focused) :
             Text(Label(count), count > 0, count > 0 ? RunAppearance.Bad : RunAppearance.Muted);
 
     private Button Link(RunTestRow row, string label, string category, object? focused)
