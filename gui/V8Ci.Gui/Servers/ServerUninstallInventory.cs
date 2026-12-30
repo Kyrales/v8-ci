@@ -42,11 +42,15 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
                         + JsonSerializer.Serialize(references), [], null)
                     : new Resource("image", id, "", [], "Принадлежность образа требует дополнительной проверки."));
             var volumes = (containers.Volumes ?? []).Select(pair =>
-                new Resource("volume", pair.Key, ServerUninstall.DockerResourceEvidencePrefix + pair.Value.Proof, [], null));
+                pair.Value.Proof is { } proof
+                    ? new Resource("volume", pair.Key, ServerUninstall.DockerResourceEvidencePrefix + proof, [], null)
+                    : new Resource("volume", pair.Key, "", [], "Принадлежность тома v8-ci не подтверждена."));
+            var networks = (containers.Networks ?? []).Select(pair =>
+                new Resource("network", pair.Key, "", [], $"Сеть «{pair.Value}» сохранена. Принадлежность v8-ci не подтверждена."));
             return storage with
             {
                 EngineId = images.EngineId, Local = true,
-                Items = ServerUninstallDocker.Merge([.. storage.Items, .. items, .. volumes], containers.Containers,
+                Items = ServerUninstallDocker.Merge([.. storage.Items, .. items, .. volumes, .. networks], containers.Containers,
                     containers.Volumes),
                 Containers = containers.Containers,
                 Volumes = containers.Volumes ?? [],
@@ -64,6 +68,7 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
         var roots = new SortedSet<string>(StringComparer.Ordinal) { StorageRoot };
         var errors = new List<string>();
         var items = new List<Resource>();
+        Dictionary<string, string> managedRoots = [];
         string AddPath(string value)
         {
             var path = ServerSsh.ValidateAbsolutePath(value).TrimEnd('/');
@@ -95,7 +100,8 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
             if (policyDocument.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
                 throw new InvalidDataException("Сервер вернул некорректную политику.");
             var policyText = policyDocument.GetString();
-            foreach (var root in ServerProjectFilesTimers.PolicyRoots(policyText, strict: true))
+            managedRoots = ServerProjectFilesTimers.ManagedRoots(policyText, strict: true);
+            foreach (var root in managedRoots.Values)
                 AddPath(root);
             if (ServerProjectFilesTimers.DurableLockRoot(policyText, strict: true) is { } locks)
                 AddPath(locks);
@@ -129,6 +135,8 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
             errors.AddRange(report.Errors);
             foreach (var timer in report.Timers)
             {
+                if (timer.ServiceActive)
+                    errors.Add($"Выполняется задание очистки {timer.Service}. Дождитесь его завершения.");
                 var dependencies = new[] { timer.Service, timer.ScriptPath }.OfType<string>().ToArray();
                 var evidence = timer.ManagedFiles && timer.Evidence is { Length: > 0 }
                     ? ServerUninstall.TimerEvidencePrefix + JsonSerializer.Serialize(new
@@ -146,7 +154,7 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
         }
 
         return new(profile.HostKeyFingerprint, "", false, roots.ToArray(), items.ToArray(),
-            errors.Distinct(StringComparer.Ordinal).ToArray());
+            errors.Distinct(StringComparer.Ordinal).ToArray()) { ManagedRoots = managedRoots };
     }
 
     private async Task<T> ProbeAsync<T>(object payload, string script, CancellationToken ct)
@@ -161,9 +169,9 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
 
     private sealed record TimerReport(Timer[]? Timers, string[]? Errors);
     private sealed record Timer(string Unit, string Service, string? ScriptPath, string? Evidence,
-        bool ManagedFiles, string? ScriptHash);
+        bool ManagedFiles, string? ScriptHash, bool ServiceActive);
     private sealed record DockerReport(string EngineId, bool Local, string[]? Ids, string[]? SharedIds,
         ServerUninstallDocker.Container[]? Containers, bool Partial, string[]? Errors, string? ScannerId,
         string[]? ScannerTags, Dictionary<string, string[]>? Managed, Dictionary<string, string[]>? Scanners,
-        Dictionary<string, ServerUninstallDocker.Volume>? Volumes);
+        Dictionary<string, ServerUninstallDocker.Volume>? Volumes, Dictionary<string, string>? Networks);
 }

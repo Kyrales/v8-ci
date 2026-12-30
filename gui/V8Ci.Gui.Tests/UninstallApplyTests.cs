@@ -13,10 +13,10 @@ public sealed class UninstallApplyTests
     {
         var source = DockerRecipeTemplate.Render("uninstall-files.py", new Dictionary<string, string>(), false);
         var harness = "source=" + JsonSerializer.Serialize(source) + "\n" + """
-import hashlib, json, os, pathlib, subprocess, sys, tempfile
+import hashlib, json, os, pathlib, subprocess, sys, tempfile, uuid
 api={}
 exec(source, api)
-with tempfile.TemporaryDirectory() as location:
+with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as location:
  root=pathlib.Path(location)
  assert list(api['walk_tree'](str(root/'absent')))==[]
  gate=root/'layout.lock'
@@ -51,9 +51,56 @@ with tempfile.TemporaryDirectory() as location:
  installed_files=api['installation_inventory'](str(binary),str(policy),expected_policy,{'v8-ci-clean.service'})
  assert set(installed_files)=={str(binary)},installed_files
  def other_service(*args):
-  return 'v8-ci-other.service enabled' if args[0]=='list-unit-files' else f'ExecStart={binary} --policy other.yaml clean'
+  return 'external-worker.service enabled' if args[0]=='list-unit-files' else f'ExecStart={binary} --policy other.yaml clean'
  api['systemctl']=other_service
- assert api['installation_inventory'](str(binary),str(policy),expected_policy,{'v8-ci-clean.service'})=={}
+ assert api['has_other_service'](str(binary),str(policy),{'v8-ci-clean.service'})
+ direct=root/'direct'
+ project=direct/('c'*64)
+ run=project/str(uuid.uuid4())
+ workspace=run/'workspace'; workspace.mkdir(parents=True)
+ (workspace/'config.yaml').write_text('config')
+ (run/'policy.yaml').write_text('policy')
+ (run/'exit.txt').write_text('0')
+ (run/'submission.json').write_text(json.dumps(dict(Version=1,Id=run.name,Root=str(run),
+     ConfigurationPath=str(workspace/'config.yaml'),PolicyPath=str(run/'policy.yaml'))))
+ assert list(api['direct_runs'](str(direct)))==[str(run)]
+ snapshot=api['run_tree'](str(run))
+ (run/'unexpected').write_text('new')
+ api['docker_sources']=lambda engine, removing=(): set()
+ try:
+  list(api['remove_runs']({str(run):snapshot},'engine'))
+ except ValueError:
+  assert run.exists()
+ else:
+  raise AssertionError('changed run accepted')
+ (run/'unexpected').unlink()
+ assert list(api['remove_runs']({str(run):snapshot},'engine'))==[str(run)]
+ assert not run.exists()
+ pipeline=root/'managed-ci'/('b'*64)/'42'
+ run=pipeline/str(uuid.uuid4()); run.mkdir(parents=True)
+ (pipeline/'.index').mkdir()
+ (pipeline/'.leases').mkdir()
+ index=pipeline/'.index'/(run.name+'.json'); index.write_text('index')
+ lease=pipeline/'.leases'/(run.name+'.lock'); lease.touch()
+ (run/'run.json').write_text('{"lifecycle":{"phase":"terminal"}}')
+ managed=root/'managed-ci'
+ original=api['subprocess'].check_output
+ def clean_preview(args, **kwargs):
+  assert args[-6:]==['--root-id','primary','--older-than','1s','--dry-run','--json']
+  return json.dumps(dict(protocol=1,command='clean',dry_run=True,complete=True,
+      roots=[dict(root_id='primary',path=str(managed),kind='managed')],
+      actions=[dict(path=str(run),root_id='primary',outcome='would-remove')]))
+ api['subprocess'].check_output=clean_preview
+ try:
+  assert list(api['managed_runs'](dict(ManagedRoots={'primary':str(managed)},
+      BinaryPath=str(binary),PolicyPath=str(policy))))==[str(run)]
+ finally:
+  api['subprocess'].check_output=original
+ snapshot=api['run_tree'](str(run),True)
+ assert set(snapshot['Ancillary'])=={str(index),str(lease)}
+ assert api['run_evidence'](snapshot)['Managed']
+ assert list(api['remove_runs']({str(run):snapshot},'engine'))==[str(run)]
+ assert not (run.exists() or index.exists() or lease.exists())
  alias=root/'legacy.lock'
  os.link(gate,alias)
  gate_paths=(str(gate),str(alias))

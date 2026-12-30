@@ -9,6 +9,7 @@ internal static class ServerUninstallPlan
     internal sealed record Inventory(string HostKey, string EngineId, bool Local, string[] Roots, Resource[] Items, string[] Errors)
     {
         internal ServerUninstallDocker.Container[] Containers { get; init; } = [];
+        internal Dictionary<string, string> ManagedRoots { get; init; } = [];
         internal IReadOnlyDictionary<string, ServerUninstallDocker.Volume> Volumes { get; init; } =
             new Dictionary<string, ServerUninstallDocker.Volume>();
     }

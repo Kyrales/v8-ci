@@ -5,10 +5,12 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
 import urllib.parse
+import uuid
 
 def open_parent(path, scope=None):
     parts = path.split('/')
@@ -427,6 +429,161 @@ def idle_direct_metadata():
         files.update(metadata)
     return files
 
+def direct_runs(root):
+    for folder, directories, entries, fd in walk_tree(root):
+        relative = folder[len(root):].strip('/')
+        if not relative:
+            continue
+        parts = relative.split('/')
+        if len(parts) == 1:
+            if not re.fullmatch(r'[\w.-]{1,120}', relative) or relative.startswith('.'):
+                directories.clear()
+            elif not re.fullmatch(r'[a-f0-9]{64}', relative):
+                try:
+                    marker = json.loads(read_metadata(folder + '/.project.json', 65536))
+                    if not isinstance(marker.get('identity'), str) or not marker['identity'].strip():
+                        directories.clear()
+                except (FileNotFoundError, ValueError, AttributeError):
+                    directories.clear()
+            continue
+        directories.clear()
+        if len(parts) != 2 or not {'submission.json', 'exit.txt'} <= set(entries):
+            continue
+        try:
+            record = json.loads(read_metadata(folder + '/submission.json', 65536))
+            run_id = record['Id']
+            if str(uuid.UUID(run_id)) != run_id or record['Version'] != 1 or record['Root'] != folder:
+                continue
+            if parts[-1] != run_id and not re.fullmatch(r'\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?', parts[-1]):
+                continue
+            int(read_metadata(folder + '/exit.txt', 128))
+            for key, base in (('ConfigurationPath', folder + '/workspace/'), ('PolicyPath', folder + '/')):
+                path = record[key]
+                if not path.startswith(base) or os.path.realpath(path) != path:
+                    raise ValueError('Unconfirmed direct run')
+                if os.path.lexists(path):
+                    file_identity(path, scope=folder)
+            yield folder
+        except (FileNotFoundError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+
+def managed_runs(request):
+    if not request.get('ManagedRoots'):
+        return
+    binary, policy = request['BinaryPath'], request['PolicyPath']
+    if not os.path.lexists(binary) or not os.path.lexists(policy):
+        return
+    identity = file_identity(binary)
+    if identity[1][2] != 0 or identity[1][3] & 0o022 or not is_v8ci_binary(binary, identity):
+        raise ValueError('Unconfirmed cleanup binary')
+    for path in (binary, policy):
+        parent = path
+        while parent != '/':
+            info = os.lstat(parent)
+            if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+                raise ValueError('Untrusted managed cleanup path')
+            parent = os.path.dirname(parent)
+    for root_id, root in request['ManagedRoots'].items():
+        if not os.path.isdir(root):
+            continue
+        command = [binary, '--policy', policy, 'clean', '--root-id', root_id, '--older-than', '1s', '--dry-run', '--json']
+        output = subprocess.check_output(command, cwd='/', text=True, timeout=90)
+        report = json.loads(output)
+        if (report['protocol'] != 1 or report['command'] != 'clean' or report['dry_run'] is not True
+                or report['complete'] is not True
+                or report['roots'] != [{'root_id': root_id, 'path': root, 'kind': 'managed'}]):
+            raise ValueError('Unconfirmed managed cleanup report')
+        for action in report['actions']:
+            path = action['path']
+            if (action['root_id'] != root_id or action['outcome'] != 'would-remove'
+                    or not path.startswith(root.rstrip('/') + '/')
+                    or not re.fullmatch(r'[a-f0-9]{64}/[A-Za-z0-9._-]+/[a-f0-9-]{36}', path[len(root.rstrip('/')) + 1:])
+                    or os.path.realpath(path) != path):
+                raise ValueError('Unconfirmed managed run path')
+            state = json.loads(read_metadata(path + '/run.json', 4 * 1024 * 1024))
+            if state.get('lifecycle', {}).get('phase') == 'terminal':
+                yield path
+
+def run_tree(path, managed=False):
+    folders, files = [], {}
+    with open_tree(path) as tree:
+        for folder, directories, entries, fd in tree:
+            if not folders:
+                device = mount_id(fd)
+                owner = os.fstat(fd).st_uid
+                parent, _ = open_parent(path)
+                try:
+                    if mount_id(parent) != device:
+                        raise ValueError('Run directory is mounted')
+                finally:
+                    os.close(parent)
+            if mount_id(fd) != device or os.fstat(fd).st_uid != owner:
+                raise ValueError('Run contains a mounted or foreign directory')
+            folders.append(folder)
+            for name in directories:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode):
+                    raise ValueError('Run contains a redirected directory')
+            for name in entries:
+                file = identity_at(fd, name)
+                if file[1][2] != owner:
+                    raise ValueError('Run contains a foreign file')
+                files[folder + '/' + name] = file
+    ancillary = {}
+    if managed:
+        parent, name = os.path.split(path)
+        for side in (parent + '/.index/' + name + '.json', parent + '/.leases/' + name + '.lock'):
+            try:
+                ancillary[side] = file_identity(side, scope=parent)
+            except FileNotFoundError:
+                pass
+    elif folders:
+        parent, name = os.path.split(path)
+        neighbors = set(os.listdir(parent)) - {name, '.launch.lock', '.project.json'}
+        if not neighbors:
+            for side in (parent + '/.project.json', parent + '/.launch.lock'):
+                try:
+                    ancillary[side] = file_identity(side, scope=parent)
+                except FileNotFoundError:
+                    pass
+    return {'Folders': sorted(folders), 'Files': files, 'Ancillary': ancillary, 'Managed': managed}
+
+def run_inventory(request):
+    direct = {request['StateRoot'].rstrip('/') + '/direct', '/srv/v8-ci/direct'}
+    result = {}
+    managed = set(managed_runs(request))
+    for path in managed | {run for root in direct for run in direct_runs(root)}:
+        try:
+            result[path] = run_evidence(run_tree(path, path in managed))
+        except ValueError:
+            result[path] = None
+    return result
+
+def run_evidence(snapshot):
+    digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {'Digest': digest, 'Managed': snapshot['Managed'], 'Ancillary': sorted(snapshot['Ancillary'])}
+
+def remove_runs(runs, engine):
+    for root, snapshot in runs.items():
+        if run_tree(root, snapshot['Managed']) != snapshot:
+            raise ValueError('Run changed')
+        assert_not_mounted([root, *snapshot['Ancillary']], engine)
+        proof = {'submission.json', 'exit.txt', 'identity.json', 'ci-context.json', 'run.json'}
+        for path, identity in sorted(snapshot['Files'].items(), key=lambda item: (
+                os.path.dirname(item[0]) == root and os.path.basename(item[0]) in proof, item[0])):
+            if not remove_file(path, identity, scope=root):
+                raise ValueError('Run changed')
+        remove_empty_folders(dict.fromkeys(snapshot['Folders'], root), docker_sources(engine))
+        if os.path.lexists(root):
+            raise ValueError('Run directory remains')
+        for path, identity in snapshot['Ancillary'].items():
+            if not remove_file(path, identity, scope=os.path.dirname(root)):
+                raise ValueError('Run index or lease changed')
+        if not snapshot['Managed']:
+            parent = os.path.dirname(root)
+            remove_empty_folders({parent: parent}, docker_sources(engine))
+        yield root
+
 DISTRIBUTION_GATES = {
     '/srv/v8-ci/locks/inputs.lock': '/srv/v8-ci/.input-store.lock',
     '/srv/v8-ci/locks/system-inputs.lock': '/srv/v8-ci/.system-inputs.lock',
@@ -741,16 +898,103 @@ def is_v8ci_binary(path, identity):
     return len(contents) <= 64 * 1024 * 1024 and contents.startswith(b'\x7fELF') and b'v8-ci ' in contents
 
 def has_other_service(binary, policy, services):
+    names = service_names() - set(services)
+    return any(binary in text or policy in text for text in service_texts(names))
+
+def service_names():
     listed = systemctl('list-unit-files', '--type=service', '--no-legend', '--no-pager')
-    names = [line.split()[0] for line in listed.splitlines()
-             if line.split() and line.split()[0].startswith('v8-ci-') and line.split()[0] not in services]
-    return any(binary in text or policy in text for text in
-               (systemctl('cat', name, '--no-pager') for name in names))
+    return {parts[0] for line in listed.splitlines() if (parts := line.split())
+            and not (len(parts) > 1 and parts[1] in ('masked', 'masked-runtime', 'alias'))}
+
+def service_texts(names):
+    names = sorted(names)
+    for offset in range(0, len(names), 64):
+        yield systemctl('cat', '--no-pager', '--', *names[offset:offset + 64])
+
+def maintenance_issue():
+    if os.path.lexists('/usr/local/bin/v8-ci') and not os.path.lexists(RUNTIME_GATE):
+        return ('Блокировка обслуживания прежней установки отсутствует. '
+                'Обновите v8-ci на сервере и повторите обследование.')
+    try:
+        with storage_gate() as directory, maintenance_gate(directory):
+            pass
+    except BlockingIOError:
+        return 'На сервере занят доступ к данным v8-ci. Дождитесь завершения запуска или обслуживания.'
+    except (OSError, ValueError):
+        return 'Не удалось проверить блокировку обслуживания v8-ci.'
+
+def orphan_cleanup_files(request, planned_services):
+    binary, policy = request['BinaryPath'], request['PolicyPath']
+    state = request['StateRoot'].rstrip('/')
+    identity = hashlib.sha256((binary + '\0' + policy).encode()).hexdigest()[:16]
+    direct_id = hashlib.sha256('|'.join((state + '/direct', binary, request['Username'])).encode()).hexdigest()[:16]
+    allowed = {'v8-ci-clean-' + identity: False, 'v8-ci-direct-clean-' + direct_id: True}
+    if request.get('StandardPaths'):
+        allowed.update({'v8-ci-clean': False, 'v8-ci-direct-clean': True})
+    names = service_names()
+    files = {}
+    orphan_services = set()
+    for stem, direct in allowed.items():
+        service = stem + '.service'
+        if (service not in names or service in planned_services or os.path.lexists('/etc/systemd/system/' + stem + '.timer')
+                or systemctl('show', service, '--property=TriggeredBy', '--value')):
+            continue
+        path = '/etc/systemd/system/' + service
+        try:
+            lines = read_metadata(path, 65536).decode().splitlines()
+            description = 'v8-ci direct SSH run retention' if direct else 'v8-ci managed state retention'
+            if lines[:4] != ['[Unit]', 'Description=' + description, '[Service]', 'Type=oneshot']:
+                continue
+            commands = [shlex.split(line[10:].replace('$$', '$')) for line in lines[4:] if line.startswith('ExecStart=')]
+            if not commands or any(not line.startswith(('ExecStart=', 'User=', 'TimeoutStartSec='))
+                                   for line in lines[4:]):
+                continue
+            if direct:
+                if len(commands) != 1 or len(commands[0]) != 2 or commands[0][0] != '/usr/bin/python3':
+                    continue
+                if not confirmed_cleanup_script(commands[0][1], binary, state, request.get('Sweep')):
+                    continue
+            elif any(args[:5] != [binary, '--policy', policy, 'clean', '--older-than']
+                     or len(args) != 8 or not re.fullmatch(r'[1-9][0-9]*h', args[5])
+                     or args[6] != '--root-id' for args in commands):
+                continue
+            if systemctl('show', service, '--property=FragmentPath', '--value') != path or systemctl(
+                    'show', service, '--property=DropInPaths', '--value'):
+                continue
+            if systemctl('show', service, '--property=ActiveState', '--value') not in ('inactive', 'failed'):
+                raise BlockingIOError('Cleanup is running')
+            info = file_identity(path)
+            if info[1][2] == 0 and not info[1][3] & 0o022:
+                files[path] = info
+                orphan_services.add(service)
+        except (FileNotFoundError, ValueError):
+            continue
+    candidates = ['/etc/v8-ci/v8-ci-direct-clean-' + direct_id + '.py']
+    if request.get('StandardPaths'):
+        candidates.append('/etc/v8-ci/direct-clean.py')
+    for path in candidates:
+        if confirmed_cleanup_script(path, binary, state, request.get('Sweep')) and not any(
+                path in text for text in service_texts(names - orphan_services)):
+            files[path] = file_identity(path)
+    return files
+
+def confirmed_cleanup_script(path, binary, state, sweep):
+    if not sweep or not re.fullmatch(r'/etc/v8-ci/(?:v8-ci-direct-clean-[a-f0-9]{16}|direct-clean)\.py', path):
+        return False
+    try:
+        identity = file_identity(path)
+        text = read_metadata(path, 1048576).decode()
+        lines = text.splitlines(keepends=True)
+        return (identity[1][2] == 0 and not identity[1][3] & 0o022 and len(lines) > 3
+                and lines[0].startswith('ROOT=') and json.loads(lines[0][5:]) == state + '/direct'
+                and lines[1].startswith('BINARY=') and json.loads(lines[1][7:]) == binary
+                and re.fullmatch(r'DAYS=[1-9][0-9]*', lines[2].strip())
+                and ''.join(lines[3:]).strip() == sweep.strip())
+    except (FileNotFoundError, ValueError):
+        return False
 
 def installation_inventory(binary, policy, bootstrap_hash, services):
     try:
-        if has_other_service(binary, policy, services):
-            return {}
         files = {}
         try:
             identity = file_identity(policy)
@@ -917,6 +1161,7 @@ def lock_legacy_workers(stack):
                         seen.add(identity)
                 finally:
                     os.close(parent)
+    return seen
 
 def assert_no_staging():
     root = '/srv/v8-ci/ci-image-builds'
@@ -939,7 +1184,7 @@ def remove_timers(planned, removed):
     try:
         for entry, files in planned:
             unit = entry['Unit']
-            if systemctl('show', entry['Service'], '--property=ActiveState', '--value') != 'inactive':
+            if systemctl('show', entry['Service'], '--property=ActiveState', '--value') not in ('inactive', 'failed'):
                 raise ValueError('Cleanup is running')
             if timer_files(entry) != files:
                 raise ValueError('Cleanup unit changed')
@@ -981,7 +1226,7 @@ def apply(request, root):
     try:
         expected = request['Files']
         with storage_gate() as storage_fd, maintenance_gate(storage_fd) as gate, contextlib.ExitStack() as stack:
-            lock_legacy_workers(stack)
+            held_workers = lock_legacy_workers(stack)
             engine = request['EngineId']
             installation = request['Installation']
             scanner_gate = None
@@ -999,17 +1244,48 @@ def apply(request, root):
             assert_no_staging()
             planned = [(entry, timer_files(entry)) for entry in request['Timers']]
             services = {entry['Service'] for entry, _ in planned}
-            if installation and installation_inventory(request['BinaryPath'], request['PolicyPath'],
-                    request.get('BootstrapPolicyHash'), services) != installation:
-                raise ValueError('Installation changed')
+            orphaned = request.get('Orphaned', {})
+            runs = {}
+            for path, evidence in request.get('Runs', {}).items():
+                snapshot = run_tree(path, evidence['Managed'])
+                if run_evidence(snapshot) != evidence:
+                    raise ValueError('Run changed')
+                runs[path] = snapshot
+                legacy_gates = ([name for name in snapshot['Ancillary'] if name.endswith('.lock')]
+                                if snapshot['Managed'] else
+                                [os.path.dirname(path) + '/.launch.lock', path + '/worker.lock'])
+                for lock_path in legacy_gates:
+                    try:
+                        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                        lock = stack.enter_context(os.fdopen(fd, 'rb'))
+                        info = os.fstat(fd)
+                        if not stat.S_ISREG(info.st_mode):
+                            raise ValueError('Unconfirmed run lock')
+                        key = (info.st_dev, info.st_ino)
+                        if key not in held_workers:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            held_workers.add(key)
+                    except FileNotFoundError:
+                        if snapshot['Managed']:
+                            raise
+            orphans = orphan_cleanup_files(request, services) if orphaned else {}
+            if any(orphans.get(path) != identity for path, identity in orphaned.items()):
+                raise ValueError('Cleanup remnants changed')
+            services.update(os.path.basename(path) for path in orphaned if path.endswith('.service'))
+            if installation:
+                if has_other_service(request['BinaryPath'], request['PolicyPath'], services):
+                    raise ValueError('Another service uses the selected installation')
+                if installation_inventory(request['BinaryPath'], request['PolicyPath'],
+                        request.get('BootstrapPolicyHash'), services) != installation:
+                    raise ValueError('Installation changed')
             docker_resources = request.get('DockerResources', [])
             container_ids = {entry['ResourceId'] for entry in docker_resources if entry['Kind'] == 'container'}
             for entry in docker_resources:
                 docker_operation(request['ImageScript'], entry, engine, gate, True)
             script_paths = [entry['ScriptPath'] for entry, _ in planned if entry['ScriptPath'] is not None]
             assert_not_mounted([path for _, files in planned for path, _ in files] + script_paths
-                               + list(expected) + list(installation), engine, container_ids)
-            if any(systemctl('show', entry['Service'], '--property=ActiveState', '--value') != 'inactive'
+                               + list(expected) + list(installation) + list(orphaned) + list(runs), engine, container_ids)
+            if any(systemctl('show', entry['Service'], '--property=ActiveState', '--value') not in ('inactive', 'failed')
                    for entry, _ in planned):
                 raise ValueError('Cleanup is running')
             for entry in sorted(docker_resources, key=lambda item: item['Kind']):
@@ -1021,6 +1297,7 @@ def apply(request, root):
                 docker_operation(request['ImageScript'], entry, engine, gate, True, scanner_gate)
             for entry, _ in planned:
                 systemctl('disable', '--now', entry['Unit'])
+            removed.extend(remove_runs(runs, engine))
             for entry in request['Images']:
                 removed.append(docker_operation(request['ImageScript'], entry, engine, gate, False, scanner_gate))
             receipts = [path for path in expected if path.startswith('/srv/v8-ci/offline-cache/') and path.endswith('.image')]
@@ -1033,6 +1310,14 @@ def apply(request, root):
             assert_no_legacy_lock_users(expected)
             remove_distributions(expected, removed)
             remove_timers(planned, removed)
+            for path, identity in sorted(orphaned.items(), key=lambda item: item[0].endswith('.py')):
+                if path.endswith('.py') and any(path in text for text in service_texts(service_names())):
+                    raise ValueError('Another service uses the selected cleanup script')
+                if not remove_file(path, identity):
+                    raise ValueError('Cleanup remnant changed')
+                removed.append(path)
+                if path.endswith('.service'):
+                    systemctl('daemon-reload')
             for path, identity in sorted(installation.items(), key=lambda item: item[0] != request.get('BinaryPath')):
                 if not remove_file(path, identity):
                     raise ValueError('Installation file changed')
@@ -1130,12 +1415,30 @@ def prune_empty_installation(engine):
 
 if globals().get('__name__') == '__main__':
     software_root = '/srv/v8-ci/inputs/software'
+    if request['Mode'] != 'apply' and (issue := maintenance_issue()):
+        print(json.dumps({'Files': {}, 'Removed': [], 'Issue': issue}, ensure_ascii=False))
+        sys.exit(0)
+    services = set(request.get('Services', []))
+    orphans = {}
+    if request['Mode'] != 'apply' and request.get('InspectInstallation'):
+        orphans = orphan_cleanup_files(request, services)
+        services.update(os.path.basename(path) for path in orphans if path.endswith('.service'))
     result = apply(request, software_root) if request['Mode'] == 'apply' else {
         'Files': managed_inputs(software_root, request['EngineId'], request['Images'], request.get('Bases', [])), 'Removed': [],
+        'Orphaned': orphans,
+        'Runs': run_inventory(request),
         'Installation': installation_inventory(request['BinaryPath'], request['PolicyPath'],
-                                              request.get('BootstrapPolicyHash'), set(request.get('Services', [])))
+                                              request.get('BootstrapPolicyHash'), services)
         if request.get('InspectInstallation') else {}}
     if request['Mode'] != 'apply' and request.get('StandardPaths') and (
             result['Installation'] or not os.path.lexists('/usr/local/bin/v8-ci')):
         result['Files'].update(installer_residue())
+    if request['Mode'] != 'apply' and result['Installation']:
+        try:
+            if has_other_service(request['BinaryPath'], request['PolicyPath'], services):
+                result['InstallationKeepReason'] = 'Файлы установки используются другой системной службой.'
+        except subprocess.SubprocessError:
+            result['InstallationKeepReason'] = 'Не удалось проверить ссылки из системных служб.'
+        if result.get('InstallationKeepReason'):
+            result['Files'].pop(INSTALL_LOCK, None)
     print(json.dumps(result, ensure_ascii=False))

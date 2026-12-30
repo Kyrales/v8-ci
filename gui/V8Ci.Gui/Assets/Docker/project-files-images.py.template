@@ -304,14 +304,22 @@ if p['Mode']=='containers':
     Networks=network_ids,Evidence=managed_resource('container',row)))
   except (ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError): partial=True
  for volume in query(['volume','ls','--quiet']).splitlines():
-  if not volume.startswith(('v8-ci-prepare-','v8-ci-sonar-')): continue
+  if not volume.startswith('v8-ci-'): continue
   if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*',volume): raise ValueError('Invalid volume name')
   try:
    row=volume_data(volume)
    proof=managed_resource('volume',row)
-   if proof: volumes[volume]=dict(Proof=proof,Mountpoint=os.path.realpath(row['Mountpoint']))
+   volumes[volume]=dict(Proof=proof,Mountpoint=os.path.realpath(row['Mountpoint']))
   except (ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError): partial=True
- print(json.dumps(dict(EngineId=engine,Local=local,Containers=rows,Volumes=volumes,Partial=partial)))
+ networks={}
+ for line in query(['network','ls','--no-trunc','--format','{{.ID}}\t{{.Name}}']).splitlines():
+  identity,separator,name=line.partition('\t')
+  if not separator or not re.fullmatch(r'[a-f0-9]{64}',identity) or not name:
+   partial=True
+   continue
+  if name not in ('bridge','host','none'):
+   networks[identity]=name
+ print(json.dumps(dict(EngineId=engine,Local=local,Containers=rows,Volumes=volumes,Networks=networks,Partial=partial)))
 elif p['Mode']=='list':
  sizes={};partial=False;strict=p.get('RequireLocal',False)
  for line in query(['image','ls','--no-trunc','--format','{{.ID}}\t{{.Size}}']).splitlines():

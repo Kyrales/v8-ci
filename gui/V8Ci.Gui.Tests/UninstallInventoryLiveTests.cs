@@ -211,6 +211,30 @@ public sealed class UninstallInventoryLiveTests
             await CanCancelSystemMaintenanceOnPinnedServer();
             await BuildsAcceptanceProjectAndKeepsDistributions();
         }
+        var reviewFixture = Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_REVIEW") == "1";
+        const string directRun = "/srv/v8-ci/direct/issue47-review/89a3baa5-14a5-43d1-b68b-5dbfa7a9e403";
+        const string orphanService = "/etc/systemd/system/v8-ci-direct-clean.service";
+        if (reviewFixture)
+        {
+            var prepared = await ssh.RunAsync("""
+                set -eu
+                test "$(systemd-detect-virt --container)" = lxc
+                systemctl disable --now v8-ci-direct-clean.timer
+                rm -- /etc/systemd/system/v8-ci-direct-clean.timer
+                systemctl daemon-reload
+                project=/srv/v8-ci/direct/issue47-review
+                run=$project/89a3baa5-14a5-43d1-b68b-5dbfa7a9e403
+                umask 077
+                mkdir -p -- "$run/workspace"
+                printf '%s\n' '{"identity":"C:/issue47/review"}' > "$project/.project.json"
+                printf '{"Version":1,"Id":"%s","Root":"%s","ConfigurationPath":"%s/workspace/config.yaml","PolicyPath":"%s/policy.yaml"}\n' \
+                    "${run##*/}" "$run" "$run" "$run" > "$run/submission.json"
+                printf '%s\n' 0 > "$run/exit.txt"
+                printf '%s\n' log > "$run/workspace/execution.log"
+                touch "$run/workspace/config.yaml" "$run/policy.yaml" "$run/worker.lock" "$project/.launch.lock"
+                """, ct);
+            Assert.True(prepared.ExitCode == 0, prepared.Error);
+        }
         if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_REAL_SCANNER") == "1")
         {
             var pulled = await ssh.RunAsync("docker pull sonarsource/sonar-scanner-cli:latest", ct,
@@ -352,6 +376,11 @@ public sealed class UninstallInventoryLiveTests
         }
         var before = await service.PreviewAsync(ct);
         Assert.Empty(before.Blockers);
+        if (reviewFixture)
+        {
+            Assert.Contains(before.Remove, item => item.Id == directRun);
+            Assert.Contains(before.Remove, item => item.Id == orphanService);
+        }
         if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_DOCKER_RESOURCES") == "1")
         {
             Assert.Contains(before.Remove, item => item.Kind == "volume" && item.Id == ownedVolume);

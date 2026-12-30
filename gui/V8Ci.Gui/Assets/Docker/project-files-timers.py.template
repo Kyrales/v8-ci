@@ -86,6 +86,7 @@ for line in checked('systemctl','list-unit-files','--type=timer','--no-legend','
     if not strict and not re.search(r'\d{4}-\d{2}-\d{2}',next_run): continue
     row=dict(Unit=name,Service=service,Retention=retention,Calendar=calendar,Next=next_run,Active=active,Root=root,RootId=root_id,Policy=policy,Timezone=timezone,ScriptPath=script_path)
     if strict:
+     row['ServiceActive']=checked('systemctl','show',service,'--property=ActiveState','--value') not in ('inactive','failed')
      row['Evidence']=hashlib.sha256((timer_content+'\0'+service_content).encode()).hexdigest()
      timer_path='/etc/systemd/system/'+name
      service_path='/etc/systemd/system/'+service

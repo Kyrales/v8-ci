@@ -31,6 +31,7 @@ def run(args, **kw):
  elif args[1:3]==['volume','ls']: output='data'
  elif args[1:3]==['volume','inspect']: output=json.dumps([dict(Name='data',Options=dict(device='/srv/device'))])
  elif args[1:3]==['network','inspect']: return types.SimpleNamespace(returncode=1,stdout='',stderr='')
+ elif args[1:3]==['network','ls']: output='b'*64+'\tbridge\n'+'c'*64+'\tother'
  else: raise AssertionError(args)
  return types.SimpleNamespace(returncode=0,stdout=output,stderr='')
 subprocess.run=run
@@ -40,6 +41,7 @@ with contextlib.redirect_stdout(output): exec(script,{'__name__':'__main__'})
 assert 'SECRET' not in output.getvalue() and 'private' not in output.getvalue()
 report=json.loads(output.getvalue())
 assert not report['Partial']
+assert report['Networks']=={'c'*64:'other'}
 assert report['Containers']==[dict(Id=cid,ImageId='sha256:image-a',Running=False,Volumes=['data'],
  BindSources=['/srv/device','/srv/external','/var/lib/docker/volumes/data/_data'],Networks=['network-a'],Evidence=None)]
 network_id=''

@@ -15,6 +15,8 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
     internal const string DockerResourceEvidencePrefix = "docker-resource:";
     private const string DistributionEvidencePrefix = "distribution:";
     private const string InstallationEvidencePrefix = "installation:";
+    private const string OrphanEvidencePrefix = "orphan:";
+    private const string RunEvidencePrefix = "run:";
     private bool StandardPaths => profile.BinaryPath == "/usr/local/bin/v8-ci"
         && profile.PolicyPath == "/srv/v8-ci/policy.yaml" && profile.StateRoot == "/srv/v8-ci";
     private sealed record SavedBase(string Path, string? Scope, string Sha256);
@@ -31,16 +33,33 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             var report = await ReadFilesAsync(new
             {
                 Mode = "inventory", inventory.EngineId, StandardPaths, InspectInstallation = inspectInstallation,
-                profile.BinaryPath, profile.PolicyPath,
+                profile.BinaryPath, profile.PolicyPath, profile.StateRoot, profile.Username,
+                inventory.ManagedRoots,
+                Sweep = ServerDirectCleanup.Sweep.ReplaceLineEndings("\n"),
                 Services = inventory.Items.Where(item => item.Kind == "timer").SelectMany(item => item.Dependencies)
                     .Where(dependency => dependency.EndsWith(".service", StringComparison.Ordinal)),
                 BootstrapPolicyHash = new ServerAutoClean(ssh, profile).BootstrapPolicyHash,
                 Images = initialPlan.Keep.Where(item => item.Kind == "image").Select(item => item.Id),
                 Bases = await ReadSavedBasesAsync(ct)
             }, ct);
+            if (report.Issue is { } issue)
+                return Build(inventory with { Errors = [.. inventory.Errors, issue] });
             var resources = DescribeFiles(report.Files, DistributionEvidencePrefix)
-                .Concat(DescribeFiles(report.Installation ?? [], InstallationEvidencePrefix));
-            var items = inventory.Items.Where(item => item.Kind != "container")
+                .Concat(DescribeFiles(report.Installation ?? [], InstallationEvidencePrefix)
+                    .Select(item => item with { KeepReason = report.InstallationKeepReason }))
+                .Concat(DescribeFiles(report.Orphaned ?? [], OrphanEvidencePrefix).Select(item => item with
+                {
+                    Dependencies = report.Orphaned!.Keys.Where(path => path != item.Id).ToArray()
+                }))
+                .Concat((report.Runs ?? []).Select(pair => pair.Value.ValueKind == JsonValueKind.Null
+                    ? new Resource("path", pair.Key, "", [], "Содержимое каталога запуска не удалось подтвердить.")
+                    : new Resource("path", pair.Key, RunEvidencePrefix + pair.Value.GetRawText(), [],
+                        pair.Value.GetProperty("Ancillary").EnumerateArray().Any(file => inventory.Containers.Any(container =>
+                            container.BindSources.Any(source => file.GetString() is { } path &&
+                                ServerUninstallDocker.Overlap(source, path))))
+                            ? "Служебные файлы запуска используются контейнером." : null)));
+            var items = inventory.Items.Where(item => item.Kind != "container" &&
+                    (item.Kind != "path" || report.Runs?.ContainsKey(item.Id) != true))
                 .Select(item => item.Kind == "timer" && item.KeepReason is null
                     && inventory.Containers.Any(container => container.BindSources.Any(source =>
                         item.Dependencies.Append(item.Id).Any(path =>
@@ -136,6 +155,10 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             && item.Evidence.StartsWith(DistributionEvidencePrefix, StringComparison.Ordinal)).ToArray();
         var installation = approved.Remove.Where(item => item.Kind == "path"
             && item.Evidence.StartsWith(InstallationEvidencePrefix, StringComparison.Ordinal)).ToArray();
+        var orphaned = approved.Remove.Where(item => item.Kind == "path"
+            && item.Evidence.StartsWith(OrphanEvidencePrefix, StringComparison.Ordinal)).ToArray();
+        var runs = approved.Remove.Where(item => item.Kind == "path"
+            && item.Evidence.StartsWith(RunEvidencePrefix, StringComparison.Ordinal)).ToArray();
         var timers = approved.Remove.Where(item => item.Kind == "timer"
             && item.Evidence.StartsWith(TimerEvidencePrefix, StringComparison.Ordinal)).ToArray();
         var images = approved.Remove.Where(item => item.Kind == "image" &&
@@ -144,7 +167,8 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             .OrderBy(item => item.Evidence.StartsWith(OfflineImageEvidencePrefix, StringComparison.Ordinal)).ToArray();
         var dockerResources = approved.Remove.Where(item => item.Kind is "container" or "volume"
             && item.Evidence.StartsWith(DockerResourceEvidencePrefix, StringComparison.Ordinal)).ToArray();
-        if (scanners.Length + files.Length + timers.Length + images.Length + installation.Length + dockerResources.Length
+        if (scanners.Length + files.Length + timers.Length + images.Length + installation.Length
+            + dockerResources.Length + orphaned.Length + runs.Length
             != approved.Remove.Length)
             throw new InvalidOperationException("Для этого ресурса безопасное удаление ещё не поддерживается.");
 
@@ -174,7 +198,8 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             Mode = "apply",
             EngineId = engineId,
             StandardPaths,
-            profile.BinaryPath, profile.PolicyPath,
+            profile.BinaryPath, profile.PolicyPath, profile.StateRoot, profile.Username,
+            Sweep = ServerDirectCleanup.Sweep.ReplaceLineEndings("\n"),
             BootstrapPolicyHash = new ServerAutoClean(ssh, profile).BootstrapPolicyHash,
             Bases = await ReadSavedBasesAsync(ct),
             Timers = timers.Select(item => JsonSerializer.Deserialize<JsonElement>(item.Evidence[TimerEvidencePrefix.Length..])),
@@ -188,6 +213,10 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             ImageScript = DockerRecipeTemplate.Render("project-files-images.py", new Dictionary<string, string>(), false),
             Installation = installation.ToDictionary(item => item.Id, item =>
                 JsonSerializer.Deserialize<JsonElement>(item.Evidence[InstallationEvidencePrefix.Length..])),
+            Orphaned = orphaned.ToDictionary(item => item.Id, item =>
+                JsonSerializer.Deserialize<JsonElement>(item.Evidence[OrphanEvidencePrefix.Length..])),
+            Runs = runs.ToDictionary(item => item.Id, item =>
+                JsonSerializer.Deserialize<JsonElement>(item.Evidence[RunEvidencePrefix.Length..])),
             Files = files.ToDictionary(item => item.Id, item =>
                 JsonSerializer.Deserialize<JsonElement>(item.Evidence[DistributionEvidencePrefix.Length..]))
         }, ct);
@@ -214,5 +243,6 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
     }
 
     private sealed record FileReport(Dictionary<string, JsonElement> Files, string[] Removed, string? Issue,
-        Dictionary<string, JsonElement>? Installation);
+        Dictionary<string, JsonElement>? Installation, Dictionary<string, JsonElement>? Orphaned,
+        Dictionary<string, JsonElement>? Runs, string? InstallationKeepReason);
 }

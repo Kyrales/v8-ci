@@ -6,7 +6,7 @@ internal static class ServerUninstallDocker
 {
     internal sealed record Container(string Id, string ImageId, bool Running, string[] Volumes,
         string[] BindSources, string[] Networks, string? Evidence);
-    internal sealed record Volume(string Proof, string Mountpoint);
+    internal sealed record Volume(string? Proof, string Mountpoint);
 
     internal static Resource[] Merge(Resource[] resources, IEnumerable<Container> containers,
         IReadOnlyDictionary<string, Volume>? volumes = null)

@@ -69,6 +69,9 @@ internal static class ServerProjectFilesTimers
     }
 
     internal static string[] PolicyRoots(string? text, string? rootId = null, bool strict = false)
+        => ManagedRoots(text, strict, rootId).Values.Distinct(StringComparer.Ordinal).ToArray();
+
+    internal static Dictionary<string, string> ManagedRoots(string? text, bool strict = false, string? rootId = null)
     {
         if (text is null) return [];
         try
@@ -79,8 +82,10 @@ internal static class ServerProjectFilesTimers
             var continuation = (YamlMappingNode)root.Children[new YamlScalarNode("continuation")];
             var managed = (YamlMappingNode)continuation.Children[new YamlScalarNode("managed_state_roots")];
             return managed.Children.Where(pair => rootId is null || ((YamlScalarNode)pair.Key).Value == rootId)
-                .Select(pair => ServerSsh.ValidateAbsolutePath(((YamlScalarNode)pair.Value).Value ?? ""))
-                .Where(path => strict || path != "/").Distinct(StringComparer.Ordinal).ToArray();
+                .Select(pair => (Id: ((YamlScalarNode)pair.Key).Value ?? "",
+                    Path: ServerSsh.ValidateAbsolutePath(((YamlScalarNode)pair.Value).Value ?? "")))
+                .Where(pair => strict || pair.Path != "/")
+                .ToDictionary(pair => pair.Id, pair => pair.Path, StringComparer.Ordinal);
         }
         catch (Exception error) when (error is YamlDotNet.Core.YamlException or InvalidCastException or KeyNotFoundException
             or InvalidOperationException or ArgumentException)
