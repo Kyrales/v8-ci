@@ -240,4 +240,11 @@ def metadata():
   return dict(Nodes=[row],NextOffset=next_offset)
  finally: os.close(fd)
 
-print(json.dumps(text_record(p['Path']) if p['Mode']=='policy' else discover() if p['Mode']=='discover' else metadata(),ensure_ascii=False))
+if p['Mode']=='policy':
+ try: result=text_record(p['Path'])
+ except FileNotFoundError:
+  if not p.get('AllowMissing'): raise
+  result=None
+else:
+ result=discover() if p['Mode']=='discover' else metadata()
+print(json.dumps(result,ensure_ascii=False))

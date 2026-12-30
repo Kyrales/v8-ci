@@ -71,7 +71,7 @@ public sealed class ServerAutoClean
         if (read.ExitCode != 0 && read.ExitCode != 44) Check(read, "Не удалось прочитать политику очистки");
         if (read.Output.Length > 1048576) throw new IOException("Политика слишком велика.");
         var bootstrap = read.ExitCode == 44;
-        var privateRoot = profile.PolicyPath[..profile.PolicyPath.LastIndexOf('/')] + (StandardInstallation ? "/auto-clean" : "/.v8-ci-auto-clean/" + identity);
+        var privateRoot = BootstrapRoot;
         var policyText = bootstrap ? BootstrapPolicy(privateRoot) : read.Output;
         var roots = ReadRoots(policyText);
         var args = roots.Select(id => new[] { profile.BinaryPath, "--policy", profile.PolicyPath, "clean", "--older-than", (days * 24) + "h", "--root-id", id }).ToArray();
@@ -95,6 +95,10 @@ public sealed class ServerAutoClean
     }
 
     private bool StandardInstallation => profile.BinaryPath == "/usr/local/bin/v8-ci" && profile.PolicyPath == "/srv/v8-ci/policy.yaml" && profile.StateRoot == "/srv/v8-ci";
+    private string BootstrapRoot => profile.PolicyPath[..profile.PolicyPath.LastIndexOf('/')] +
+        (StandardInstallation ? "/auto-clean" : "/.v8-ci-auto-clean/" + identity);
+    internal string BootstrapPolicyHash =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(BootstrapPolicy(BootstrapRoot))));
 
     private string Parameters() => "binary=" + JsonSerializer.Serialize(profile.BinaryPath) + "\npolicy=" + JsonSerializer.Serialize(profile.PolicyPath) +
         "\nstate_root=" + JsonSerializer.Serialize(profile.StateRoot) + "\nlegacy_unit=" + JsonSerializer.Serialize("v8-ci-clean-" + identity) + "\n";
@@ -272,12 +276,22 @@ public sealed class ServerAutoClean
         """;
 
     private const string Worker = """
-        import os,sys,json,io,contextlib,signal
+        import os,sys,json,io,contextlib,signal,fcntl,stat
         output=io.StringIO()
         response=dict(Succeeded=False,Output='',Error='Cleanup setup interrupted')
         def interrupted(signum,frame): raise TimeoutError('Cleanup setup exceeded its time limit')
         signal.signal(signal.SIGTERM,interrupted)
         try:
+            storage=os.open('/srv',os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            fcntl.flock(storage,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            gate='/run/v8-ci-maintenance.lock'
+            try: maintenance=os.open(gate,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            except FileNotFoundError: maintenance=None
+            if maintenance is not None:
+                info=os.fstat(maintenance)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_nlink!=1 or stat.S_IMODE(info.st_mode)!=0o644:
+                    raise ValueError('Unconfirmed maintenance gate')
+                fcntl.flock(maintenance,fcntl.LOCK_SH|fcntl.LOCK_NB)
             with contextlib.redirect_stdout(output):
                 try: exec(transaction,{'__name__':'__main__'})
                 except SystemExit as e:

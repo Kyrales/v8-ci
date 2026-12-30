@@ -33,14 +33,23 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
             if (containers.Containers is null || containers.Partial || !containers.Local
                 || !string.Equals(images.EngineId, containers.EngineId, StringComparison.Ordinal))
                 throw new InvalidDataException("Список контейнеров неполный.");
-            var items = images.Ids.Select(id => id == images.ScannerId && images.SharedIds.Contains(id)
-                && images.ScannerTags is { Length: > 0 } tags
+            var items = images.Ids.Select(id => (images.Scanners?.GetValueOrDefault(id)
+                ?? (id == images.ScannerId && images.SharedIds.Contains(id) ? images.ScannerTags : null)) is { Length: > 0 } tags
                 ? new Resource("image", id, ServerUninstall.ScannerEvidencePrefix + JsonSerializer.Serialize(tags), [], null)
-                : new Resource("image", id, "", [], "Принадлежность образа требует дополнительной проверки."));
+                : images.Managed is { } managed && managed.TryGetValue(id, out var references)
+                    ? new Resource("image", id, (images.SharedIds.Contains(id)
+                        ? ServerUninstall.OfflineImageEvidencePrefix : ServerUninstall.ImageEvidencePrefix)
+                        + JsonSerializer.Serialize(references), [], null)
+                    : new Resource("image", id, "", [], "Принадлежность образа требует дополнительной проверки."));
+            var volumes = (containers.Volumes ?? []).Select(pair =>
+                new Resource("volume", pair.Key, ServerUninstall.DockerResourceEvidencePrefix + pair.Value.Proof, [], null));
             return storage with
             {
                 EngineId = images.EngineId, Local = true,
-                Items = ServerUninstallDocker.Merge([.. storage.Items, .. items], containers.Containers),
+                Items = ServerUninstallDocker.Merge([.. storage.Items, .. items, .. volumes], containers.Containers,
+                    containers.Volumes),
+                Containers = containers.Containers,
+                Volumes = containers.Volumes ?? [],
                 Errors = [.. storage.Errors, .. images.Errors ?? [], .. containers.Errors ?? []]
             };
         }
@@ -82,7 +91,10 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
         var fileScript = DockerRecipeTemplate.Render("project-files.py", new Dictionary<string, string>(), false);
         try
         {
-            var policyText = await ProbeAsync<string>(new { Mode = "policy", Path = policy, AllowedRoots = new[] { policy } }, fileScript, ct);
+            var policyDocument = await ProbeAsync<JsonElement>(new { Mode = "policy", Path = policy, AllowedRoots = new[] { policy }, AllowMissing = true }, fileScript, ct);
+            if (policyDocument.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                throw new InvalidDataException("Сервер вернул некорректную политику.");
+            var policyText = policyDocument.GetString();
             foreach (var root in ServerProjectFilesTimers.PolicyRoots(policyText, strict: true))
                 AddPath(root);
             if (ServerProjectFilesTimers.DurableLockRoot(policyText, strict: true) is { } locks)
@@ -118,8 +130,14 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
             foreach (var timer in report.Timers)
             {
                 var dependencies = new[] { timer.Service, timer.ScriptPath }.OfType<string>().ToArray();
-                items.Add(new("timer", timer.Unit, timer.Evidence ?? "", dependencies,
-                    "Расположение и принадлежность службы требуют дополнительной проверки."));
+                var evidence = timer.ManagedFiles && timer.Evidence is { Length: > 0 }
+                    ? ServerUninstall.TimerEvidencePrefix + JsonSerializer.Serialize(new
+                    {
+                        timer.Unit, timer.Service, Hash = timer.Evidence, timer.ScriptPath, timer.ScriptHash
+                    })
+                    : null;
+                items.Add(new("timer", timer.Unit, evidence ?? "", dependencies, evidence is null
+                    ? "Расположение и принадлежность службы требуют дополнительной проверки." : null));
             }
         }
         catch (Exception error) when (error is IOException or InvalidDataException or TimeoutException or JsonException)
@@ -142,7 +160,10 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
     }
 
     private sealed record TimerReport(Timer[]? Timers, string[]? Errors);
-    private sealed record Timer(string Unit, string Service, string? ScriptPath, string? Evidence);
+    private sealed record Timer(string Unit, string Service, string? ScriptPath, string? Evidence,
+        bool ManagedFiles, string? ScriptHash);
     private sealed record DockerReport(string EngineId, bool Local, string[]? Ids, string[]? SharedIds,
-        ServerUninstallDocker.Container[]? Containers, bool Partial, string[]? Errors, string? ScannerId, string[]? ScannerTags);
+        ServerUninstallDocker.Container[]? Containers, bool Partial, string[]? Errors, string? ScannerId,
+        string[]? ScannerTags, Dictionary<string, string[]>? Managed, Dictionary<string, string[]>? Scanners,
+        Dictionary<string, ServerUninstallDocker.Volume>? Volumes);
 }

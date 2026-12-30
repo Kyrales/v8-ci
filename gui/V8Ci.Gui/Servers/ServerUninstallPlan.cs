@@ -6,7 +6,12 @@ namespace V8Ci.Gui.Servers;
 internal static class ServerUninstallPlan
 {
     internal sealed record Resource(string Kind, string Id, string Evidence, string[] Dependencies, string? KeepReason);
-    internal sealed record Inventory(string HostKey, string EngineId, bool Local, string[] Roots, Resource[] Items, string[] Errors);
+    internal sealed record Inventory(string HostKey, string EngineId, bool Local, string[] Roots, Resource[] Items, string[] Errors)
+    {
+        internal ServerUninstallDocker.Container[] Containers { get; init; } = [];
+        internal IReadOnlyDictionary<string, ServerUninstallDocker.Volume> Volumes { get; init; } =
+            new Dictionary<string, ServerUninstallDocker.Volume>();
+    }
     internal sealed record UninstallPlan(Inventory Source, Resource[] Remove, Resource[] Keep, string[] Blockers, string Fingerprint);
 
     internal static UninstallPlan Build(Inventory source)
@@ -16,6 +21,8 @@ internal static class ServerUninstallPlan
             blockers.Add("Ключ выбранного SSH-сервера не подтверждён.");
         if (!source.Local || string.IsNullOrWhiteSpace(source.EngineId))
             blockers.Add("Локальный Docker Engine выбранного сервера не подтверждён.");
+        if (source.Containers.Any(container => container.Running && !string.IsNullOrWhiteSpace(container.Evidence)))
+            blockers.Add("На сервере ещё работает контейнер v8-ci. Дождитесь завершения запуска.");
 
         var items = source.Items
             .GroupBy(item => (item.Kind, item.Id))

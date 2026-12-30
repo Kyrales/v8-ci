@@ -78,9 +78,10 @@ public partial class ServersView
                     throw new IOException("Состояние профиля изменилось. Повторите обследование.");
                 var result = await operation.ExecuteAsync(approved, ct);
                 Message("Результат удаления",
-                    (result.Verified ? "Подтверждённое удаление проверено." : "Результат удаления не подтверждён.")
+                    (result.Verified ? "Подтверждённое удаление проверено. Docker доступен."
+                        : "Результат удаления не подтверждён.")
                     + "\n\nОтвет сервера об удалении\n" + string.Join(Environment.NewLine, result.Removed)
-                    + "\n\nСохранённые объекты\n" + Describe(result.Preserved)
+                    + "\n\nОставшиеся объекты\n" + Describe(result.Preserved)
                     + (result.Issues.Length > 0 ? "\n\n" + string.Join(Environment.NewLine, result.Issues) : ""));
             }
             catch (Exception error) when (error is IOException or InvalidOperationException or JsonException
@@ -106,7 +107,7 @@ public partial class ServersView
                     return;
                 }
                 Header("Удалить подтверждённые ресурсы v8-ci?");
-                var warning = Text("Удаление необратимо. В этой версии доступно удаление только подтверждённого образа SonarScanner. Обследование серверных файлов и заданий продолжается.");
+                var warning = Text("Удаление необратимо. Проверьте перечень дистрибутивов, образов и заданий очистки ниже.");
                 warning.SetResourceReference(ForegroundProperty, "ErrorBrush");
                 panel.Children.Add(warning);
                 panel.Children.Add(Text("Удаляемые объекты\n" + Describe(plan.Remove)));
@@ -116,7 +117,7 @@ public partial class ServersView
                 {
                     dialog.Width = 430;
                     Header("Подтвердите удаление");
-                    panel.Children.Add(Text("Выбранный образ будет удалён с сервера без возможности отмены."));
+                    panel.Children.Add(Text("Объекты из подтверждённого списка будут удалены без возможности отмены."));
                     Confirm("Да, удалить", () => _ = ApplyAsync(plan));
                 });
             }

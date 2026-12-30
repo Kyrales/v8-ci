@@ -12,6 +12,117 @@ public sealed class UninstallInventoryLiveTests
 {
     [Fact]
     [Trait("Category", "Workstation")]
+    public async Task PinnedStandRejectsMismatchedHostKeyBeforeCommand()
+    {
+        var (profile, _) = OpenProfile();
+        const string differentKey = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        var changed = new ServerSsh(profile with { HostKeyFingerprint = differentKey }, new ServerProfileStore());
+        var exception = await Assert.ThrowsAsync<ServerHostKeyException>(() =>
+            changed.RunAsync("true", CancellationToken.None));
+        Assert.True(exception.IsChanged);
+        Assert.Equal(profile.HostKeyFingerprint, exception.Fingerprint);
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task StorageCommandsRespectExclusiveMaintenanceAndKeepStdin()
+    {
+        var (_, ssh) = OpenProfile();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var ct = limit.Token;
+        var command = ServerStorageSsh.ProtectCommand("cat");
+        var probe = await ssh.RunAsync("bash -s", ct,
+            "set -eu\nexec 9</srv\nflock -xn 9\n"
+            + "if bash -c " + ServerSsh.Quote(command) + " </dev/null 9<&-; then exit 1; else test \"$?\" -eq 75; fi\n"
+            + "flock -u 9\nprintf '%s\\n' data | bash -c " + ServerSsh.Quote(command) + " 9<&-\n");
+        Assert.True(probe.ExitCode == 0, probe.Output + probe.Error);
+        Assert.Equal("data", probe.Output.Trim());
+        var exclusive = "if flock -xn /srv true; then exit 1; else test \"$?\" -eq 1; fi";
+        var held = await ssh.RunAsync(ServerStorageSsh.ProtectCommand(exclusive), ct);
+        Assert.True(held.ExitCode == 0, held.Output + held.Error);
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task BuildsAcceptanceProjectAndKeepsDistributions()
+    {
+        var (profile, ssh) = OpenProfile();
+        Assert.Equal(profile.Host, Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_APPLY"));
+        var offline = Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_OFFLINE") == "1";
+        var project = Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_PROJECT")
+            ?? throw new InvalidOperationException("Set V8CI_UNINSTALL_PROBE_PROJECT.");
+        var platform = Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_PLATFORM")
+            ?? throw new InvalidOperationException("Set V8CI_UNINSTALL_PROBE_PLATFORM.");
+        var buildProfile = profile with
+        {
+            ProjectUrl = "https://localhost/v8_ci_gitlab",
+            DoNotStoreDistributions = false,
+            DoNotStoreSystemDistributions = false,
+            ServerWithoutInternet = offline
+        };
+        var cache = Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_CACHE")
+            ?? throw new InvalidOperationException("Set V8CI_UNINSTALL_PROBE_CACHE.");
+        var inputs = new RemoteImageInputs
+        {
+            ProjectName = "v8_ci_gitlab_issue47",
+            Platform = new(platform),
+            PlatformVersion = "8.5.1.1621",
+            BaseFormat = RemoteBaseFormat.Dump,
+            Base = new(Path.Combine(project, "build", "seed", "base.dt")),
+            TargetRepository = "local/v8_ci_gitlab_issue47",
+            ServerWithoutInternet = offline,
+            ImageFilesDirectory = cache
+        };
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(40));
+        var ct = limit.Token;
+        var build = new ServerImageBuild(ssh, buildProfile);
+        if (offline)
+        {
+            using var bundle = await OfflineImageBundle.PrepareAsync(cache, ct);
+            var definition = new OfflineSystemBuild(bundle.RecipeRevision, bundle.LocalReference,
+                bundle.SourceManifestDigest, bundle.BaseLayers);
+            var staging = "/srv/v8-ci/ci-image-builds/issue47-system-" + Guid.NewGuid().ToString("N");
+            var created = await ssh.RunAsync("umask 077; mkdir -- " + ServerSsh.Quote(staging), ct);
+            Assert.Equal(0, created.ExitCode);
+            try
+            {
+                await build.StageOfflineSystemAsync(bundle, definition, false, staging, ct, null, null);
+            }
+            finally
+            {
+                var path = ServerSsh.Quote(staging);
+                var cleanup = await ssh.RunAsync($"test \"$(realpath -e {path})\" = {path} && test -O {path} && rm -rf -- {path}", default);
+                Assert.Equal(0, cleanup.ExitCode);
+            }
+        }
+        var existingId = Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_BUILD_ID");
+        var id = existingId is null ? Guid.NewGuid() : Guid.ParseExact(existingId, "N");
+        var state = existingId is null ? await build.BuildAsync(id, inputs, null, ct)
+            : (await build.GetStatusAsync(id, ct))!;
+        var log = Path.Combine(cache, $"issue47-{profile.Host}.log");
+        while (state.Status is "staging" or "running")
+        {
+            await File.WriteAllTextAsync(log, state.Status + "\n" + state.Stage + "\n" + state.Log, ct);
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            state = (await build.GetStatusAsync(id, ct))!;
+        }
+        await File.WriteAllTextAsync(log, state.Status + "\n" + state.Stage + "\n" + state.Log, ct);
+        Assert.True(state.Verified, $"Build failed: {state.Status}/{state.Stage}. See {log}.");
+        var finalized = await build.FinalizeAsync(state, inputs, ct);
+        Assert.True(finalized.Verified);
+        if (offline)
+        {
+            var preview = await new ServerUninstall(profile, ssh).PreviewAsync(ct);
+            Assert.Empty(preview.Blockers);
+            Assert.Contains(preview.Remove, resource => resource.Kind == "path" &&
+                resource.Id.StartsWith("/srv/v8-ci/inputs/software/system/", StringComparison.Ordinal));
+            Assert.Contains(preview.Remove, resource => resource.Kind == "path" &&
+                resource.Id.EndsWith("/platform.run", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
     public async Task ScannerRemovalPreservesOtherResourcesOnAuthorizedStand()
     {
         var (profile, ssh) = OpenProfile();
@@ -22,12 +133,12 @@ public sealed class UninstallInventoryLiveTests
         var service = new ServerUninstall(profile, ssh);
         var before = await service.PreviewAsync(ct);
         Assert.Empty(before.Blockers);
-        var scanner = Assert.Single(before.Remove);
+        var scanner = before.Remove.First(item =>
+            item.Evidence.StartsWith(ServerUninstall.ScannerEvidencePrefix, StringComparison.Ordinal));
         Assert.StartsWith(ServerUninstall.ScannerEvidencePrefix, scanner.Evidence);
-        Assert.Contains(before.Keep, item => item.Kind == "timer");
         var result = await service.ExecuteAsync(before, ct);
-        Assert.True(result.Verified);
-        Assert.Equal(scanner.Id, Assert.Single(result.Removed));
+        Assert.True(result.Verified, string.Join("; ", result.Issues));
+        Assert.Contains(scanner.Id, result.Removed);
         Assert.All(before.Keep, item => Assert.Contains(result.Preserved,
             kept => kept.Kind == item.Kind && kept.Id == item.Id));
     }
@@ -39,20 +150,267 @@ public sealed class UninstallInventoryLiveTests
         var (profile, ssh) = OpenProfile();
         if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_APPLY") != profile.Host)
             throw new InvalidOperationException("Set V8CI_UNINSTALL_PROBE_APPLY to the authorized test server.");
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(55));
         var ct = limit.Token;
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_NO_TIMER") is { Length: > 0 } bareBinary)
+        {
+            var install = await new ServerMaintenance(ssh, profile.BinaryPath).InstallV8CiAsync(bareBinary, ct);
+            Assert.True(install.Succeeded, install.Error);
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_EXISTING_SEED") is { Length: > 0 } seed)
+        {
+            var buildProfile = profile with { ProjectUrl = "", ProjectScope = null };
+            var builder = new ServerImageBuild(ssh, buildProfile);
+            var inputs = new RemoteImageInputs
+            {
+                ProjectName = "v8_ci_gitlab_issue47", BaseProjectName = "v8_ci_gitlab", Base = new(seed),
+                TargetRepository = "local/v8_ci_gitlab_issue47",
+                PlatformVersion = "8.5.1.1621"
+            };
+            var plan = builder.Preview(Guid.NewGuid(), inputs);
+            Assert.Equal("/srv/v8-ci/inputs/v8_ci_gitlab/base/base.dt", plan.BasePath);
+            var earlier = profile.ImageInputs is { } existing
+                ? profile.DistributionCleanupInputs.Append(existing).ToArray() : profile.DistributionCleanupInputs;
+            profile = profile with { ImageInputs = plan.Promote(inputs), DistributionCleanupInputs = earlier };
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_REINSTALL") is { Length: > 0 } candidate)
+        {
+            var install = await new ServerMaintenance(ssh, profile.BinaryPath).InstallV8CiAsync(candidate, ct);
+            Assert.True(install.Succeeded, install.Error);
+            var oldLayout = await ssh.RunAsync("""
+                set -eu
+                root=/srv/v8-ci/auto-clean
+                if ! test -e /srv/v8-ci/policy.yaml && test -d "$root"; then
+                    test "$(realpath -e "$root")" = "$root"
+                    for folder in exports locks trusted-tools; do
+                        test ! -e "$root/$folder" || rmdir -- "$root/$folder"
+                    done
+                    rmdir -- "$root"
+                fi
+                """, ct);
+            Assert.Equal(0, oldLayout.ExitCode);
+            await new ServerAutoClean(ssh, profile).EnsureAsync(3, ct);
+            var oldHelper = await ssh.RunAsync("""
+                set -eu
+                helper=/etc/v8-ci/direct-clean.py
+                if test -f "$helper" && ! test -e /etc/systemd/system/v8-ci-direct-clean.service; then
+                    test ! -L "$helper"
+                    test "$(head -n 1 "$helper")" = 'ROOT="/srv/v8-ci/direct"'
+                    test "$(sed -n '2p' "$helper")" = 'BINARY="/usr/local/bin/v8-ci"'
+                    mv -- "$helper" "$helper.issue47-fixture"
+                fi
+                """, ct);
+            Assert.Equal(0, oldHelper.ExitCode);
+            await ServerDirectCleanup.EnsureAsync(ssh, profile, 3, ct);
+            var previous = await ssh.RunAsync("rm -f -- /etc/v8-ci/direct-clean.py.issue47-fixture", ct);
+            Assert.Equal(0, previous.ExitCode);
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_FULL") == "1")
+        {
+            await DiscoveryWindowShowsCurrentAndAllowsClosingAlternative();
+            await CanCancelSystemMaintenanceOnPinnedServer();
+            await BuildsAcceptanceProjectAndKeepsDistributions();
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_REAL_SCANNER") == "1")
+        {
+            var pulled = await ssh.RunAsync("docker pull sonarsource/sonar-scanner-cli:latest", ct,
+                timeout: TimeSpan.FromMinutes(6));
+            Assert.True(pulled.ExitCode == 0, pulled.Error);
+        }
         var fixture = await ssh.RunAsync("""
             set -eu
             test "$(systemd-detect-virt --container)" = lxc
             test "$(id -u)" = 0
-            test -z "$(docker image ls --quiet --filter reference=sonarsource/sonar-scanner-cli:latest)"
             test -f /run/v8-ci-maintenance.lock
-            tar -c --files-from /dev/null | docker image import - sonarsource/sonar-scanner-cli:latest
+            if ! docker image ls --format '{{.Repository}}' | grep -Fxq sonarsource/sonar-scanner-cli; then
+                tar -c --files-from /dev/null | docker image import - sonarsource/sonar-scanner-cli:latest
+            fi
             """, ct);
         Assert.Equal(0, fixture.ExitCode);
+        const string ownedContainer = "v8-ci-sonar-57bae831-a42f-4825-8473-ea4cd7428901-c0";
+        const string ownedVolume = "v8-ci-sonar-57bae831-a42f-4825-8473-ea4cd7428901-work";
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_DOCKER_RESOURCES") == "1")
+        {
+            var dockerFixture = await ssh.RunAsync("""
+                set -eu
+                owner=57bae831-a42f-4825-8473-ea4cd7428901
+                volume=v8-ci-sonar-$owner-work
+                docker volume create --label io.v8-ci.sonar.schema=1 --label io.v8-ci.sonar.owner="$owner" "$volume"
+                if ! docker container inspect "v8-ci-sonar-$owner-c0" >/dev/null 2>&1; then
+                    docker create --name "v8-ci-sonar-$owner-c0" \
+                        --label io.v8-ci.sonar.schema=1 --label io.v8-ci.sonar.owner="$owner" \
+                        --mount "type=volume,source=$volume,target=/test" \
+                        sonarsource/sonar-scanner-cli:latest /bin/false
+                fi
+                """, ct);
+            Assert.True(dockerFixture.ExitCode == 0, dockerFixture.Error);
+        }
+        const string migratedLock = "/srv/v8-ci/.input-store.lock";
+        const string currentLock = "/srv/v8-ci/locks/inputs.lock";
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_MIGRATION") == "1")
+        {
+            var migration = await ssh.RunAsync("""
+                set -eu
+                umask 077
+                mkdir -p -- /srv/v8-ci/locks
+                test "$(realpath -e /srv/v8-ci/locks)" = /srv/v8-ci/locks
+                test ! -L /srv/v8-ci/locks/inputs.lock
+                touch -- /srv/v8-ci/locks/inputs.lock
+                if ! test /srv/v8-ci/locks/inputs.lock -ef /srv/v8-ci/.input-store.lock; then
+                    ln -- /srv/v8-ci/locks/inputs.lock /srv/v8-ci/.input-store.lock
+                fi
+                mkdir -p -- /srv/v8-ci/ci-image-builds/issue47-empty/2026-12-29_21-00-00/launch \
+                    /srv/v8-ci/inputs/issue47-external-empty/base
+                """, ct);
+            Assert.True(migration.ExitCode == 0, migration.Error);
+        }
+        const string testBase = "/srv/v8-ci/inputs/issue47-final/base/base.dt";
+        const string unrelatedBase = "/srv/v8-ci/inputs/issue47-final/base/outside.dt";
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_LEGACY") == "1")
+        {
+            var oldBuild = await ssh.RunAsync("""
+                set -eu
+                op=/srv/v8-ci/ci-image-builds/issue47-final/2026-12-29_21-00-00
+                mkdir -p -- "$op" /srv/v8-ci/inputs/issue47-final/base
+                printf '%s\n' '{"Scope":"issue47-fixture"}' > "$op/../.project.json"
+                printf '%s\n' '{"Version":1,"Id":"12341234123412341234123412341234","Scope":"issue47-fixture"}' > "$op/operation.json"
+                printf '%s\n' '{"BasePath":"/srv/v8-ci/inputs/issue47-final/base/base.dt"}' > "$op/input-hashes.json"
+                printf '%s\n' v8-ci-test-base > /srv/v8-ci/inputs/issue47-final/base/base.dt
+                cp -- /srv/v8-ci/inputs/issue47-final/base/base.dt /srv/v8-ci/inputs/issue47-final/base/outside.dt
+                digest=$(sha256sum /srv/v8-ci/inputs/issue47-final/base/base.dt | cut -d ' ' -f 1)
+                printf '%s  context/inputs/base.dt\n' "$digest" > "$op/inputs.sha256"
+                printf 'succeeded\tcomplete\t-\t-\t-\t-\n' > "$op/status"
+                printf '%s\n' local/v8-ci-issue47-fixture:old > "$op/reference"
+                : > "$op/worker.lock"
+                """, ct);
+            Assert.True(oldBuild.ExitCode == 0, oldBuild.Error);
+        }
+        const string sentinel = "v8ci47-external-control";
+        const string controlState = """
+            set -eu
+            docker inspect --format '{{.Id}} {{.Image}} {{.State.Running}} {{range .Mounts}}{{.Name}} {{end}}' v8ci47-external-control
+            docker exec v8ci47-external-control sha256sum /control/sentinel
+            if test -f /srv/v8-ci/v8_ci_gitlab.env; then sha256sum /srv/v8-ci/v8_ci_gitlab.env; fi
+            """;
+        string? preserved = null;
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_SHARED") == profile.Host)
+        {
+            var ready = await ssh.RunAsync("""
+                set -eu
+                if ! docker container inspect v8ci47-external-control >/dev/null 2>&1; then
+                    docker run -d --name v8ci47-external-control --mount source=v8ci47-external-control,target=/control busybox:1.37 sh -c 'printf "%s\n" external-service > /control/sentinel; exec sleep 86400'
+                fi
+                """, ct, timeout: TimeSpan.FromMinutes(3));
+            Assert.True(ready.ExitCode == 0, ready.Output + ready.Error);
+            var state = await ssh.RunAsync(controlState, ct);
+            Assert.Equal(0, state.ExitCode);
+            Assert.Contains(sentinel, state.Output);
+            preserved = state.Output;
+        }
         var service = new ServerUninstall(profile, ssh);
+        const string helper = "v8-ci-prepare-issue47-run-1-12341234123412341234123412341234-helper";
+        const string workspaceVolume = "v8-ci-prepare-issue47-run-1-12341234123412341234123412341234";
+        const string boundVolume = "v8-ci-sonar-57bae831-a42f-4825-8473-ea4cd7428901-source";
+        var verifyRunningHelper = preserved is not null &&
+            Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_DOCKER_RESOURCES") == "1";
+        if (verifyRunningHelper)
+        {
+            var ready = await ssh.RunAsync("""
+                set -eu
+                nonce=12341234123412341234123412341234
+                volume=v8-ci-prepare-issue47-run-1-$nonce
+                docker volume create --label v8-ci.run=issue47-run --label v8-ci.step=v8.prepare \
+                    --label "v8-ci.nonce=$nonce" "$volume"
+                if ! docker container inspect "$volume-helper" >/dev/null 2>&1; then
+                    docker create --name "$volume-helper" --label v8-ci.run=issue47-run \
+                        --label v8-ci.step=v8.prepare --label "v8-ci.nonce=$nonce" \
+                        --mount "type=volume,source=$volume,target=/test" busybox:1.37 sleep 900
+                fi
+                docker start "$volume-helper"
+                owner=57bae831-a42f-4825-8473-ea4cd7428901
+                protected=v8-ci-sonar-$owner-source
+                docker volume create --label io.v8-ci.sonar.schema=1 --label io.v8-ci.sonar.owner="$owner" "$protected"
+                mount=$(docker volume inspect --format '{{.Mountpoint}}' "$protected")
+                printf '%s\n' protected-by-bind > "$mount/issue47-test"
+                if ! docker container inspect issue47-external-bind >/dev/null 2>&1; then
+                    docker create --name issue47-external-bind \
+                        --mount "type=bind,source=$mount,target=/test,readonly" busybox:1.37 cat /test/issue47-test
+                fi
+                """, ct);
+            Assert.True(ready.ExitCode == 0, ready.Error);
+            try
+            {
+                var active = await service.PreviewAsync(ct);
+                Assert.Contains(active.Blockers, message => message.Contains("работает контейнер v8-ci"));
+                Assert.Empty(active.Remove);
+            }
+            finally
+            {
+                var stopped = await ssh.RunAsync("docker stop -t 1 -- " + helper, ct);
+                Assert.Equal(0, stopped.ExitCode);
+            }
+        }
         var before = await service.PreviewAsync(ct);
-        var scanner = Assert.Single(before.Remove);
+        Assert.Empty(before.Blockers);
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_DOCKER_RESOURCES") == "1")
+        {
+            Assert.Contains(before.Remove, item => item.Kind == "volume" && item.Id == ownedVolume);
+            var container = await ssh.RunAsync("docker container inspect --format '{{.Id}}' " + ownedContainer, ct);
+            Assert.Equal(0, container.ExitCode);
+            Assert.Contains(before.Remove, item => item.Kind == "container" && item.Id == container.Output.Trim());
+        }
+        if (verifyRunningHelper)
+        {
+            Assert.Contains(before.Remove, item => item.Kind == "volume" && item.Id == workspaceVolume);
+            Assert.Contains(before.Keep, item => item.Kind == "volume" && item.Id == boundVolume);
+            var container = await ssh.RunAsync("docker container inspect --format '{{.Id}}' " + helper, ct);
+            Assert.Equal(0, container.ExitCode);
+            Assert.Contains(before.Remove, item => item.Kind == "container" && item.Id == container.Output.Trim());
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_NO_TIMER") is { Length: > 0 })
+        {
+            Assert.Contains(before.Remove, item => item.Id == profile.BinaryPath);
+            Assert.DoesNotContain(before.Remove, item => item.Kind == "timer");
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_MIGRATION") == "1")
+        {
+            Assert.Contains(before.Remove, item => item.Id == migratedLock);
+            Assert.Contains(before.Remove, item => item.Id == currentLock);
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_EXISTING_SEED") is { Length: > 0 })
+            Assert.Contains(before.Remove, item => item.Id == "/srv/v8-ci/inputs/v8_ci_gitlab/base/base.dt");
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_LEGACY") == "1")
+        {
+            Assert.Contains(before.Remove, item => item.Id == testBase);
+            Assert.DoesNotContain(before.Remove, item => item.Id == unrelatedBase);
+        }
+        var scanner = before.Remove.First(item =>
+            item.Evidence.StartsWith(ServerUninstall.ScannerEvidencePrefix, StringComparison.Ordinal));
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_TIMERS") == "1")
+        {
+            Assert.Contains(before.Remove, item => item.Kind == "timer" && item.Id == "v8-ci-clean.timer");
+            Assert.Contains(before.Remove, item => item.Kind == "timer" && item.Id == "v8-ci-direct-clean.timer");
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_PARTIAL") == "1")
+        {
+            var interrupted = new ServerUninstall(profile, new UninstallProbeSsh(ssh, interrupt: true));
+            var partial = await interrupted.ExecuteAsync(before, ct);
+            Assert.False(partial.Verified);
+            Assert.NotEmpty(partial.Issues);
+            Assert.Contains(partial.Removed, id => id == ownedVolume);
+            Assert.DoesNotContain(scanner.Id, partial.Removed);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.ExecuteAsync(before, ct));
+            before = await service.PreviewAsync(ct);
+            Assert.Empty(before.Blockers);
+            Assert.Contains(before.Remove, item => item.Id == scanner.Id);
+            Assert.DoesNotContain(before.Remove, item => item.Id == ownedVolume);
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_DIAGNOSE") == "1")
+        {
+            var report = await new ServerUninstall(profile, new UninstallProbeSsh(ssh)).ExecuteAsync(before, ct);
+            Assert.True(report.Verified, string.Join("\n", report.Issues));
+            return;
+        }
         await Sta.RunAsync(async () =>
         {
             var view = new ServersView();
@@ -100,8 +458,9 @@ public sealed class UninstallInventoryLiveTests
                             {
                                 modal.Close();
                                 Assert.True(first && second);
-                                Assert.Contains(panel.Children.OfType<TextBlock>(),
-                                    item => item.Text.StartsWith("Подтверждённое удаление проверено.", StringComparison.Ordinal));
+                                Assert.True(panel.Children.OfType<TextBlock>().Any(item =>
+                                    item.Text.StartsWith("Подтверждённое удаление проверено.", StringComparison.Ordinal)),
+                                    string.Join("\n", panel.Children.OfType<TextBlock>().Select(item => item.Text)));
                                 return;
                             }
                         }
@@ -110,11 +469,168 @@ public sealed class UninstallInventoryLiveTests
                 }
             }
             finally { owner.Close(); }
-        });
+        }, TimeSpan.FromMinutes(8));
         var after = await service.PreviewAsync(ct);
         Assert.True(ServerUninstallVerification.Verify(before, after.Source).Complete);
+        Assert.True(after.Source.Local);
+        Assert.Empty(after.Remove);
+        var discovery = await ServerInstallationDiscovery.DiscoverAsync(profile, ssh, ct);
+        Assert.Empty(discovery.Issues);
+        Assert.Null(discovery.Current);
+        Assert.Empty(discovery.Alternatives);
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_LEGACY") == "1")
+        {
+            var outside = await ssh.RunAsync("cat -- " + ServerSsh.Quote(unrelatedBase), ct);
+            Assert.Equal(0, outside.ExitCode);
+            Assert.Equal("v8-ci-test-base", outside.Output.Trim());
+            var cleanup = await ssh.RunAsync("rm -- " + ServerSsh.Quote(unrelatedBase) +
+                " && rmdir -- /srv/v8-ci/inputs/issue47-final/base /srv/v8-ci/inputs/issue47-final", ct);
+            Assert.Equal(0, cleanup.ExitCode);
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_MIGRATION") == "1")
+        {
+            var folders = await ssh.RunAsync("""
+                set -eu
+                test ! -e /srv/v8-ci/ci-image-builds/issue47-empty/2026-12-29_21-00-00
+                rmdir -- /srv/v8-ci/ci-image-builds/issue47-empty \
+                    /srv/v8-ci/inputs/issue47-external-empty/base /srv/v8-ci/inputs/issue47-external-empty
+                """, ct);
+            Assert.Equal(0, folders.ExitCode);
+        }
+        var files = before.Remove.Where(item => item.Kind == "path").Select(item => ServerSsh.Quote(item.Id)).ToArray();
+        if (files.Length > 0)
+        {
+            var check = await ssh.RunAsync("bash -s", ct,
+                "set -eu\nfor path in " + string.Join(" ", files) +
+                "; do test ! -e \"$path\" && test ! -L \"$path\" || exit 1; done\n");
+            Assert.Equal(0, check.ExitCode);
+        }
+        if (preserved is not null)
+        {
+            var state = await ssh.RunAsync(controlState, ct);
+            Assert.Equal(0, state.ExitCode);
+            Assert.Equal(preserved, state.Output);
+        }
+        foreach (var timer in before.Remove.Where(item => item.Kind == "timer"))
+        {
+            var check = await ssh.RunAsync("systemctl show --property=LoadState --value " + ServerSsh.Quote(timer.Id), ct);
+            Assert.Equal(0, check.ExitCode);
+            Assert.Equal("not-found", check.Output.Trim());
+        }
+        if (Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_EMPTY") == "1")
+        {
+            var remaining = await ssh.RunAsync("""
+                set -eu
+                if test -d /srv/v8-ci; then
+                    find /srv/v8-ci ! -type d ! -path /srv/v8-ci/v8_ci_gitlab.env -print
+                fi
+                find /usr/local/bin -maxdepth 2 -name .v8-ci-install.lock -print
+                find /usr/local/bin -maxdepth 2 -type f -path '*/.v8-ci-transaction.*/*' -print
+                find /run/lock -maxdepth 1 -name 'v8-ci*' -print
+                if test -e /run/v8-ci-maintenance.lock; then printf '%s\n' /run/v8-ci-maintenance.lock; fi
+                """, ct);
+            Assert.Equal(0, remaining.ExitCode);
+            Assert.Equal("", remaining.Output.Trim());
+        }
         Assert.All(before.Keep, item => Assert.Contains(after.Keep,
             kept => kept.Kind == item.Kind && kept.Id == item.Id));
+        if (verifyRunningHelper)
+        {
+            var boundData = await ssh.RunAsync("""
+                set -eu
+                docker start --attach issue47-external-bind
+                docker container rm issue47-external-bind >/dev/null
+                docker volume rm v8-ci-sonar-57bae831-a42f-4825-8473-ea4cd7428901-source >/dev/null
+                """, ct);
+            Assert.Equal(0, boundData.ExitCode);
+            Assert.Equal("protected-by-bind", boundData.Output.Trim());
+        }
+    }
+
+    private sealed class UninstallProbeSsh(IServerSsh transport, bool interrupt = false) : IServerSsh
+    {
+        public async Task<ServerCommandResult> RunAsync(string command, CancellationToken ct,
+            string? standardInput = null, TimeSpan? timeout = null)
+        {
+            var applying = standardInput?.StartsWith("{\"Mode\":\"apply\"", StringComparison.Ordinal) == true;
+            if (interrupt && applying)
+            {
+                const string point = "            for entry in request['Images']:";
+                var index = standardInput!.IndexOf(point, StringComparison.Ordinal);
+                Assert.True(index > 0);
+                standardInput = standardInput.Insert(index, "            raise ValueError('Injected test interruption')\n");
+            }
+            var result = await transport.RunAsync(command, ct, standardInput, timeout);
+            if (applying && !interrupt)
+                Assert.True(result.ExitCode == 0 && !result.Output.Contains("\"Issue\":", StringComparison.Ordinal),
+                    result.Error);
+            return result;
+        }
+
+        public Task UploadAsync(Stream source, string remotePath, CancellationToken ct) =>
+            transport.UploadAsync(source, remotePath, ct);
+
+        public Task DownloadAsync(string remotePath, Stream target, CancellationToken ct) =>
+            transport.DownloadAsync(remotePath, target, ct);
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task RemovesConfiguredInstallationFromCustomPaths()
+    {
+        var (profile, ssh) = OpenProfile();
+        Assert.Equal(profile.Host, Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_APPLY"));
+        var binary = Environment.GetEnvironmentVariable("V8CI_UNINSTALL_PROBE_BINARY")
+            ?? throw new InvalidOperationException("Set V8CI_UNINSTALL_PROBE_BINARY to the candidate Linux release.");
+        const string root = "/opt/v8-ci-issue47-acceptance";
+        const string sentinel = root + "/external";
+        profile = profile with { BinaryPath = root + "/v8-ci", PolicyPath = root + "/policy.yaml", StateRoot = root + "/state" };
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(8));
+        var ct = limit.Token;
+        var prepared = await ssh.RunAsync("""
+            set -eu
+            test "$(systemd-detect-virt --container)" = lxc
+            test ! -e /usr/local/bin/v8-ci
+            mkdir -p -m 700 -- /opt/v8-ci-issue47-acceptance/state
+            printf '%s\n' external-control > /opt/v8-ci-issue47-acceptance/external
+            """, ct);
+        Assert.Equal(0, prepared.ExitCode);
+        var installed = await new ServerMaintenance(ssh, profile.BinaryPath).InstallV8CiAsync(binary, ct);
+        Assert.True(installed.Succeeded, installed.Error);
+        var timer = await new ServerAutoClean(ssh, profile).EnsureAsync(3, ct);
+        const string otherService = "v8-ci-issue47-shared-test.service";
+        var shared = await ssh.RunAsync("""
+            set -eu
+            service=/etc/systemd/system/v8-ci-issue47-shared-test.service
+            test ! -L "$service"
+            printf '%s\n' '[Service]' 'Type=oneshot' \
+                'ExecStart=/opt/v8-ci-issue47-acceptance/v8-ci --version' > "$service"
+            systemctl daemon-reload
+            """, ct);
+        Assert.Equal(0, shared.ExitCode);
+        var service = new ServerUninstall(profile, ssh);
+        var before = await service.PreviewAsync(ct);
+        Assert.Empty(before.Blockers);
+        Assert.DoesNotContain(before.Remove, item => item.Id == profile.BinaryPath);
+        Assert.Contains(before.Remove, item => item.Id == timer.Unit);
+        var removed = await service.ExecuteAsync(before, ct);
+        Assert.True(removed.Verified, string.Join("\n", removed.Issues));
+        var sharedBinary = await ssh.RunAsync("systemctl start " + otherService, ct);
+        Assert.Equal(0, sharedBinary.ExitCode);
+        var releaseShared = await ssh.RunAsync("rm -- /etc/systemd/system/" + otherService +
+            " && systemctl daemon-reload", ct);
+        Assert.Equal(0, releaseShared.ExitCode);
+        var residual = await service.PreviewAsync(ct);
+        Assert.Contains(residual.Remove, item => item.Id == profile.BinaryPath);
+        Assert.Contains(residual.Remove, item => item.Id == profile.PolicyPath);
+        var retried = await service.ExecuteAsync(residual, ct);
+        Assert.True(retried.Verified, string.Join("\n", retried.Issues));
+        Assert.Empty((await service.PreviewAsync(ct)).Remove);
+        var remaining = await ssh.RunAsync("find " + root + " -mindepth 1 ! -type d -print", ct);
+        Assert.Equal(0, remaining.ExitCode);
+        Assert.Equal(sentinel, remaining.Output.Trim());
+        var cleanup = await ssh.RunAsync("rm -- " + sentinel + " && rmdir -- " + root + "/state " + root, ct);
+        Assert.Equal(0, cleanup.ExitCode);
     }
 
     [Fact]

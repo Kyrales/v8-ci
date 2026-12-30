@@ -113,7 +113,7 @@ public sealed partial class ServerImageBuild
         Func<RemoteImageInputs,CancellationToken,Task<OfflineImageBundle>>? prepareOffline=null,
         Func<RemoteImageInputs,CancellationToken,IProgress<OfflinePreparationProgress>?,Task<RegistryImageBundle?>>? prepareScanner=null)
     {
-        this.ssh = ssh;
+        this.ssh = ServerStorageSsh.Protect(ssh);
         this.profile = profile;
         this.openRuntime = openRuntime;
         this.prepareRunner=(inputs,ct,progress)=>prepareRunner is null?RunnerReleaseDownload.PrepareAsync(inputs,ct,progress):prepareRunner(inputs,ct);

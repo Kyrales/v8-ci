@@ -55,8 +55,9 @@ internal sealed record DirectRunSubmission(string Id, string Root, string Config
 internal sealed record DirectHistorySummary(string? Phase,string? Terminal,long? StartedUnixMs,long? DurationMs,long? ArtifactsBytes,string? RunId,string? RunRoot,string? ExecutionImage);
 internal sealed record DirectRunObservation(DirectRunSubmission Submission, RemoteRun? Run, string Console, int? ExitCode, bool Active);
 
-internal sealed partial class ServerDirectRun(IServerSsh ssh, ServerProfile profile, string localProjectId)
+internal sealed partial class ServerDirectRun(IServerSsh transport, ServerProfile profile, string localProjectId)
 {
+    private readonly IServerSsh ssh = ServerStorageSsh.Protect(transport);
     private string ProjectIdentity => Path.GetFullPath(localProjectId).TrimEnd('\\','/').ToUpperInvariant();
     private string DirectStateRoot => ServerSsh.ValidateAbsolutePath(profile.StateRoot).TrimEnd('/');
     private string DirectHome => DirectStateRoot + "/direct";

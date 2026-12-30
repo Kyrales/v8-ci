@@ -1,21 +1,60 @@
 import hashlib
+import base64
+import contextlib
+import fcntl
+import json
 import os
+import re
 import stat
+import subprocess
+import sys
+import urllib.parse
 
-def open_parent(path):
+def open_parent(path, scope=None):
     parts = path.split('/')
     if len(parts) < 3 or parts[0] != '' or any(p in ('', '.', '..') for p in parts[1:]):
         raise ValueError('Unsafe managed file path')
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
+        current = ''
         for part in parts[1:-1]:
+            current += '/' + part
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            if scope is not None and (current == scope or current.startswith(scope + '/')) and mount_id(child) != mount_id(fd):
+                os.close(child)
+                raise ValueError('Mounted distribution directory')
             os.close(fd)
             fd = child
         return fd, parts[-1]
     except BaseException:
         os.close(fd)
         raise
+
+@contextlib.contextmanager
+def open_tree(root):
+    try:
+        parent, name = open_parent(root)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        finally:
+            os.close(parent)
+    except FileNotFoundError:
+        yield ()
+        return
+    try:
+        if os.path.realpath(root) != root:
+            raise ValueError('Redirected storage path')
+        def raise_error(error):
+            raise error
+        yield ((root if folder == '.' else root + folder[1:], directories, entries, entry_fd)
+               for folder, directories, entries, entry_fd in
+               os.fwalk('.', dir_fd=fd, follow_symlinks=False, onerror=raise_error))
+    finally:
+        os.close(fd)
+
+def walk_tree(root):
+    with open_tree(root) as tree:
+        yield from tree
 
 def mount_id(fd):
     with open(f'/proc/self/fdinfo/{fd}', encoding='ascii') as info:
@@ -25,30 +64,33 @@ def metadata_key(info):
     return [info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_size,
             info.st_ctime_ns, info.st_mtime_ns]
 
-def identity_at(parent, name):
+def identity_at(parent, name, allow_shared=False):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(name, flags, dir_fd=parent), 'rb') as file:
         info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or mount_id(file.fileno()) != mount_id(parent):
+        if (not stat.S_ISREG(info.st_mode) or (not allow_shared and info.st_nlink != 1)
+                or mount_id(file.fileno()) != mount_id(parent)):
             raise ValueError('Unconfirmed file')
-        digest = hashlib.file_digest(file, 'sha256').hexdigest()
+        checksum = hashlib.sha256()
+        for block in iter(lambda: file.read(1024 * 1024), b''):
+            checksum.update(block)
         if metadata_key(os.fstat(file.fileno())) != metadata_key(info):
             raise ValueError('File changed during verification')
         p = os.fstat(parent)
-        return [[p.st_dev, p.st_ino, mount_id(parent)], metadata_key(info), digest]
+        return [[p.st_dev, p.st_ino, mount_id(parent)], metadata_key(info), checksum.hexdigest()]
 
-def file_identity(path):
-    parent, name = open_parent(path)
+def file_identity(path, allow_shared=False, scope=None):
+    parent, name = open_parent(path, scope)
     try:
-        return identity_at(parent, name)
+        return identity_at(parent, name, allow_shared)
     finally:
         os.close(parent)
 
-def remove_file(path, expected):
+def remove_file(path, expected, allow_shared=False, scope=None):
     try:
-        parent, name = open_parent(path)
+        parent, name = open_parent(path, scope)
         try:
-            if identity_at(parent, name) != expected:
+            if identity_at(parent, name, allow_shared) != expected:
                 return False
             if metadata_key(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected[1]:
                 return False
@@ -58,3 +100,1042 @@ def remove_file(path, expected):
             os.close(parent)
     except (OSError, ValueError):
         return False
+
+def read_metadata(path, limit):
+    parent, name = open_parent(path)
+    try:
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent), 'rb') as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.fstat(parent).st_uid or info.st_size > limit:
+                raise ValueError('Unconfirmed software metadata')
+            value = file.read(limit + 1)
+            if len(value) > limit:
+                raise ValueError('Software metadata too large')
+            return value
+    finally:
+        os.close(parent)
+
+def software_inventory(root, scope=None):
+    try:
+        if read_metadata(root + '/.v8-ci-owner', 128).strip() != b'v8-ci-software-v1':
+            return {}
+        value = json.loads(read_metadata(root + '/.manifest.json', 16 * 1024 * 1024))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(value, dict) or value.get('Version') != 1 or not isinstance(value.get('Files'), dict):
+        raise ValueError('Invalid software manifest')
+    candidates = {}
+    for relative, meta in value['Files'].items():
+        if not isinstance(meta, dict):
+            continue
+        component = meta.get('Component')
+        patterns = {
+            'platform': r'platform/[\w.-]+/platform\.run',
+            'edt': r'edt/[\w.-]+/edt\.tar\.gz',
+            'v8-runner': r'v8-runner/v8-runner'
+        }
+        sha = meta.get('Sha256')
+        if component not in patterns or not re.fullmatch(patterns[component], relative):
+            continue
+        if any(part in ('.', '..') for part in relative.split('/')):
+            continue
+        if isinstance(sha, str) and re.fullmatch('[a-f0-9]{64}', sha):
+            candidates[relative] = sha
+
+    system = value.get('System')
+    if system is not None:
+        if read_metadata(root + '/system/.v8-ci-managed', 128).strip() != b'v8-ci-system-inputs-v1':
+            raise ValueError('Unconfirmed system distribution storage')
+        for item in system['entries']:
+            relative = item['path']
+            sha = item['sha256']
+            if not isinstance(relative, str) or not isinstance(sha, str) or not re.fullmatch('[a-f0-9]{64}', sha):
+                raise ValueError('Invalid system distribution entry')
+            parts = relative.split('/')
+            if len(parts) != 2 or parts[0] not in ('01_AstraLinux', '02_SystemPackages', '03_Scrot', '04_Fonts') or parts[1] in ('', '.', '..') or any(ord(char) < 32 or char == '\\' for char in relative):
+                raise ValueError('Invalid system distribution path')
+            candidates['system/' + relative] = sha
+
+    result = {}
+    for relative, sha in candidates.items():
+        path = root + '/' + relative
+        try:
+            identity = file_identity(path, allow_shared=True, scope=scope or root)
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            continue
+        if identity[2] == sha:
+            result[path] = identity
+    return result
+
+def readable_operation_name(relative):
+    return re.fullmatch(r'[\w.-]{1,65}/\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d{1,4})?', relative)
+
+def build_project_scope(folder):
+    try:
+        owner = json.loads(read_metadata(folder + '/.project.json', 65536))
+    except (FileNotFoundError, ValueError):
+        return None
+    if isinstance(owner, dict) and set(owner) == {'Scope'} and isinstance(owner['Scope'], str):
+        return owner['Scope'] or None
+    return None
+
+def readable_operation(folder, relative):
+    if not readable_operation_name(relative):
+        return False
+    receipt = json.loads(read_metadata(folder + '/operation.json', 65536))
+    return (receipt.get('Version') == 1 and re.fullmatch(r'[a-f0-9]{32}', receipt.get('Id', ''))
+            and isinstance(receipt.get('Scope'), str) and receipt['Scope'] == build_project_scope(os.path.dirname(folder)))
+
+def project_input_inventory():
+    root = '/srv/v8-ci/inputs'
+    builds = '/srv/v8-ci/ci-image-builds'
+    result = {}
+    for folder, directories, entries, _ in walk_tree(builds):
+        if folder.count('/') - builds.count('/') >= 3:
+            directories.clear()
+        try:
+            relative = folder[len(builds):].strip('/')
+            legacy = re.fullmatch(r'[a-f0-9]{32}/[a-f0-9]{64}/([a-f0-9]{32})', relative)
+            if legacy and 'inputs.sha256' in entries and 'worker.lock' in entries and 'status' in entries:
+                status = read_metadata(folder + '/status', 2048).split(b'\t', 1)[0]
+                if status in (b'succeeded', b'failed', b'ready'):
+                    checksums = read_metadata(folder + '/inputs.sha256', 65536)
+                    for match in re.finditer(rb'^([a-f0-9]{64})  context/inputs/(base\.dt|1Cv8\.1CD)$', checksums, re.MULTILINE):
+                        digest, name = (part.decode('ascii') for part in match.groups())
+                        matches = {}
+                        for project in os.listdir(root):
+                            if not re.fullmatch(r'[a-z0-9_-]{1,36}-[a-f0-9]{12}', project):
+                                continue
+                            path = f'{root}/{project}/{legacy[1][:12]}/{name}'
+                            try:
+                                identity = file_identity(path, allow_shared=True, scope=root)
+                            except (FileNotFoundError, ValueError):
+                                continue
+                            if identity[2] == digest:
+                                matches[path] = identity
+                        if len(matches) == 1:
+                            result.update(matches)
+            if 'input-hashes.json' not in entries or 'operation.json' not in entries:
+                continue
+            if not readable_operation(folder, relative):
+                continue
+            receipt = json.loads(read_metadata(folder + '/input-hashes.json', 65536))
+            path = receipt.get('BasePath')
+            scope = receipt.get('BaseStorageScope')
+            if not isinstance(path, str):
+                continue
+            match = re.fullmatch(re.escape(root) + r'/([a-z0-9_-]{1,64})/base/(?:[\w.-]+\.(?i:dt)|[\w.-]+/1Cv8\.1CD)', path)
+            if not match or match[1] == 'software':
+                continue
+            identity = file_identity(path, allow_shared=True, scope=root)
+            marker = root + '/' + match[1] + '/.v8-ci-owner'
+            try:
+                marker_value = read_metadata(marker, 128).strip().decode('ascii')
+            except FileNotFoundError:
+                marker_value = None
+            if marker_value is not None and (not re.fullmatch(r'[a-f0-9]{64}', scope or '') or marker_value != scope):
+                continue
+            checksum_matches = False
+            if 'inputs.sha256' in entries:
+                status = read_metadata(folder + '/status', 2048).split(b'\t', 1)[0]
+                checksums = read_metadata(folder + '/inputs.sha256', 65536)
+                stage_name = '1Cv8.1CD' if path.endswith('/1Cv8.1CD') else 'base.dt'
+                checksum_matches = status == b'succeeded' and (
+                    f'{identity[2]}  context/inputs/{stage_name}'.encode('ascii') in checksums.splitlines())
+            if checksum_matches:
+                result[path] = identity
+        except (FileNotFoundError, UnicodeError, ValueError):
+            continue
+    return result
+
+def saved_base_inventory(entries):
+    root = '/srv/v8-ci/inputs'
+    files = {}
+    grouped = {}
+    for entry in entries:
+        grouped.setdefault(entry['Path'], set()).add((entry['Scope'], entry['Sha256']))
+    for path, claims in grouped.items():
+        match = re.fullmatch(re.escape(root) + r'/([a-z0-9_-]{1,64})/base/(?:[\w.-]+\.(?i:dt)|[\w.-]+/1Cv8\.1CD)', path)
+        if not match or match[1] == 'software' or len(claims) != 1:
+            continue
+        scope, checksum = next(iter(claims))
+        if not re.fullmatch(r'[a-f0-9]{64}', scope or '') or not re.fullmatch(r'[a-f0-9]{64}', checksum or ''):
+            continue
+        try:
+            try:
+                marker = read_metadata(root + '/' + match[1] + '/.v8-ci-owner', 128).strip()
+            except FileNotFoundError:
+                marker = None
+            if marker is not None and marker != scope.encode('ascii'):
+                continue
+            identity = file_identity(path, allow_shared=True, scope=root)
+        except (FileNotFoundError, ValueError):
+            continue
+        if identity[2] == checksum:
+            files[path] = identity
+    return files
+
+def build_artifacts(existing_images):
+    root = '/srv/v8-ci/ci-image-builds'
+    names = {
+        'build.log', 'build.sh', 'cache-cleanup.json', 'finalize.log', 'finalized',
+        'import.json', 'inputs.sha256', 'load.log', 'reuse.json',
+        'scanner-installed.json', 'scanner.json', 'scanner.log', 'scanner.py', 'started-at',
+        'publication', 'publication.log', 'finished-at', 'input-hashes.json', 'operation.json',
+        'reference', 'status',
+    }
+    files = {}
+    for folder, directories, entries, _ in walk_tree(root):
+        relative = folder[len(root):].strip('/')
+        children = set(directories)
+        if relative.count('/') >= 2:
+            directories.clear()
+        legacy = re.fullmatch(r'[a-f0-9]{32}/[a-f0-9]{64}/[a-f0-9]{32}', relative)
+        if not {'status', 'reference'}.issubset(entries):
+            stale_locks = {'worker.lock', 'finalize.lock'} & set(entries)
+            publication = {'publication', 'publication.log', 'publication.tmp'}
+            if legacy and not children and 'publication' in entries and set(entries) <= publication | {'finalize.lock'}:
+                state = read_metadata(folder + '/publication', 128).strip()
+                if re.fullmatch(rb'(?:unconfirmed|warning|published sha256:[a-f0-9]{64})', state):
+                    if 'publication.tmp' in entries and not re.fullmatch(
+                            rb'(?:unconfirmed|warning|published sha256:[a-f0-9]{64})',
+                            read_metadata(folder + '/publication.tmp', 128).strip()):
+                        continue
+                    found = {folder + '/' + name: file_identity(folder + '/' + name, scope=root) for name in entries}
+                    if all(identity[1][2] == os.geteuid() and (not path.endswith('.lock') or identity[1][4] == 0)
+                           for path, identity in found.items()):
+                        files.update(found)
+            elif ((legacy or (readable_operation_name(relative) and build_project_scope(os.path.dirname(folder))))
+                  and stale_locks and set(entries) == stale_locks and children <= {'launch'}
+                  and not any(children or leaves for _, children, leaves, _ in walk_tree(folder + '/launch'))):
+                for name in stale_locks:
+                    path = folder + '/' + name
+                    identity = file_identity(path, scope=root)
+                    if identity[1][2] == os.geteuid() and identity[1][4] == 0:
+                        files[path] = identity
+            continue
+        try:
+            fields = read_metadata(folder + '/status', 2048).strip().split(b'\t')
+            reference = read_metadata(folder + '/reference', 2048).strip()
+            if (len(fields) not in (6, 7) or fields[0] not in (b'succeeded', b'failed', b'ready')
+                    or not re.fullmatch(rb'[a-z-]{1,32}', fields[1])
+                    or not re.fullmatch(rb'(?:-|sha256:[a-f0-9]{64})', fields[2])
+                    or not re.fullmatch(rb'(?:-|[a-zA-Z0-9._:/-]+)', reference)):
+                continue
+            if fields[2].decode('ascii') in existing_images:
+                continue
+            if 'operation.json' in entries:
+                if not readable_operation(folder, relative):
+                    continue
+            elif not legacy or 'worker.lock' not in entries:
+                continue
+            for name in set(entries) & (names | {'worker.lock', 'finalize.lock'}):
+                try:
+                    path = folder + '/' + name
+                    files[path] = file_identity(path, scope=root)
+                except (FileNotFoundError, ValueError):
+                    continue
+        except (FileNotFoundError, ValueError):
+            continue
+    return files
+
+def offline_cache_receipts(engine, existing_images):
+    root = '/srv/v8-ci/offline-cache'
+    path = root + '/images/' + hashlib.sha256(engine.encode()).hexdigest()
+    files = {}
+    for folder, directories, entries, _ in walk_tree(path):
+        directories.clear()
+        for name in entries:
+            if not re.fullmatch(r'(?:base|system)-[a-f0-9]{64}\.image', name):
+                continue
+            candidate = folder + '/' + name
+            image = read_metadata(candidate, 128).strip().decode('ascii')
+            if re.fullmatch(r'sha256:[a-f0-9]{64}', image) and image not in existing_images:
+                files[candidate] = file_identity(candidate, scope=root)
+    return files
+
+def offline_cache_locks(engine, removable_receipts):
+    root = '/srv/v8-ci/offline-cache'
+    files = {}
+    for folder in (root + '/files', root + '/images/' + hashlib.sha256(engine.encode()).hexdigest()):
+        for current, directories, entries, _ in walk_tree(folder):
+            lock = '.publish.lock' if current.endswith('/files') else '.system.lock'
+            if not directories and lock in entries and all(
+                    name == lock or current + '/' + name in removable_receipts for name in entries):
+                path = current + '/' + lock
+                identity = file_identity(path, scope=root)
+                if identity[1][4] == 0:
+                    files[path] = identity
+            directories.clear()
+    return files
+
+def idle_direct_metadata():
+    root = '/srv/v8-ci/direct'
+    files = {}
+    for folder, directories, entries, _ in walk_tree(root):
+        relative = folder[len(root):].strip('/')
+        if not relative:
+            continue
+        if '/' in relative:
+            directories.clear()
+            continue
+        children = set(directories)
+        directories.clear()
+        names = set(entries)
+        if not re.fullmatch(r'[\w.-]{1,120}', relative) or relative.startswith('.'):
+            continue
+        if children - {'.leases'} or names - {'.project.json', '.launch.lock'}:
+            continue
+        marker = folder + '/.project.json'
+        if '.project.json' in names:
+            try:
+                record = json.loads(read_metadata(marker, 65536))
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or set(record) != {'identity'}:
+                continue
+            identity = record['identity']
+            if not isinstance(identity, str) or not re.match(r'^(?:[A-Za-z]:[\\/]|/|\\\\)', identity):
+                continue
+            if re.fullmatch(r'[a-f0-9]{64}', relative) and hashlib.sha256(identity.encode()).hexdigest() != relative:
+                continue
+        elif not re.fullmatch(r'[a-f0-9]{64}', relative) or '.launch.lock' not in names:
+            continue
+        candidates = [folder + '/.launch.lock'] if '.launch.lock' in names else []
+        if '.leases' in children:
+            with open_tree(folder + '/.leases') as tree:
+                listing = next(iter(tree), None)
+            if listing is None:
+                continue
+            path, subfolders, leaves, _ = listing
+            if subfolders or any(not re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.lock', name) for name in leaves):
+                continue
+            candidates.extend(path + '/' + name for name in leaves)
+        try:
+            metadata = {path: file_identity(path, scope=root) for path in candidates}
+        except (FileNotFoundError, ValueError):
+            continue
+        if any(value[1][4] != 0 for value in metadata.values()):
+            continue
+        if '.project.json' in names:
+            marker_identity = file_identity(marker, scope=root)
+            if marker_identity[1][2] != os.geteuid():
+                continue
+            metadata[marker] = marker_identity
+        files.update(metadata)
+    return files
+
+DISTRIBUTION_GATES = {
+    '/srv/v8-ci/locks/inputs.lock': '/srv/v8-ci/.input-store.lock',
+    '/srv/v8-ci/locks/system-inputs.lock': '/srv/v8-ci/.system-inputs.lock',
+    '/srv/v8-ci/locks/software-manifest.lock': '/srv/v8-ci/.software-manifest.lock',
+}
+SCANNER_GATE = '/srv/v8-ci/locks/scanners/sonarsource/sonar-scanner-cli/latest.lock'
+LEGACY_SCANNER_GATE = '/srv/v8-ci/.scanner-' + hashlib.sha256(b'sonarsource/sonar-scanner-cli:latest').hexdigest() + '.lock'
+RUNTIME_GATE = '/run/v8-ci-maintenance.lock'
+INSTALL_LOCK = '/usr/local/bin/.v8-ci-install.lock'
+SETUP_LOCKS = ('/run/lock/v8-ci-auto-clean.lock', '/run/lock/v8-ci-direct-clean-install.lock')
+
+def managed_lock_inventory():
+    root = '/srv/v8-ci/locks'
+    files = {}
+    candidates = {root + '/layout.lock',
+                  root + '/direct/.names.lock', '/srv/v8-ci/direct/.names.lock'}
+    linked_gates = {**DISTRIBUTION_GATES, SCANNER_GATE: LEGACY_SCANNER_GATE}
+    for folder, _, entries, _ in walk_tree(root + '/images'):
+        repository = folder[len(root + '/images/'):].split('/')
+        if folder != root + '/images' and all(re.fullmatch(r'(?:[a-z0-9._-]|%[A-F0-9]{2})+', part) for part in repository):
+            for name in entries:
+                if re.fullmatch(r'[\w][\w.-]{0,127}\.lock', name):
+                    ref = urllib.parse.unquote('/'.join(repository)) + ':' + name[:-5]
+                    digest = hashlib.sha256(ref.encode()).hexdigest()
+                    linked_gates[folder + '/' + name] = '/srv/v8-ci/.image-tag-' + digest + '.lock'
+    for folder, directories, entries, _ in walk_tree(root + '/direct'):
+        if folder == root + '/direct':
+            continue
+        if directories or '.resource.json' not in entries:
+            directories.clear()
+            continue
+        marker = folder + '/.resource.json'
+        data = json.loads(read_metadata(marker, 65536))
+        if not isinstance(data, dict) or set(data) != {'identity'} or not isinstance(data['identity'], str):
+            continue
+        if not re.match(r'^(?:[A-Za-z]:[\\/]|/|\\\\)', data['identity']):
+            continue
+        label = data['identity'].replace('\\', '/').rstrip('/').rsplit('/', 1)[-1].lower()
+        stem = re.sub(r'[^\w.-]+', '-', label).strip('.-')[:60] or 'resource'
+        if not re.fullmatch(re.escape(stem) + r'(?:-\d{1,4})?', os.path.basename(folder)):
+            continue
+        group = {}
+        for name in entries:
+            path = folder + '/' + name
+            if re.fullmatch(r'[a-f0-9]{64}\.lock', name):
+                group[path] = file_identity(path, scope=root)
+                if group[path][1][4] != 0:
+                    break
+            elif re.fullmatch(r'[a-f0-9]{64}\.owner\.json', name):
+                peer = name.removesuffix('.owner.json') + '.lock'
+                owner = json.loads(read_metadata(path, 65536))
+                if peer not in entries or not isinstance(owner, dict) or set(owner) != {'host', 'pid', 'run_id', 'timestamp'}:
+                    break
+                group[path] = file_identity(path, scope=root)
+            elif name != '.resource.json':
+                break
+        else:
+            group[marker] = file_identity(marker, scope=root)
+            if all(identity[1][2] == os.geteuid() and not identity[1][3] & 0o022 for identity in group.values()):
+                files.update(group)
+    for path in candidates:
+        scope = root if path.startswith(root + '/') else '/srv/v8-ci/direct'
+        try:
+            identity = file_identity(path, scope=scope)
+        except (FileNotFoundError, ValueError):
+            continue
+        if identity[1][4] == 0 and identity[1][2] == os.geteuid() and not identity[1][3] & 0o022:
+            files[path] = identity
+    for current, legacy in linked_gates.items():
+        group = {}
+        for path in (current, legacy):
+            try:
+                identity = file_identity(path, allow_shared=True, scope='/srv/v8-ci')
+            except (FileNotFoundError, ValueError):
+                continue
+            if identity[1][2] == 0 and identity[1][4] == 0 and not identity[1][3] & 0o022:
+                group[path] = identity
+        for path, identity in group.items():
+            peer = legacy if path == current else current
+            if path == LEGACY_SCANNER_GATE and peer in group and group[peer][1][:2] != identity[1][:2]:
+                continue
+            info = os.stat(path, follow_symlinks=False)
+            if info.st_nlink == 1 or (info.st_nlink == 2 and peer in group and group[peer][1] == identity[1]):
+                files[path] = identity
+    return files
+
+def managed_inputs(software_root, engine, existing_images, saved_bases=()):
+    software = software_inventory(software_root, '/srv/v8-ci/inputs')
+    project_inputs = project_input_inventory() | saved_base_inventory(saved_bases)
+    receipts = offline_cache_receipts(engine, existing_images)
+    builds = build_artifacts(existing_images)
+    return (software | software_metadata(software_root, software) | project_inputs
+            | empty_project_markers('/srv/v8-ci/inputs', '.v8-ci-owner', project_inputs)
+            | builds | empty_project_markers('/srv/v8-ci/ci-image-builds', '.project.json', builds)
+            | receipts | offline_cache_locks(engine, receipts) | idle_direct_metadata() | managed_lock_inventory())
+
+def installer_residue():
+    root = '/usr/local/bin'
+    files = {}
+    try:
+        identity = file_identity(INSTALL_LOCK, scope=root)
+        if identity[1][2] == 0 and stat.S_IMODE(identity[1][3]) == 0o600 and identity[1][4] == 0:
+            files[INSTALL_LOCK] = identity
+    except FileNotFoundError:
+        pass
+    for path in SETUP_LOCKS:
+        try:
+            identity = file_identity(path)
+        except FileNotFoundError:
+            continue
+        if identity[1][2] == 0 and not identity[1][3] & 0o022 and identity[1][4] == 0:
+            files[path] = identity
+    for folder, directories, entries, _ in walk_tree(root):
+        if folder == root:
+            directories[:] = [name for name in directories if re.fullmatch(r'\.v8-ci-transaction\.[A-Za-z0-9]{10}', name)]
+            continue
+        if not directories and set(entries) <= {'previous', 'new'}:
+            for name in entries:
+                path = folder + '/' + name
+                identity = file_identity(path, scope=root)
+                if identity[1][2] == 0 and identity[1][3] & 0o111 and is_v8ci_binary(path, identity):
+                    files[path] = identity
+        directories.clear()
+    return files
+
+def software_metadata(root, known_files):
+    marker = root + '/.v8-ci-owner'
+    try:
+        if read_metadata(marker, 128).strip() != b'v8-ci-software-v1':
+            return {}
+    except FileNotFoundError:
+        return {}
+    allowed = {marker, root + '/.manifest.json', root + '/system/.v8-ci-managed'}
+    present = set()
+    for folder, directories, entries, fd in walk_tree(root):
+        if any(stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode) for name in directories):
+            return {}
+        present.update(folder + '/' + name for name in entries)
+    if present - allowed - known_files.keys():
+        return {}
+    system_marker = root + '/system/.v8-ci-managed'
+    if system_marker in present and read_metadata(system_marker, 128).strip() != b'v8-ci-system-inputs-v1':
+        return {}
+    return {path: file_identity(path, scope='/srv/v8-ci/inputs') for path in present & allowed}
+
+def empty_project_markers(root, marker_name, known_files):
+    files = {}
+    for folder, directories, entries, _ in walk_tree(root):
+        if folder == root:
+            if marker_name == '.v8-ci-owner':
+                directories[:] = [name for name in directories if name != 'software']
+            continue
+        directories.clear()
+        if entries != [marker_name]:
+            continue
+        marker = folder + '/' + marker_name
+        if any(child + '/' + name not in known_files
+               for child, _, other_entries, _fd in walk_tree(folder)
+               if child != folder for name in other_entries):
+            continue
+        data = read_metadata(marker, 65536).strip()
+        if marker_name == '.project.json':
+            try:
+                scope = json.loads(data)
+            except ValueError:
+                continue
+            valid = isinstance(scope, dict) and set(scope) == {'Scope'} and isinstance(scope['Scope'], str) and scope['Scope']
+        else:
+            valid = re.fullmatch(rb'[a-f0-9]{64}', data)
+        if valid:
+            files[marker] = file_identity(marker, scope=root)
+    return files
+
+@contextlib.contextmanager
+def distribution_locks():
+    with contextlib.ExitStack() as stack:
+        seen = set()
+        names = {**DISTRIBUTION_GATES, **{old: current for current, old in DISTRIBUTION_GATES.items()}}
+        for path, peer in names.items():
+            try:
+                parent, name = open_parent(path)
+            except FileNotFoundError:
+                continue
+            try:
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                except FileNotFoundError:
+                    continue
+                gate = stack.enter_context(os.fdopen(fd, 'rb'))
+                info = os.fstat(gate.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                    raise ValueError('Unconfirmed maintenance lock')
+                if info.st_nlink != 1:
+                    alias = os.stat(peer, follow_symlinks=False)
+                    if info.st_nlink != 2 or (info.st_dev, info.st_ino) != (alias.st_dev, alias.st_ino):
+                        raise ValueError('Unconfirmed maintenance lock hard link')
+            finally:
+                os.close(parent)
+            key = info.st_dev, info.st_ino
+            if key not in seen:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen.add(key)
+        yield
+
+def lock_approved_storage_files(stack, expected):
+    scanner_gate = None
+    held = {}
+    for path, identity in expected.items():
+        if not path.endswith('.lock') or path in DISTRIBUTION_GATES:
+            continue
+        if not (path.startswith('/srv/v8-ci/locks/') or os.path.dirname(path) == '/srv/v8-ci'
+                or path in ('/srv/v8-ci/direct/.names.lock', INSTALL_LOCK, *SETUP_LOCKS)):
+            continue
+        if path in DISTRIBUTION_GATES.values():
+            continue
+        key = tuple(identity[1][:2])
+        if key in held:
+            if path in (SCANNER_GATE, LEGACY_SCANNER_GATE):
+                scanner_gate = held[key]
+            continue
+        parent, name = open_parent(path)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            gate = stack.enter_context(os.fdopen(fd, 'rb'))
+            if metadata_key(os.fstat(fd)) != identity[1]:
+                raise ValueError('Storage lock changed')
+            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held[key] = fd
+            if path in (SCANNER_GATE, LEGACY_SCANNER_GATE):
+                scanner_gate = fd
+        finally:
+            os.close(parent)
+    return scanner_gate
+
+def assert_no_legacy_lock_users(expected):
+    protected = {tuple(identity[1][:2]) for path, identity in expected.items()
+                 if path in DISTRIBUTION_GATES or path in DISTRIBUTION_GATES.values() or path == RUNTIME_GATE
+                 or os.path.basename(path).startswith(('.image-tag-', '.scanner-'))
+                 or path in (SCANNER_GATE, INSTALL_LOCK, *SETUP_LOCKS)
+                 or path.endswith(('/.names.lock', '/layout.lock'))}
+    if not protected:
+        return
+    self_pid = str(os.getpid())
+    with os.scandir('/proc') as processes:
+        for process in processes:
+            if not process.name.isdecimal() or process.name == self_pid:
+                continue
+            try:
+                with os.scandir(process.path + '/fd') as descriptors:
+                    for descriptor in descriptors:
+                        try:
+                            info = descriptor.stat()
+                        except FileNotFoundError:
+                            continue
+                        if (info.st_dev, info.st_ino) in protected:
+                            raise ValueError('Another process has a selected storage lock open')
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+
+def remove_distributions(expected, removed):
+    proof_order = {'input-hashes.json': 1, 'inputs.sha256': 1, 'reference': 2, 'status': 2, 'publication': 2,
+                   'operation.json': 2, '.manifest.json': 2, '.v8-ci-managed': 2,
+                   '.v8-ci-owner': 3, 'worker.lock': 4, 'finalize.lock': 4,
+                   '.publish.lock': 4, '.system.lock': 4, '.project.json': 5, '.resource.json': 5, '.names.lock': 6}
+    gates = {*DISTRIBUTION_GATES, *DISTRIBUTION_GATES.values()}
+    unlinked = set()
+    for path, identity in sorted(expected.items(), key=lambda item: (
+            item[0] in gates, item[0].startswith('/srv/v8-ci/locks/'),
+            proof_order.get(os.path.basename(item[0]), 0), not item[0].startswith('/srv/v8-ci/inputs/'), item[0])):
+        if path.startswith('/usr/local/bin/'):
+            root = '/usr/local/bin'
+        elif path in SETUP_LOCKS:
+            root = None
+        elif path in gates or os.path.dirname(path) == '/srv/v8-ci':
+            root = '/srv/v8-ci'
+        else:
+            root = '/srv/v8-ci/' + path.split('/')[3]
+        key = tuple(identity[1][:2])
+        allow_shared = root == '/srv/v8-ci/inputs' or path.endswith('.lock') and (
+            root == '/srv/v8-ci' or path.startswith('/srv/v8-ci/locks/images/'))
+        if allow_shared and key in unlinked:
+            fresh = file_identity(path, allow_shared=True, scope=root)
+            if fresh[0] != identity[0] or fresh[1][:5] != identity[1][:5] or fresh[1][6:] != identity[1][6:] or fresh[2] != identity[2]:
+                raise ValueError('File changed after unlinking its other name: ' + path)
+            identity = fresh
+        if not remove_file(path, identity, allow_shared=allow_shared, scope=root):
+            raise ValueError('Distribution file changed: ' + path)
+        unlinked.add(key)
+        try:
+            parent, name = open_parent(path, root)
+            try:
+                os.stat(name, dir_fd=parent, follow_symlinks=False)
+            finally:
+                os.close(parent)
+        except FileNotFoundError:
+            removed.append(path)
+            continue
+        raise ValueError('Distribution pathname reappeared: ' + path)
+
+def systemctl(*args):
+    return subprocess.check_output(['systemctl', *args], text=True, timeout=30).strip()
+
+def is_v8ci_binary(path, identity):
+    parent, name = open_parent(path, os.path.dirname(path))
+    try:
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent), 'rb') as program:
+            if metadata_key(os.fstat(program.fileno())) != identity[1]:
+                return False
+            contents = program.read(64 * 1024 * 1024 + 1)
+    finally:
+        os.close(parent)
+    return len(contents) <= 64 * 1024 * 1024 and contents.startswith(b'\x7fELF') and b'v8-ci ' in contents
+
+def has_other_service(binary, policy, services):
+    listed = systemctl('list-unit-files', '--type=service', '--no-legend', '--no-pager')
+    names = [line.split()[0] for line in listed.splitlines()
+             if line.split() and line.split()[0].startswith('v8-ci-') and line.split()[0] not in services]
+    return any(binary in text or policy in text for text in
+               (systemctl('cat', name, '--no-pager') for name in names))
+
+def installation_inventory(binary, policy, bootstrap_hash, services):
+    try:
+        if has_other_service(binary, policy, services):
+            return {}
+        files = {}
+        try:
+            identity = file_identity(policy)
+            if identity[2] == bootstrap_hash:
+                files[policy] = identity
+        except FileNotFoundError:
+            pass
+        if os.path.lexists(binary):
+            identity = file_identity(binary)
+            if identity[1][2] != 0 or identity[1][3] & 0o022 or not identity[1][3] & 0o111:
+                return {}
+            if not is_v8ci_binary(binary, identity):
+                return {}
+            files[binary] = identity
+        if binary == '/usr/local/bin/v8-ci':
+            definition = '/etc/tmpfiles.d/v8-ci-maintenance.conf'
+            try:
+                if read_metadata(definition, 128).strip() == b'f /run/v8-ci-maintenance.lock 0644 root root -':
+                    files[definition] = file_identity(definition)
+            except FileNotFoundError:
+                pass
+        elif not services and policy not in files:
+            return {}
+        elif policy in files:
+            folder = os.path.dirname(binary)
+            if os.path.realpath(folder) == folder:
+                lock_path = folder + '/.v8-ci-install.lock'
+                # All binary installs in the same directory share this lock.
+                other = set(os.listdir(folder)) - {os.path.basename(binary), os.path.basename(policy),
+                                                   '.v8-ci-auto-clean', '.v8-ci-install.lock'}
+                if all(not os.access(folder + '/' + name, os.X_OK) or os.path.isdir(folder + '/' + name)
+                       for name in other):
+                    try:
+                        lock = file_identity(lock_path)
+                        if lock[1][2] == 0 and stat.S_IMODE(lock[1][3]) == 0o600 and lock[1][4] == 0:
+                            files[lock_path] = lock
+                    except FileNotFoundError:
+                        pass
+        return files
+    except (FileNotFoundError, ValueError, subprocess.SubprocessError):
+        return {}
+
+def local_docker(*args):
+    docker = ['docker', '--host', 'unix:///var/run/docker.sock']
+    env = dict(os.environ)
+    env.pop('DOCKER_CONTEXT', None)
+    return subprocess.check_output(docker + list(args), env=env, text=True, timeout=15).strip()
+
+def docker_sources(engine, removing=()):
+    query = local_docker
+    if query('info', '--format', '{{.ID}}') != engine:
+        raise ValueError('Docker Engine changed')
+    mounted = set()
+    for container in query('container', 'ls', '--all', '--quiet', '--no-trunc').splitlines():
+        if not re.fullmatch(r'[a-f0-9]{64}', container):
+            raise ValueError('Invalid Docker container identity')
+        if container in removing:
+            continue
+        info, = json.loads(query('container', 'inspect', '--', container))
+        if info['Id'] != container:
+            raise ValueError('Docker container changed')
+        for mount in info['Mounts']:
+            if mount['Type'] not in ('bind', 'volume'):
+                continue
+            sources = [mount['Source']]
+            if mount['Type'] == 'volume':
+                volume, = json.loads(query('volume', 'inspect', '--', mount['Name']))
+                options = volume.get('Options') or {}
+                if volume['Driver'] != 'local':
+                    raise ValueError('Unconfirmed volume backing storage')
+                if options.get('device', '').startswith('/'):
+                    sources.append(options['device'])
+            mounted.update(os.path.realpath(entry).rstrip('/') + '/' for entry in sources)
+    return mounted
+
+def overlaps(path, sources):
+    return any((path + '/').startswith(source) or source.startswith(path + '/') for source in sources)
+
+def assert_not_mounted(paths, engine, removing=()):
+    mounted = docker_sources(engine, removing)
+    if any(overlaps(path, mounted) for path in paths):
+        raise ValueError('Container uses selected files')
+
+def timer_files(entry):
+    unit, service = entry['Unit'], entry['Service']
+    if not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.timer', unit) or not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.service', service):
+        raise ValueError('Invalid cleanup unit')
+    paths = ['/etc/systemd/system/' + name for name in (unit, service)]
+    identities = [file_identity(path) for path in paths]
+    contents = []
+    for path, name, identity in zip(paths, (unit, service), identities):
+        if identity[1][2] != 0 or identity[1][3] & 0o022:
+            raise ValueError('Untrusted cleanup unit')
+        if systemctl('show', name, '--property=FragmentPath', '--value') != path:
+            raise ValueError('Cleanup unit path changed')
+        if systemctl('show', name, '--property=DropInPaths', '--value'):
+            raise ValueError('Cleanup unit has overrides')
+        contents.append(systemctl('cat', name, '--no-pager'))
+    if hashlib.sha256('\0'.join(contents).encode()).hexdigest() != entry['Hash']:
+        raise ValueError('Cleanup unit changed')
+    if systemctl('show', unit, '--property=Triggers', '--value') != service:
+        raise ValueError('Cleanup service changed')
+    if set(systemctl('show', service, '--property=TriggeredBy', '--value').split()) - {unit}:
+        raise ValueError('Cleanup service has other triggers')
+    script = entry['ScriptPath']
+    if script is not None:
+        if not re.fullmatch(r'/etc/v8-ci/(?:v8-ci-direct-clean-[a-f0-9]{16}|direct-clean)\.py', script):
+            raise ValueError('Invalid cleanup script')
+        if hashlib.sha256(read_metadata(script, 1048576).decode().replace('\r\n', '\n').encode()).hexdigest() != entry['ScriptHash']:
+            raise ValueError('Cleanup script changed')
+    return list(zip(paths, identities))
+
+@contextlib.contextmanager
+def maintenance_gate(storage_fd):
+    path = RUNTIME_GATE
+    parent, name = open_parent(path)
+    try:
+        try:
+            gate = os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent), 'rb')
+        except FileNotFoundError:
+            if os.path.lexists('/usr/local/bin/v8-ci'):
+                raise ValueError('Installed v8-ci has no maintenance gate')
+            yield storage_fd
+            return
+    finally:
+        os.close(parent)
+    with gate:
+        info = os.fstat(gate.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError('Unconfirmed maintenance lock')
+        fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield gate.fileno()
+
+@contextlib.contextmanager
+def storage_gate():
+    fd = os.open('/srv', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+def lock_legacy_workers(stack):
+    seen = set()
+    for root in ('/srv/v8-ci/ci-image-builds', '/srv/v8-ci/direct', '/srv/v8-ci/offline-cache'):
+        for folder, directories, entries, _ in walk_tree(root):
+            in_leases = os.path.basename(folder) == '.leases'
+            if folder.count('/') - root.count('/') >= 4:
+                directories.clear()
+            for name in entries:
+                if name not in ('worker.lock', 'finalize.lock', '.launch.lock', '.publish.lock', '.system.lock') and not (
+                        in_leases and re.fullmatch(r'[a-f0-9-]{36}\.lock', name)):
+                    continue
+                parent, leaf = open_parent(folder + '/' + name, root)
+                try:
+                    gate = stack.enter_context(os.fdopen(os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW
+                                                                 | os.O_NONBLOCK, dir_fd=parent), 'rb'))
+                    info = os.fstat(gate.fileno())
+                    if not stat.S_ISREG(info.st_mode) or mount_id(gate.fileno()) != mount_id(parent):
+                        raise ValueError('Unconfirmed worker lock')
+                    identity = (info.st_dev, info.st_ino)
+                    if identity not in seen:
+                        fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        seen.add(identity)
+                finally:
+                    os.close(parent)
+
+def assert_no_staging():
+    root = '/srv/v8-ci/ci-image-builds'
+    for folder, directories, entries, _ in walk_tree(root):
+        if folder.count('/') - root.count('/') >= 3:
+            directories.clear()
+        relative = folder[len(root):].strip('/')
+        if 'status' not in entries:
+            continue
+        if 'operation.json' not in entries and not re.fullmatch(r'[a-f0-9]{32}/[a-f0-9]{64}/[a-f0-9]{32}', relative):
+            continue
+        path = folder + '/status'
+        if read_metadata(path, 2048).split(b'\t', 1)[0] not in (b'staging', b'running'):
+            continue
+        raise ValueError('A CI image build is still active')
+
+def remove_timers(planned, removed):
+    scripts = {entry['ScriptPath']: file_identity(entry['ScriptPath']) for entry, _ in planned
+               if entry['ScriptPath'] is not None}
+    try:
+        for entry, files in planned:
+            unit = entry['Unit']
+            if systemctl('show', entry['Service'], '--property=ActiveState', '--value') != 'inactive':
+                raise ValueError('Cleanup is running')
+            if timer_files(entry) != files:
+                raise ValueError('Cleanup unit changed')
+            if not all(remove_file(path, identity) for path, identity in files):
+                raise ValueError('Cleanup unit could not be removed')
+            removed.append(unit)
+        if scripts:
+            references = systemctl('list-unit-files', '--type=service', '--no-legend', '--no-pager')
+            services = [line.split()[0] for line in references.splitlines() if line.strip()
+                        and not any(entry['Service'] == line.split()[0] for entry, _ in planned)]
+            linked = subprocess.run(['systemctl', 'cat', '--', *services], text=True,
+                                    capture_output=True, timeout=30) if services else None
+        for path, identity in scripts.items():
+            if linked is not None and (linked.returncode != 0 or path in linked.stdout):
+                continue
+            if not remove_file(path, identity):
+                raise ValueError('Cleanup script could not be removed')
+    finally:
+        if planned:
+            systemctl('daemon-reload')
+
+def docker_operation(script, entry, engine, gate, validate, scanner_gate=None):
+    payload = dict(entry, Gate=gate, ValidateOnly=validate)
+    inherited = (gate,)
+    if scanner_gate is not None and entry.get('ScannerId'):
+        payload['ScannerGate'] = scanner_gate
+        inherited += (scanner_gate,)
+    encoded = base64.b64encode(json.dumps(payload).encode()).decode('ascii')
+    output = subprocess.check_output([sys.executable, '-', encoded], input=script,
+                                     text=True, timeout=90, pass_fds=inherited)
+    report = json.loads(output)
+    identity = entry.get('ScannerId') or entry.get('ImageId') or entry['ResourceId']
+    if report.get('Ready' if validate else 'Removed') != identity or report.get('EngineId') != engine:
+        raise ValueError('Docker operation unconfirmed')
+    return identity
+
+def apply(request, root):
+    removed = []
+    try:
+        expected = request['Files']
+        with storage_gate() as storage_fd, maintenance_gate(storage_fd) as gate, contextlib.ExitStack() as stack:
+            lock_legacy_workers(stack)
+            engine = request['EngineId']
+            installation = request['Installation']
+            scanner_gate = None
+            if expected:
+                stack.enter_context(distribution_locks())
+                approved_images = {entry.get('ImageId') or entry.get('ScannerId') for entry in request['Images']}
+                existing_images = set(local_docker('image', 'ls', '--all', '--quiet', '--no-trunc').splitlines()) - approved_images
+                inventory = managed_inputs(root, engine, existing_images, request.get('Bases', []))
+                if request.get('StandardPaths') and (installation or not os.path.lexists('/usr/local/bin/v8-ci')):
+                    inventory.update(installer_residue())
+                if any(inventory.get(path) != identity for path, identity in expected.items()):
+                    raise ValueError('Distribution inventory changed')
+                scanner_gate = lock_approved_storage_files(stack, expected)
+                assert_no_legacy_lock_users(expected)
+            assert_no_staging()
+            planned = [(entry, timer_files(entry)) for entry in request['Timers']]
+            services = {entry['Service'] for entry, _ in planned}
+            if installation and installation_inventory(request['BinaryPath'], request['PolicyPath'],
+                    request.get('BootstrapPolicyHash'), services) != installation:
+                raise ValueError('Installation changed')
+            docker_resources = request.get('DockerResources', [])
+            container_ids = {entry['ResourceId'] for entry in docker_resources if entry['Kind'] == 'container'}
+            for entry in docker_resources:
+                docker_operation(request['ImageScript'], entry, engine, gate, True)
+            script_paths = [entry['ScriptPath'] for entry, _ in planned if entry['ScriptPath'] is not None]
+            assert_not_mounted([path for _, files in planned for path, _ in files] + script_paths
+                               + list(expected) + list(installation), engine, container_ids)
+            if any(systemctl('show', entry['Service'], '--property=ActiveState', '--value') != 'inactive'
+                   for entry, _ in planned):
+                raise ValueError('Cleanup is running')
+            for entry in sorted(docker_resources, key=lambda item: item['Kind']):
+                if entry['Kind'] == 'volume':
+                    volume, = json.loads(local_docker('volume', 'inspect', '--', entry['ResourceId']))
+                    assert_not_mounted([os.path.realpath(volume['Mountpoint'])], engine)
+                removed.append(docker_operation(request['ImageScript'], entry, engine, gate, False))
+            for entry in request['Images']:
+                docker_operation(request['ImageScript'], entry, engine, gate, True, scanner_gate)
+            for entry, _ in planned:
+                systemctl('disable', '--now', entry['Unit'])
+            for entry in request['Images']:
+                removed.append(docker_operation(request['ImageScript'], entry, engine, gate, False, scanner_gate))
+            receipts = [path for path in expected if path.startswith('/srv/v8-ci/offline-cache/') and path.endswith('.image')]
+            if receipts:
+                existing_images = local_docker('image', 'ls', '--all', '--quiet', '--no-trunc').splitlines()
+                current = offline_cache_receipts(engine, existing_images)
+                if any(current.get(path) != expected[path] for path in receipts):
+                    raise ValueError('Offline receipt is still in use')
+            assert_not_mounted(expected, engine)
+            assert_no_legacy_lock_users(expected)
+            remove_distributions(expected, removed)
+            remove_timers(planned, removed)
+            for path, identity in sorted(installation.items(), key=lambda item: item[0] != request.get('BinaryPath')):
+                if not remove_file(path, identity):
+                    raise ValueError('Installation file changed')
+                removed.append(path)
+            prune_empty_folders(expected, engine)
+            policy_path = request.get('PolicyPath')
+            if not request.get('StandardPaths') and policy_path in installation:
+                identity = hashlib.sha256((request['BinaryPath'] + '\0' + policy_path).encode()).hexdigest()[:16]
+                private_root = os.path.dirname(policy_path) + '/.v8-ci-auto-clean'
+                layout = private_root + '/' + identity
+                folders = {path: private_root for path in
+                           (layout + '/exports', layout + '/locks', layout + '/trusted-tools', layout, private_root)}
+                remove_empty_folders(folders, docker_sources(engine))
+            if request.get('StandardPaths') and not os.path.lexists('/usr/local/bin/v8-ci'):
+                prune_empty_installation(engine)
+                if not os.path.lexists('/etc/tmpfiles.d/v8-ci-maintenance.conf') and os.path.lexists(RUNTIME_GATE):
+                    runtime = file_identity(RUNTIME_GATE)
+                    held = os.fstat(gate)
+                    if tuple(runtime[1][:2]) != (held.st_dev, held.st_ino):
+                        raise ValueError('Runtime maintenance lock changed')
+                    assert_not_mounted([RUNTIME_GATE], engine)
+                    assert_no_legacy_lock_users({RUNTIME_GATE: runtime})
+                    if not remove_file(RUNTIME_GATE, runtime):
+                        raise ValueError('Runtime maintenance lock changed')
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(str(error), file=sys.stderr)
+        return {'Files': {}, 'Removed': removed, 'Issue': 'Сервер остановил удаление. Повторите обследование.'}
+    return {'Files': {}, 'Removed': removed}
+
+def prune_empty_folders(files, engine):
+    scopes = {'/srv/v8-ci/' + section for section in ('inputs', 'ci-image-builds', 'offline-cache', 'direct', 'locks')}
+    folders = {}
+    for path in files:
+        scope = '/srv/v8-ci/' + path.split('/')[3]
+        if scope not in scopes or not path.startswith(scope + '/'):
+            continue
+        folder = os.path.dirname(path)
+        while folder != scope:
+            folders[folder] = scope
+            folder = os.path.dirname(folder)
+    mounted = docker_sources(engine)
+    remove_empty_folders(folders, mounted)
+
+def remove_empty_folders(folders, mounted):
+    for folder, scope in sorted(folders.items(), key=lambda item: -item[0].count('/')):
+        if overlaps(folder, mounted):
+            continue
+        try:
+            parent, name = open_parent(folder, scope)
+            try:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                try:
+                    if mount_id(child) == mount_id(parent):
+                        if readable_operation_name(folder.removeprefix('/srv/v8-ci/ci-image-builds/')):
+                            try:
+                                os.rmdir('launch', dir_fd=child)
+                            except (FileNotFoundError, NotADirectoryError):
+                                pass
+                        os.rmdir(name, dir_fd=parent)
+                finally:
+                    os.close(child)
+            finally:
+                os.close(parent)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+
+def prune_empty_installation(engine):
+    root = '/srv/v8-ci'
+    folders = {root: root, '/etc/v8-ci': '/etc/v8-ci'}
+    known_sections = {'auto-clean', 'ci-image-builds', 'direct', 'inputs', 'locks', 'offline-cache'}
+    old_operations = r'[a-f0-9]{32}(?:/[a-f0-9]{64}(?:/[a-f0-9]{32}(?:/launch)?)?)?'
+    for folder, directories, _, _ in walk_tree(root):
+        relative = folder[len(root):].strip('/')
+        if not relative:
+            directories[:] = [name for name in directories if name in known_sections]
+            continue
+        parts = relative.split('/')
+        section = parts[0]
+        subpath = '/'.join(parts[1:])
+        if (not subpath or section == 'auto-clean' and subpath in ('exports', 'locks', 'trusted-tools')
+                or section == 'direct' and re.fullmatch(r'[a-f0-9]{64}(?:/\.leases)?', subpath)
+                or section == 'offline-cache' and re.fullmatch(r'files|images(?:/[a-f0-9]{64})?', subpath)
+                or section == 'ci-image-builds' and (
+                    re.fullmatch(old_operations, subpath) or readable_operation_name(subpath.removesuffix('/launch')))):
+            folders[folder] = root
+        elif section == 'inputs':
+            directories.clear()
+    for folder, directories, _, _ in walk_tree('/usr/local/bin'):
+        if folder == '/usr/local/bin':
+            directories[:] = [name for name in directories if re.fullmatch(r'\.v8-ci-transaction\.[A-Za-z0-9]{10}', name)]
+        else:
+            folders[folder] = '/usr/local/bin'
+            directories.clear()
+    remove_empty_folders(folders, docker_sources(engine))
+
+if globals().get('__name__') == '__main__':
+    software_root = '/srv/v8-ci/inputs/software'
+    result = apply(request, software_root) if request['Mode'] == 'apply' else {
+        'Files': managed_inputs(software_root, request['EngineId'], request['Images'], request.get('Bases', [])), 'Removed': [],
+        'Installation': installation_inventory(request['BinaryPath'], request['PolicyPath'],
+                                              request.get('BootstrapPolicyHash'), set(request.get('Services', [])))
+        if request.get('InspectInstallation') else {}}
+    if request['Mode'] != 'apply' and request.get('StandardPaths') and (
+            result['Installation'] or not os.path.lexists('/usr/local/bin/v8-ci')):
+        result['Files'].update(installer_residue())
+    print(json.dumps(result, ensure_ascii=False))

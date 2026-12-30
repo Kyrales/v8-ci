@@ -23,9 +23,14 @@ def run(args, **kw):
   assert '--all' in args
   output=cid
  elif args[1:3]==['container','inspect']:
-  output=json.dumps([dict(Id=cid, Image='sha256:image-a', State=dict(Running=False),
-      Config=dict(Env=['SECRET=private']), Mounts=[dict(Type='volume',Name='data'),dict(Type='bind',Source='/srv/external')],
+  output=json.dumps([dict(Id=cid, Image='sha256:image-a', State=dict(Running=False,Status='exited'),
+      Name='/external', Config=dict(Env=['SECRET=private'],Labels={}),
+      Mounts=[dict(Type='volume',Name='data',Source='/var/lib/docker/volumes/data/_data'),
+              dict(Type='bind',Source='/srv/external')],
       NetworkSettings=dict(Networks=dict(service=dict(NetworkID=network_id))))])
+ elif args[1:3]==['volume','ls']: output='data'
+ elif args[1:3]==['volume','inspect']: output=json.dumps([dict(Name='data',Options=dict(device='/srv/device'))])
+ elif args[1:3]==['network','inspect']: return types.SimpleNamespace(returncode=1,stdout='',stderr='')
  else: raise AssertionError(args)
  return types.SimpleNamespace(returncode=0,stdout=output,stderr='')
 subprocess.run=run
@@ -36,7 +41,7 @@ assert 'SECRET' not in output.getvalue() and 'private' not in output.getvalue()
 report=json.loads(output.getvalue())
 assert not report['Partial']
 assert report['Containers']==[dict(Id=cid,ImageId='sha256:image-a',Running=False,Volumes=['data'],
- BindSources=['/srv/external'],Networks=['network-a'],Evidence=None)]
+ BindSources=['/srv/device','/srv/external','/var/lib/docker/volumes/data/_data'],Networks=['network-a'],Evidence=None)]
 network_id=''
 output=io.StringIO()
 with contextlib.redirect_stdout(output): exec(script,{'__name__':'__main__'})
@@ -52,16 +57,22 @@ assert json.loads(output.getvalue())['Partial'], output.getvalue()
         var volume = new Resource("volume", "volume-a", "v8-ci volume metadata", [], null);
         var directory = new Resource("path", "/srv/v8-ci/data", "v8-ci managed data", [], null);
         var ownImage = new Resource("image", "sha256:image-b", "v8-ci image metadata", [], null);
+        var boundVolume = new Resource("volume", "volume-b", "v8-ci volume metadata", [], null);
         var container = new ServerUninstallDocker.Container("foreign", image.Id, false,
-            [volume.Id], ["/srv/v8-ci/data/nested"], [], null);
+            [volume.Id], ["/srv/v8-ci/data/nested", "/var/lib/docker/volumes/volume-b/_data/work"], [], null);
 
-        var result = ServerUninstallDocker.Merge([image, volume, directory, ownImage], [container]);
+        var volumePaths = new Dictionary<string, ServerUninstallDocker.Volume>
+        {
+            [boundVolume.Id] = new("proof", "/var/lib/docker/volumes/volume-b/_data")
+        };
+        var result = ServerUninstallDocker.Merge([image, volume, directory, ownImage, boundVolume], [container], volumePaths);
         var plan = Build(new("pinned", "engine", true, ["/srv/v8-ci"], result, []));
 
         Assert.Equal(ownImage.Id, Assert.Single(plan.Remove).Id);
         Assert.Contains(plan.Keep, item => item.Id == image.Id);
         Assert.Contains(plan.Keep, item => item.Id == volume.Id);
         Assert.Contains(plan.Keep, item => item.Id == directory.Id);
+        Assert.Contains(plan.Keep, item => item.Id == boundVolume.Id);
     }
 
     [Fact]

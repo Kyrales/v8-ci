@@ -274,6 +274,8 @@ public sealed partial class ServerMaintenance
     private const string BinaryInstallation = """
         set -eu
         umask 077
+        exec 6</srv
+        flock -sn 6 || exit 75
         parent=$(dirname -- "$bin")
         maintenance=/run/v8-ci-maintenance.lock
         if [ "$bin" = /usr/local/bin/v8-ci ] && command -v systemd-tmpfiles >/dev/null 2>&1 &&

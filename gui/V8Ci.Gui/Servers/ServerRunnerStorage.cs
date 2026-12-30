@@ -31,6 +31,7 @@ internal static class ServerRunnerStorage
 
     internal static async Task<ServerProfile> NormalizeAsync(IServerSsh ssh,ServerProfileStore store,ServerProfile connected,CancellationToken ct)
     {
+        ssh = ServerStorageSsh.Protect(ssh);
         var builder=new ServerImageBuild(ssh,connected);
         var catalog=await builder.ReadSoftwareCatalogAsync(ct);
         var profiles=store.Load().Where(profile=>ServerDistributionCleanup.SameServer(profile,connected)).ToArray();

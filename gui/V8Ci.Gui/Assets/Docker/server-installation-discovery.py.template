@@ -37,7 +37,7 @@ def open_file(path):
             os.close(fd)
 
 try:
-    units = systemctl('list-unit-files', 'v8-ci*.service', '--no-legend', '--no-pager')
+    units = systemctl('list-unit-files', '--type=service', '--no-legend', '--no-pager')
     for line in units.splitlines():
         if not line.strip():
             continue

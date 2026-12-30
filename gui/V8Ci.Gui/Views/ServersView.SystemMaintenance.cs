@@ -17,7 +17,11 @@ public partial class ServersView
     }
 
     private Task RunSystemMaintenanceAsync(ServerProfile profile, IServerSsh transport,
-        CancellationToken ct, bool update)
+        CancellationToken ct, bool update) => RunSystemMaintenanceDialogAsync(profile, transport, ct, update,
+            () => selected?.Id == profile.Id && ReferenceEquals(ssh, transport));
+
+    internal Task RunSystemMaintenanceDialogAsync(ServerProfile profile, IServerSsh transport,
+        CancellationToken ct, bool update, Func<bool> isCurrent)
     {
         if (Window.GetWindow(this) is not { } owner)
             return Task.CompletedTask;
@@ -90,7 +94,7 @@ public partial class ServersView
             try
             {
                 ct.ThrowIfCancellationRequested();
-                if (selected?.Id != profile.Id || !ReferenceEquals(ssh, transport))
+                if (!isCurrent())
                     throw new IOException("Подключение изменилось. Повторите операцию.");
                 var current = CurrentProfile(profile);
                 if (!CanRebind(current))
