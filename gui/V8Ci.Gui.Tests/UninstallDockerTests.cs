@@ -41,13 +41,87 @@ with contextlib.redirect_stdout(output): exec(script,{'__name__':'__main__'})
 assert 'SECRET' not in output.getvalue() and 'private' not in output.getvalue()
 report=json.loads(output.getvalue())
 assert not report['Partial']
-assert report['Networks']=={'c'*64:'other'}
+assert report['Networks']=={'c'*64:dict(Name='other',Proof=None)}
 assert report['Containers']==[dict(Id=cid,ImageId='sha256:image-a',Running=False,Volumes=['data'],
  BindSources=['/srv/device','/srv/external','/var/lib/docker/volumes/data/_data'],Networks=['network-a'],Evidence=None)]
 network_id=''
 output=io.StringIO()
 with contextlib.redirect_stdout(output): exec(script,{'__name__':'__main__'})
 assert json.loads(output.getvalue())['Partial'], output.getvalue()
+""";
+        await RunHarnessAsync(harness);
+    }
+
+    [Fact]
+    [Trait("Category", "Workstation")]
+    public async Task RemovesOnlyOwnedDockerNetworksWithoutForeignEndpoints()
+    {
+        var source = DockerRecipeTemplate.Render("project-files-images.py", new Dictionary<string, string>(), false);
+        var harness = "script = " + JsonSerializer.Serialize(source) + "\n" + """
+import base64, contextlib, io, json, os, socket, struct, subprocess, sys, types
+network='a'*64
+container='b'*64
+scope='c'*64
+nonce='d'*32
+name='v8-ci-network-'+nonce
+labels={'io.v8-ci.network.schema':'1','io.v8-ci.network.installation':scope,'io.v8-ci.network.nonce':nonce}
+attached=False
+removed=[]
+def run(args, **kw):
+ if args[1]=='--host': args=args[:1]+args[3:]
+ command=args[1:3]
+ if args[1]=='info': output='engine'
+ elif command==['network','ls']: output=network+'\t'+name
+ elif command==['network','inspect']:
+  output=json.dumps([dict(Id=network,Name=name,Driver='bridge',Scope='local',Created='now',Labels=labels,Containers={})])
+ elif command==['container','ls']: output=container if attached else ''
+ elif command==['container','inspect']:
+  output=json.dumps([dict(Id=container,NetworkSettings=dict(Networks={name:dict(NetworkID=network)}))])
+ elif command==['volume','ls']: output=''
+ elif command==['network','rm']:
+  assert args[-1]==network
+  removed.append(network)
+  output=network
+ else: raise AssertionError(args)
+ return types.SimpleNamespace(returncode=0,stdout=output,stderr='')
+subprocess.run=run
+class LocalPeer:
+ def __init__(self,*args): pass
+ def __enter__(self): return self
+ def __exit__(self,*args): pass
+ def settimeout(self,*args): pass
+ def connect(self,path): assert path=='/run/docker.sock'
+ def getsockopt(self,*args): return struct.pack('3i',1,0,0)
+socket.socket=LocalPeer
+os.readlink=lambda path: '/usr/bin/dockerd'
+os.environ['DOCKER_HOST']='unix:///run/docker.sock'
+os.environ.pop('DOCKER_CONTEXT',None)
+def request(mode, **parameters):
+ args=dict(Mode=mode,EngineId='engine',RequireLocal=True,**parameters)
+ sys.argv=['probe',base64.b64encode(json.dumps(args).encode()).decode()]
+ output=io.StringIO()
+ with contextlib.redirect_stdout(output):
+  try:
+   exec(script,{'__name__':'__main__'})
+  except SystemExit as result:
+   assert result.code==0
+ return json.loads(output.getvalue())
+assert request('containers',NetworkScope='e'*64)['Networks'][network]['Proof'] is None
+proof=request('containers',NetworkScope=scope)['Networks'][network]['Proof']
+assert proof
+params=dict(NetworkScope=scope,Kind='network',ResourceId=network,Proof=proof,ApprovedContainers=[container])
+attached=True
+assert request('remove-docker-resource',ValidateOnly=True,**params)['Ready']==network
+try:
+ request('remove-docker-resource',**params)
+except ValueError as error:
+ assert 'in use' in str(error)
+else:
+ raise AssertionError('stopped consumer did not protect the network')
+assert removed==[]
+attached=False
+assert request('remove-docker-resource',**params)['Removed']==network
+assert removed==[network]
 """;
         await RunHarnessAsync(harness);
     }

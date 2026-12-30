@@ -1,4 +1,6 @@
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using V8Ci.Gui.Docker;
 using V8Ci.Gui.ProjectFiles;
@@ -22,6 +24,10 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
     private const string StorageRoot = "/srv/v8-ci";
 
+    internal static string NetworkScope(ServerProfile profile) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\0',
+            profile.BinaryPath, profile.PolicyPath, profile.StateRoot.TrimEnd('/')))));
+
     internal async Task<Inventory> ReadAsync(CancellationToken ct)
     {
         Inventory storage;
@@ -43,7 +49,8 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
                 throw new InvalidDataException("Список образов неполный.");
             var containers = await ProbeAsync<DockerReport>(new
             {
-                Mode = "containers", RequireLocal = true, Config = profile.DockerConfigPath, images.EngineId
+                Mode = "containers", RequireLocal = true, Config = profile.DockerConfigPath, images.EngineId,
+                NetworkScope = NetworkScope(profile)
             }, script, ct).ConfigureAwait(false);
             if (containers.Containers is null || containers.Partial || !containers.Local
                 || !string.Equals(images.EngineId, containers.EngineId, StringComparison.Ordinal))
@@ -61,7 +68,9 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
                     ? new Resource("volume", pair.Key, ServerUninstall.DockerResourceEvidencePrefix + proof, [], null)
                     : new Resource("volume", pair.Key, "", [], "Принадлежность тома v8-ci не подтверждена."));
             var networks = (containers.Networks ?? []).Select(pair =>
-                new Resource("network", pair.Key, "", [], $"Сеть «{pair.Value}» сохранена. Принадлежность v8-ci не подтверждена."));
+                pair.Value.Proof is { } proof
+                    ? new Resource("network", pair.Key, ServerUninstall.DockerResourceEvidencePrefix + proof, [], null)
+                    : new Resource("network", pair.Key, "", [], $"Сеть «{pair.Value.Name}» сохранена. Принадлежность v8-ci не подтверждена."));
             return storage with
             {
                 EngineId = images.EngineId, Local = true,
@@ -195,5 +204,6 @@ internal sealed class ServerUninstallInventory(ServerProfile profile, IServerSsh
     private sealed record DockerReport(string EngineId, bool Local, string[]? Ids, string[]? SharedIds,
         ServerUninstallDocker.Container[]? Containers, bool Partial, string[]? Errors, string? ScannerId,
         string[]? ScannerTags, Dictionary<string, string[]>? Managed, Dictionary<string, string[]>? Scanners,
-        Dictionary<string, ServerUninstallDocker.Volume>? Volumes, Dictionary<string, string>? Networks);
+        Dictionary<string, ServerUninstallDocker.Volume>? Volumes, Dictionary<string, DockerNetwork>? Networks);
+    private sealed record DockerNetwork(string Name, string? Proof);
 }

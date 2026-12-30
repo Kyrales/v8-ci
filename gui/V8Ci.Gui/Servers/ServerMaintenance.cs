@@ -278,7 +278,7 @@ public sealed partial class ServerMaintenance
         flock -sn 6 || exit 75
         parent=$(dirname -- "$bin")
         maintenance=/run/v8-ci-maintenance.lock
-        if [ "$bin" = /usr/local/bin/v8-ci ] && command -v systemd-tmpfiles >/dev/null 2>&1 &&
+        if command -v systemd-tmpfiles >/dev/null 2>&1 &&
            [ -d /etc/tmpfiles.d ] && [ -d /run/systemd/system ]; then
             definition=/etc/tmpfiles.d/v8-ci-maintenance.conf
             expected_definition='f /run/v8-ci-maintenance.lock 0644 root root -'
@@ -353,6 +353,20 @@ public sealed partial class ServerMaintenance
         printf '%s  %s\n' "$expected" "$state/new" | sha256sum --check --status
         version=$("$state/new" --version)
         printf '%s\n' "$version" | grep -Eq '^v8-ci [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$'
+        if [ "$bin" != /usr/local/bin/v8-ci ] && [ -f "$maintenance" ]; then
+            registry=/etc/v8-ci/maintenance-installations
+            [ "$(realpath -m -- "$registry")" = "$registry" ] || exit 75
+            if [ ! -e "$registry" ]; then install -d -m 0755 -- "$registry"; fi
+            [ "$(stat -c '%u:%a' -- "$registry")" = 0:755 ] || exit 75
+            digest=$(printf %s "$bin" | sha256sum)
+            receipt="$registry/${digest%% *}"
+            [ ! -L "$receipt" ] || exit 75
+            if [ ! -e "$receipt" ]; then
+                (set -C; printf '%s\n' "$bin" > "$receipt")
+            fi
+            [ -f "$receipt" ] && [ "$(stat -c '%u:%a:%h' -- "$receipt")" = 0:600:1 ] &&
+                [ "$(cat "$receipt")" = "$bin" ] || exit 75
+        fi
         if [ -f "$bin" ]; then
             mode=$(stat -c '%a' -- "$bin")
             if [ "$((0$mode & 06022))" -ne 0 ]; then

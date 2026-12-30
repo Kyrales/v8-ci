@@ -69,6 +69,16 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as location:
  (run/'submission.json').write_text(json.dumps(dict(Version=1,Id=run.name,Root=str(run),
      ConfigurationPath=str(workspace/'config.yaml'),PolicyPath=str(run/'policy.yaml'))))
  assert list(api['direct_runs'](str(direct)))==[str(run)]
+ custom_state=root/'custom'
+ custom_run=custom_state/'direct'/project.name/str(uuid.uuid4())
+ custom_workspace=custom_run/'workspace'; custom_workspace.mkdir(parents=True)
+ (custom_workspace/'config.yaml').write_text('config')
+ (custom_run/'policy.yaml').write_text('policy')
+ (custom_run/'exit.txt').write_text('0')
+ (custom_run/'submission.json').write_text(json.dumps(dict(Version=1,Id=custom_run.name,Root=str(custom_run),
+     ConfigurationPath=str(custom_workspace/'config.yaml'),PolicyPath=str(custom_run/'policy.yaml'))))
+ assert set(api['run_inventory'](dict(StateRoot=str(root),EngineId='engine')))=={str(run)}
+ assert set(api['run_inventory'](dict(StateRoot=str(custom_state),EngineId='engine')))=={str(custom_run)}
  snapshot=api['run_tree'](str(run))
  (run/'unexpected').write_text('new')
  def docker_query(*args):
@@ -109,6 +119,7 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as location:
  saved=api['read_recoveries']('engine')
  assert saved=={str(run):snapshot}
  assert api['run_inventory'](dict(StateRoot=str(root),EngineId='engine'))=={str(run):None}
+ assert api['run_inventory'](dict(StateRoot=str(root/'other'),EngineId='engine'))=={}
  assert (run/'late').read_text()=='external'
  (run/'late').unlink()
  assert list(api['remove_runs']({str(run):snapshot},'engine',saved))==[str(run)]
@@ -199,9 +210,77 @@ with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as location:
  }}))
  candidates=api['software_inventory'](str(software))
  assert set(candidates)=={str(runner)},candidates
- assert api['remove_file'](str(runner),candidates[str(runner)])
+ runner.write_bytes(b'changed runner contents')
+ kept={}
+ assert api['software_inventory'](str(software),preserved=kept)=={}
+ assert set(kept)=={str(runner)} and runner.read_bytes()==b'changed runner contents'
+ runner.unlink()
  assert api['software_inventory'](str(software))=={}
  assert other.read_bytes()==b'foreign contents'
+ inputs=root/'inputs'; builds=root/'ci-image-builds'
+ api['INPUT_ROOT']=str(inputs); api['BUILD_ROOT']=str(builds)
+ scope_id='b'*64
+ base=inputs/'project/base/user.dt'; base.parent.mkdir(parents=True)
+ base.write_bytes(b'pre-existing base')
+ checksum=hashlib.sha256(base.read_bytes()).hexdigest()
+ operation=builds/'project'/'2026-12-29_01-02-03'
+ operation.mkdir(parents=True)
+ (operation.parent/'.project.json').write_text(json.dumps({'Scope':'project'}))
+ (operation/'operation.json').write_text(json.dumps(dict(Version=1,Id='a'*32,Scope='project')))
+ (operation/'input-hashes.json').write_text(json.dumps(dict(BasePath=str(base),BaseStorageScope=scope_id)))
+ (operation/'inputs.sha256').write_text(checksum+'  context/inputs/base.dt\n')
+ (operation/'status').write_text('succeeded\tready\t-\t-\t-\t-\n')
+ (operation/'reference').write_text('-\n')
+ saved_base=[dict(Path=str(base),Scope=scope_id,Sha256=checksum)]
+ kept={}
+ assert api['project_input_inventory'](kept)=={}
+ assert api['saved_base_inventory'](saved_base,kept)=={}
+ assert set(kept)=={str(base)}
+ legacy_digest='f'*64
+ legacy=builds/('1'*32)/legacy_digest/('2'*32)
+ legacy.mkdir(parents=True)
+ (legacy/'worker.lock').touch()
+ (legacy/'status').write_text('succeeded\tready\t-\t-\t-\t-\n')
+ (legacy/'inputs.sha256').write_text(checksum+'  context/inputs/base.dt\n')
+ legacy_base=inputs/'sample-abcdef123456'/('2'*12)/'base.dt'
+ legacy_base.parent.mkdir(parents=True)
+ legacy_base.write_bytes(base.read_bytes())
+ assert api['project_input_inventory'](kept)=={}
+ assert legacy_base.as_posix() in kept
+ (base.parent.parent/'.v8-ci-owner').write_text(scope_id)
+ assert api['project_input_inventory']()=={}
+ assert api['saved_base_inventory'](saved_base)=={}
+ info=base.stat()
+ os.setxattr(base,'user.v8-ci.base',json.dumps([str(base),scope_id,info.st_dev,info.st_ino,checksum]).encode())
+ assert set(api['project_input_inventory']())=={str(base)}
+ assert set(api['saved_base_inventory'](saved_base))=={str(base)}
+ assert set(api['published_bases']())=={str(base)}
+ paths=api['build_artifacts']([])
+ assert {str(operation/'operation.json'),str(operation/'reference'),str(operation/'status')}<=paths.keys()
+ request=dict(EngineId='engine',StateRoot=str(root),BinaryPath=str(binary),PolicyPath=str(policy))
+ journal=api['build_recovery_path'](request)
+ api['write_recovery'](journal,paths)
+ (operation/'operation.json').unlink()
+ assert not any(path.startswith(str(operation)+'/') for path in api['build_artifacts']([]))
+ assert api['recover_build_files'](request,{})=={p:i for p,i in paths.items() if os.path.exists(p)}
+ assert api['recover_build_files'](dict(request,StateRoot=str(root/'other')),{})=={}
+ api['RUNTIME_GATE']=str(root/'no-runtime-lock')
+ assert 'Блокировка' in api['maintenance_issue'](str(binary))
+ with api['storage_gate']() as fd:
+  try:
+   with api['maintenance_gate'](fd,str(binary)):
+    raise AssertionError('custom binary was accepted with no gate')
+  except ValueError:
+   pass
+ registry=root/'installations'; registry.mkdir(mode=0o755)
+ api['GATE_REGISTRY']=str(registry)
+ definition=root/'maintenance.conf'
+ definition.write_text('f /run/v8-ci-maintenance.lock 0644 root root -')
+ api['GATE_DEFINITION']=str(definition)
+ registered=registry/hashlib.sha256(str(binary).encode()).hexdigest()
+ registered.write_text(str(binary)+'\n'); registered.chmod(0o600)
+ assert str(definition) not in api['installation_inventory']('/usr/local/bin/v8-ci',str(root/'missing'),None,set())
+ assert str(definition) in api['installation_inventory'](str(binary),str(policy),None,set())
  scope.unlink(); (root/'old-managed').rename(scope)
  fresh=api['file_identity'](str(path))
  assert api['remove_file'](str(path),fresh)

@@ -166,7 +166,7 @@ claim_project() {
 }
 promote() {
     local source=$1 destination=$2 mode=${3:-600} retained_owner=${4:-} parent=${2%/*}
-    local relative project temporary backup=
+    local relative project temporary backup= destination_missing=0
     if [[ $destination == "$inputs_base/"* ]]; then
         relative=${destination#"$inputs_base/"}
         [[ $relative == */* ]]
@@ -177,6 +177,7 @@ promote() {
         project=$parent
     fi
     [[ ! -L $destination && ( ! -e $destination || -f $destination ) ]]
+    if [[ ! -e $destination ]]; then destination_missing=1; fi
     [[ -f $source && ! -L $source ]]
     if [[ -n $retained_owner && $retained_owner != base ]]; then
         [[ $(realpath -m -- "$destination") == "$destination" ]]
@@ -250,6 +251,48 @@ V8CI_PROMOTION_GUARD
         copy_file "$source" "$temporary"
     fi
     chmod "$mode" -- "$temporary"
+    if [[ $retained_owner == base && $destination == "$inputs_base/"* ]]; then
+        # A new base needs its own inode, including when the staging file is hard-linked.
+        if [[ $(stat -c %h -- "$temporary") != 1 ]]; then
+            rm -- "$temporary"
+            copy_file "$source" "$temporary"
+            chmod "$mode" -- "$temporary"
+        fi
+        python3 - "$temporary" "$destination" "$input_owner" <<'V8CI_BASE_OWNERSHIP'
+import errno, hashlib, json, os, sys
+path, destination, owner = sys.argv[1:]
+def claim(base):
+    info = os.fstat(base.fileno())
+    digest = hashlib.sha256()
+    for block in iter(lambda: base.read(1024 * 1024), b''):
+        digest.update(block)
+    return [destination, owner, info.st_dev, info.st_ino, digest.hexdigest()]
+try:
+    with open(destination, 'rb') as previous:
+        try:
+            trusted = json.loads(os.getxattr(previous.fileno(), 'user.v8-ci.base')) == claim(previous)
+        except (OSError, ValueError):
+            trusted = False
+except FileNotFoundError:
+    trusted = True
+if not trusted:
+    sys.exit(0)
+with open(path, 'rb') as base:
+    try:
+        os.setxattr(base.fileno(), 'user.v8-ci.base', json.dumps(claim(base)).encode())
+    except OSError as error:
+        if error.errno != errno.EOPNOTSUPP:
+            raise
+V8CI_BASE_OWNERSHIP
+        if [[ $destination_missing == 1 ]]; then
+            # Linking fails if an independent writer has already created the destination.
+            ln -- "$temporary" "$destination"
+            backups+=("")
+            promoted+=("$destination")
+            rm -- "$temporary"
+            return
+        fi
+    fi
     if [[ -e $destination && $project != "$inputs_base/software" ]]; then
         backup=$(mktemp -- "$parent/.input.XXXXXXXXXX")
         rm -- "$backup"

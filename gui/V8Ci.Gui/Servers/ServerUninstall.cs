@@ -52,6 +52,8 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
                 {
                     Dependencies = report.Orphaned!.Keys.Where(path => path != item.Id).ToArray()
                 }))
+                .Concat((report.PreservedFiles ?? []).Select(pair =>
+                    new Resource("path", pair.Key, "", [], pair.Value)))
                 .Concat((report.Runs ?? []).Select(pair => pair.Value.ValueKind == JsonValueKind.Null
                     ? new Resource("path", pair.Key, "", [], "В каталоге запуска есть новые или изменённые данные.")
                     : new Resource("path", pair.Key, RunEvidencePrefix + pair.Value.GetRawText(), [],
@@ -181,7 +183,7 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             (item.Evidence.StartsWith(ImageEvidencePrefix, StringComparison.Ordinal)
                 || item.Evidence.StartsWith(OfflineImageEvidencePrefix, StringComparison.Ordinal)))
             .OrderBy(item => item.Evidence.StartsWith(OfflineImageEvidencePrefix, StringComparison.Ordinal)).ToArray();
-        var dockerResources = approved.Remove.Where(item => item.Kind is "container" or "volume"
+        var dockerResources = approved.Remove.Where(item => item.Kind is "container" or "volume" or "network"
             && item.Evidence.StartsWith(DockerResourceEvidencePrefix, StringComparison.Ordinal)).ToArray();
         if (scanners.Length + files.Length + timers.Length + images.Length + installation.Length
             + dockerResources.Length + orphaned.Length + runs.Length
@@ -215,6 +217,7 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             EngineId = engineId,
             StandardPaths,
             profile.BinaryPath, profile.PolicyPath, profile.StateRoot, profile.Username,
+            current.Source.ManagedRoots,
             Sweep = ServerDirectCleanup.Sweep.ReplaceLineEndings("\n"),
             BootstrapPolicyHash = new ServerAutoClean(ssh, profile).BootstrapPolicyHash,
             Bases = await ReadSavedBasesAsync(ct),
@@ -224,6 +227,8 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
             {
                 Mode = "remove-docker-resource", RequireLocal = true, Config = profile.DockerConfigPath,
                 EngineId = engineId, Kind = item.Kind, ResourceId = item.Id,
+                NetworkScope = ServerUninstallInventory.NetworkScope(profile),
+                ApprovedContainers = dockerResources.Where(resource => resource.Kind == "container").Select(resource => resource.Id),
                 Proof = item.Evidence[DockerResourceEvidencePrefix.Length..]
             }),
             ImageScript = DockerRecipeTemplate.Render("project-files-images.py", new Dictionary<string, string>(), false),
@@ -243,7 +248,11 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
         {
             KeepReason = "Объект остался после операции. Проверьте новый список перед удалением."
         });
-        return new(report.Removed, after.Keep.Concat(newCandidates).Concat(verified.Remaining)
+        var preservedBases = approved.Keep.Where(item => item.Kind == "path"
+            && item.Id.StartsWith("/srv/v8-ci/inputs/", StringComparison.Ordinal)
+            && (item.Id.EndsWith(".dt", StringComparison.OrdinalIgnoreCase)
+                || item.Id.EndsWith("/1Cv8.1CD", StringComparison.Ordinal)));
+        return new(report.Removed, after.Keep.Concat(preservedBases).Concat(newCandidates).Concat(verified.Remaining)
             .DistinctBy(item => (item.Kind, item.Id)).ToArray(), verified.Complete && issues.Length == 0
                 && report.Removed.Length == approved.Remove.Length, issues);
     }
@@ -266,5 +275,5 @@ internal sealed class ServerUninstall(ServerProfile profile, IServerSsh ssh)
     private sealed record FileReport(Dictionary<string, JsonElement> Files, string[] Removed, string? Issue,
         Dictionary<string, JsonElement>? Installation, Dictionary<string, JsonElement>? Orphaned,
         Dictionary<string, JsonElement>? Runs, string? InstallationKeepReason,
-        string[]? ProtectedPaths, string? PreservedPolicy, bool Recovery);
+        string[]? ProtectedPaths, string? PreservedPolicy, bool Recovery, Dictionary<string, string>? PreservedFiles);
 }

@@ -215,10 +215,21 @@ if p['Mode']=='remove-scanner':
  sys.exit(0)
 def docker_inspect(kind, identity):
  row,=json.loads(query([kind,'inspect','--',identity]))
- if row['Id' if kind=='container' else 'Name']!=identity: raise ValueError('Docker resource changed')
+ if row['Name' if kind=='volume' else 'Id']!=identity: raise ValueError('Docker resource changed')
  return row
 
 def managed_resource(kind, row):
+ if kind=='network':
+  labels=row['Labels'] or {}
+  scope=p.get('NetworkScope','')
+  nonce=labels.get('io.v8-ci.network.nonce','')
+  if (row['Scope']!='local' or row['Driver']!='bridge'
+      or labels.get('io.v8-ci.network.schema')!='1'
+      or not re.fullmatch(r'[a-f0-9]{64}',scope) or labels.get('io.v8-ci.network.installation')!=scope
+      or not re.fullmatch(r'[a-f0-9]{32}',nonce) or row['Name']!='v8-ci-network-'+nonce):
+   return None
+  snapshot=[row['Id'],row['Name'],row['Created'],labels]
+  return hashlib.sha256(json.dumps(snapshot,sort_keys=True).encode()).hexdigest()
  if kind=='container':
   labels=row['Config']['Labels'] or {}
   name=row['Name'].removeprefix('/')
@@ -256,12 +267,21 @@ def managed_resource(kind, row):
 if p['Mode']=='remove-docker-resource':
  if not local or engine!=p['EngineId']: raise ValueError('Docker Engine changed')
  kind,identity=p['Kind'],p['ResourceId']
- pattern={'container':r'[a-f0-9]{64}','volume':r'[A-Za-z0-9][A-Za-z0-9_.-]*'}.get(kind)
+ pattern={'container':r'[a-f0-9]{64}','volume':r'[A-Za-z0-9][A-Za-z0-9_.-]*','network':r'[a-f0-9]{64}'}.get(kind)
  if not pattern or not re.fullmatch(pattern,identity): raise ValueError('Invalid Docker resource')
  row=docker_inspect(kind,identity)
  if not p['Proof'] or managed_resource(kind,row)!=p['Proof']: raise ValueError('Docker resource changed')
  if kind=='container' and row['State']['Status'] not in ('created','exited','dead'):
   raise ValueError('Docker container is in use')
+ if kind=='network':
+  endpoints=set(row['Containers'] or {})
+  # Network inspect can omit stopped containers. Check all container configurations too.
+  for container in query(['container','ls','--all','--quiet','--no-trunc']).splitlines():
+   attached=docker_inspect('container',container)['NetworkSettings']['Networks'] or {}
+   if any(details['NetworkID']==identity or name==row['Name'] for name,details in attached.items()):
+    endpoints.add(container)
+  allowed=set(p.get('ApprovedContainers',[])) if p.get('ValidateOnly') else set()
+  if endpoints-allowed: raise ValueError('Docker network is in use')
  if p.get('ValidateOnly'):
   print(json.dumps(dict(Ready=identity,EngineId=engine)))
  else:
@@ -318,7 +338,14 @@ if p['Mode']=='containers':
    partial=True
    continue
   if name not in ('bridge','host','none'):
-   networks[identity]=name
+   try:
+    proof=None
+    if name.startswith('v8-ci-network-'):
+     row=docker_inspect('network',identity)
+     if row['Name']!=name: raise ValueError('Docker network changed')
+     proof=managed_resource('network',row)
+    networks[identity]=dict(Name=name,Proof=proof)
+   except (ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError): partial=True
  print(json.dumps(dict(EngineId=engine,Local=local,Containers=rows,Volumes=volumes,Networks=networks,Partial=partial)))
 elif p['Mode']=='list':
  sizes={};partial=False;strict=p.get('RequireLocal',False)
