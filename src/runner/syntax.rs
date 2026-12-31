@@ -3,7 +3,7 @@ use super::envelope::{Envelope, ProviderReceipt};
 use super::{CommandOutcome, RunnerCommand, UnsupportedContract};
 use crate::process::ProcessStatus;
 use serde::Deserialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
@@ -155,7 +155,7 @@ fn parse(bytes: &[u8]) -> Result<(Envelope<CheckData>, SyntaxReport), Unsupporte
         let finding = SyntaxIssue {
             object: object.clone(),
             message: issue.message.clone(),
-            display_group: (grouped && issue.kind == "module" && issue.line.is_some())
+            display_group: (grouped && (issue.kind == "object" || issue.line.is_some()))
                 .then(|| full_text.clone()),
             full_text,
             severity: issue.severity,
@@ -267,7 +267,31 @@ fn reconcile_log(
         .collect::<Vec<_>>();
     let mut enriched = Vec::with_capacity(report.issues.len());
     let mut consumed = vec![false; lines.len()];
+    let expected_header = |text: &str| {
+        let header = normalize(text);
+        if redactions.is_some() {
+            header.replace("***", "[REDACTED]")
+        } else {
+            header
+        }
+    };
+    let log_header = |text: &str| {
+        let header = normalize(text);
+        match redactions {
+            Some(set) => set.redact(&header),
+            None => header,
+        }
+    };
     let mut entries: HashMap<_, VecDeque<_>> = HashMap::new();
+    let known_headers: HashSet<_> = if report.occurrences.is_some() {
+        report
+            .issues
+            .iter()
+            .map(|issue| expected_header(&issue.full_text))
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut index = 0;
     while report.occurrences.is_some() && index < lines.len() {
         let start = index;
@@ -276,6 +300,7 @@ fn reconcile_log(
         let context = if module
             && let Some(line) = lines.get(index).map(|line| line.trim())
             && is_module_context(line)
+            && !known_headers.contains(&log_header(line))
         {
             index += 1;
             log_context(line)
@@ -286,14 +311,11 @@ fn reconcile_log(
             && lines[index].starts_with(char::is_whitespace)
             && !lines[index].trim().is_empty()
             && !lines[index].trim_start().starts_with('{')
+            && !known_headers.contains(&log_header(lines[index]))
         {
             index += 1;
         }
-        let header = normalize(lines[start]);
-        let header = match redactions {
-            Some(set) => set.redact(&header),
-            None => header,
-        };
+        let header = log_header(lines[start]);
         let context_key = context.map(|text| match redactions {
             Some(set) => set.redact(text),
             None => text.to_owned(),
@@ -305,10 +327,7 @@ fn reconcile_log(
     }
     let mut offset = 0;
     for (issue_index, issue) in report.issues.iter().enumerate() {
-        let mut expected = normalize(&issue.full_text);
-        if redactions.is_some() {
-            expected = expected.replace("***", "[REDACTED]");
-        }
+        let expected = expected_header(&issue.full_text);
         let grouped = report
             .occurrences
             .as_ref()

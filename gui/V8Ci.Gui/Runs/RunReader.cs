@@ -294,15 +294,23 @@ public sealed class RunReader
             var displayed = groups.Select(group =>
             {
                 if (group.Key.Header is not { } header) return NormalizeSyntaxText(group.Key.Text!);
+                var first = group.First();
+                if (group.Count() == 1) return NormalizeSyntaxText(first.Text!);
                 var contexts = group.GroupBy(issue => issue.Context, StringComparer.Ordinal).ToArray();
-                if (contexts.Length == 1 && string.IsNullOrEmpty(contexts[0].Key))
-                    return contexts[0].Count() == 1 ? NormalizeSyntaxText(group.First().Text!) : $"{header} · Повторы ×{contexts[0].Count()}";
                 var labels = contexts.Where(context => !string.IsNullOrEmpty(context.Key))
                     .Select(context => $"{context.Key} ×{context.Count()}");
                 var suffix = string.Join(", ", labels);
-                return contexts.Any(context => string.IsNullOrEmpty(context.Key))
-                    ? $"{header} · {suffix} (всего ×{group.Count()})"
-                    : $"{header} · {suffix}";
+                var title = suffix.Length == 0 ? $"{header} · Повторы ×{group.Count()}"
+                    : contexts.Any(context => string.IsNullOrEmpty(context.Key))
+                        ? $"{header} · {suffix} (всего ×{group.Count()})"
+                        : $"{header} · {suffix}";
+                var fragments = group.Select(issue =>
+                {
+                    var text = issue.Text!;
+                    var newline = text.IndexOf('\n');
+                    return newline < 0 ? "" : NormalizeSyntaxText(text[(newline + 1)..]);
+                }).Where(fragment => fragment.Length > 0).Distinct(StringComparer.Ordinal);
+                return string.Join("\n  ", fragments.Prepend(title));
             });
             return string.Join("\n", displayed) + "\n";
         }

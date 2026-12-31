@@ -52,6 +52,32 @@ fn grouped_syntax_reconciles_nonadjacent_occurrences() {
 }
 
 #[test]
+fn grouped_syntax_keeps_indented_object_headers_and_repeats() {
+    let response = serde_json::json!({
+        "command": "check", "ok": false, "duration_ms": 1, "warnings": [], "steps": [],
+        "data": {"status":"issues_found", "exit_code":101, "check_name":"designer-config",
+            "duration_ms":1, "summary":{"errors":3,"warnings":0,"info":0,"raw_messages":3,"unique_issues":2},
+            "issues":[
+                {"kind":"object","object":"Справочник.Тест","message":"Ошибка","severity":"ERROR","occurrences":[{"context":null,"count":2}]},
+                {"kind":"module","path":"ОбщийМодуль.Тест.Модуль","line":11,"message":"Ошибка","severity":"ERROR","occurrences":[{"context":null,"count":1}]}
+            ]}
+    });
+    let journal = concat!(
+        "Синтаксических ошибок не обнаружено\n",
+        "  Справочник.Тест Ошибка\n",
+        "{ОбщийМодуль.Тест.Модуль(11)}: Ошибка\n",
+        "  Справочник.Тест Ошибка"
+    );
+    let mut report = v8_ci::runner::parse_syntax_report(response.to_string().as_bytes()).unwrap();
+    v8_ci::runner::enrich_syntax_report(&mut report, journal).unwrap();
+    assert_eq!(report.issues.len(), 3);
+    for issue in [&report.issues[0], &report.issues[2]] {
+        assert_eq!(issue.display_group.as_deref(), Some("Справочник.Тест Ошибка"));
+        assert_eq!(issue.full_text.trim(), "Справочник.Тест Ошибка");
+    }
+}
+
+#[test]
 fn grouped_syntax_preserves_synthetic_tool_failure() {
     let response = serde_json::json!({
         "command": "check", "ok": false, "duration_ms": 1, "warnings": [], "steps": [],

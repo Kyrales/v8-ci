@@ -20,7 +20,21 @@ public sealed class SyntaxPresentationTests
             ]}
             """);
         Assert.Equal("{Модуль(11,9)}: Ошибка · Сервер ×2, Тонкий клиент ×1\n" +
-                     "{Модуль(12,9)}: Ошибка · Сервер ×1\n", RunReader.SyntaxRemarks(summary.RootElement));
+                     "  <<?>> A (Проверка: Сервер)\n" +
+                     "  <<?>> A (Проверка: Тонкий клиент)\n" +
+                     "{Модуль(12,9)}: Ошибка <<?>> B (Проверка: Сервер)\n", RunReader.SyntaxRemarks(summary.RootElement));
+    }
+
+    [Fact]
+    public void RepeatedObjectDiagnosticsDisplayACountWithoutDuplicatingTheMessage()
+    {
+        using var summary = JsonDocument.Parse("""
+            {"issues":[
+                {"display_group":"Справочник.Тест Ошибка","full_text":"Справочник.Тест Ошибка","severity":"ERROR"},
+                {"display_group":"Справочник.Тест Ошибка","full_text":"Справочник.Тест Ошибка","severity":"ERROR"}
+            ]}
+            """);
+        Assert.Equal("Справочник.Тест Ошибка · Повторы ×2\n", RunReader.SyntaxRemarks(summary.RootElement));
     }
 
     [Theory]
