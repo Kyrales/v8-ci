@@ -9,6 +9,7 @@ public sealed record RunTestRow(string Id, string Name, string Details, string S
     long? Total, long? Passed, long? Failed, long? Skipped, long? Errors, bool IsSyntax)
 {
     internal bool IsVanessa { get; init; }
+    internal bool HasSyntaxRemarks { get; init; }
     internal int? VanessaGroupNumber { get; init; }
     internal bool IsVanessaTotal { get; init; }
     internal bool IsLastVanessaGroup { get; init; }
@@ -59,8 +60,8 @@ public sealed partial class RunViewModel
             var details = stage?.Executions.LastOrDefault()?.EmptySelection == true ? "Отбор пуст · " + plan.GroupDetails : plan.GroupDetails;
             return new RunTestRow(plan.Id, plan.Name, details, status, state,
                 counts?.Total, counts?.Passed, isSyntax ? null : counts?.Failed, syntax?.Excluded ?? counts?.Skipped,
-                isSyntax ? syntax?.Remaining ?? (counts is null ? null : counts.Failed + counts.Errors) : counts?.Errors, isSyntax)
-                { IsVanessa = IsVanessaStage(plan) };
+                isSyntax ? (counts is null ? syntax?.Remaining : counts.Failed + counts.Errors) : counts?.Errors, isSyntax)
+                { IsVanessa = IsVanessaStage(plan), HasSyntaxRemarks = syntax?.Remaining > 0 };
         }).ToArray();
 
         var groups = rows.Where(row => row.IsVanessa).ToArray();

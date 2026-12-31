@@ -658,7 +658,7 @@ async fn vanessa_timeout_preserves_diagnostics_without_allure_results() {
             .await;
         stage.finish("infra_failed").await.unwrap();
         assert_eq!(result.outcome, TestOutcome::InfraFailed);
-        assert_eq!(result.failure.as_ref().unwrap().code, "test.artifact");
+        assert_eq!(result.failure.as_ref().unwrap().code, "runner.test");
         assert_eq!(result.artifacts.len(), 2);
         assert!(private.exists());
         let saved = fs::read_to_string(
@@ -683,6 +683,69 @@ async fn vanessa_timeout_preserves_diagnostics_without_allure_results() {
                 .exists()
         );
     }
+}
+
+#[tokio::test]
+async fn test_cli_arguments_follow_runner_version() {
+    for (version, needs_no_push) in [
+        ("0.11.2", true), ("0.11.3", true), ("0.19.14", true),
+        ("0.20.0", true), ("0.20.1", false), ("0.20.2", false), ("0.20.3", false),
+    ] {
+        for (step, subcommand) in [(TestStep::Yaxunit, "yaxunit"), (TestStep::Vanessa, "va")] {
+            let mut harness = Harness::with_version([Ok(scripted(2, ""))], version);
+            harness.execute(step, 1).await;
+            let requests = harness.port.requests();
+            let args = &requests.last().unwrap().args;
+            assert!(args.iter().any(|arg| arg == subcommand), "{args:?}");
+            assert_eq!(args.iter().any(|arg| arg == "--no-push"), needs_no_push, "{version}: {args:?}");
+            if step == TestStep::Yaxunit && !version.starts_with("0.11.") {
+                assert!(args.ends_with(&["yaxunit", "--retain-junit", "all"].map(OsString::from)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_step_preserves_runner_startup_failure() {
+    for step in [TestStep::Yaxunit, TestStep::Vanessa] {
+        let mut output = scripted(2, "");
+        output.stderr.text = "error: unexpected argument found provider-secret".into();
+        let mut harness = Harness::with_version([Ok(output)], "0.20.3");
+        let result = harness.execute(step, 1).await;
+        assert_eq!(result.outcome, TestOutcome::InfraFailed);
+        let failure = result.failure.expect("primary error");
+        assert!(failure.message.contains("unexpected argument found"), "{failure:?}");
+        assert!(!failure.message.contains("provider-secret"));
+
+        for data in [
+            serde_json::Value::Null,
+            serde_json::json!({"ok":false,"target":"all","mode":"compact",
+                "error_kind":"test_setup_failed","diagnostics":[],"execution":{"status":"failed"}}),
+        ] {
+            let response = serde_json::json!({
+                "ok": false, "command": "test", "data": data,
+                "error": {"code":"test_setup_failed","kind":"environment","message":"Cannot start tests: provider-secret"},
+            });
+            let mut harness = Harness::with_version([Ok(scripted(1, &response.to_string()))], "0.20.3");
+            let result = harness.execute(step, 1).await;
+            assert_eq!(result.outcome, TestOutcome::InfraFailed);
+            assert_eq!(result.failure.unwrap().message, "Cannot start tests: [REDACTED]");
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_yaxunit_selection_is_a_failure_in_runner_0203() {
+    let response = serde_json::json!({
+        "ok": false, "command": "test",
+        "data": {"ok":false,"target":"all","mode":"compact","error_kind":"no_tests_selected",
+            "diagnostics":[],"execution":{"status":"failed"}},
+        "error": {"code":"runtime_failure","kind":"runtime","message":"No tests selected"},
+    });
+    let mut harness = Harness::with_version([Ok(scripted(1, &response.to_string()))], "0.20.3");
+    let result = harness.execute(TestStep::Yaxunit, 1).await;
+    assert_eq!(result.outcome, TestOutcome::InfraFailed);
+    assert_eq!(result.failure.unwrap().message, "No tests selected");
 }
 
 #[tokio::test]
@@ -1043,6 +1106,13 @@ impl Harness {
     }
 
     fn new<const N: usize>(scripts: [Result<ProcessOutput, ProcessError>; N]) -> Self {
+        Self::with_version(scripts, "0.11.2")
+    }
+
+    fn with_version<const N: usize>(
+        scripts: [Result<ProcessOutput, ProcessError>; N],
+        version: &str,
+    ) -> Self {
         let temp = tempfile::tempdir().expect("temp");
         let project = temp.path().join("project");
         fs::create_dir_all(&project).expect("project");
@@ -1057,14 +1127,14 @@ impl Harness {
         )
         .expect("VA params");
         let runner = temp.path().join("v8-runner.exe");
-        fs::write(&runner, []).expect("runner");
+        fs::write(&runner, b"V8TR_MAINTENANCE_CODE restore-pending retain-junit").expect("runner");
         let store = RunStore::create(temp.path(), RedactionSet::default()).expect("store");
         let prepared_path = store.root().join("prepared/source.1CD");
         fs::create_dir_all(prepared_path.parent().expect("parent")).expect("prepared dir");
         fs::write(&prepared_path, b"prepared").expect("prepared");
         let mut results = VecDeque::new();
         for script in scripts {
-            results.push_back(Ok(scripted(0, version_json())));
+            results.push_back(Ok(scripted(0, &version_json().replace("0.11.2", version))));
             results.push_back(script);
         }
         Self {

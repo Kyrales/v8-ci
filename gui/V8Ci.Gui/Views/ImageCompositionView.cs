@@ -121,7 +121,8 @@ internal sealed class ImageCompositionView : StackPanel
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address.AbsoluteUri) { UseShellExecute = true });
         });
         openRepository.ToolTip = "Открыть репозиторий в браузере";
-        openRepository.VerticalAlignment = VerticalAlignment.Center;
+        openRepository.VerticalAlignment = VerticalAlignment.Bottom;
+        openRepository.Margin = new Thickness(6, 0, 0, 8);
         AutomationProperties.SetName(openRepository, "Открыть репозиторий v8-runner в браузере");
         var repositoryRow = new DockPanel();
         DockPanel.SetDock(openRepository, Dock.Right);
@@ -132,7 +133,37 @@ internal sealed class ImageCompositionView : StackPanel
         runnerFields.Children.Add(runnerEditor);
         repositoryRow.Children.Add(runnerFields);
         runnerSection.Children.Add(repositoryRow);
-        var revision = Input(runnerEditor, "Версия / ветка", repositoryChoice.RunnerRevision);
+        var revisionEditor = new StackPanel();
+        var revision = Input(revisionEditor, "Версия / ветка", repositoryChoice.RunnerRevision);
+        runnerSection.Children.Add(revisionEditor);
+        var repositoryMenu = new ContextMenu { PlacementTarget = runner,
+            Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+        void AddRepository(string name, string url, string defaultRevision)
+        {
+            var option = new MenuItem { Header = name, ToolTip = url };
+            option.Click += (_, _) =>
+            {
+                if (string.Equals(DisplayRepository(runner.Text.Trim().TrimEnd('/')), url, StringComparison.OrdinalIgnoreCase))
+                    return;
+                runner.Text = url;
+                revision.Text = defaultRevision;
+            };
+            repositoryMenu.Items.Add(option);
+        }
+        AddRepository("Kyrales", DisplayRepository(RemoteImageInputs.DefaultRunnerRepository), "develop");
+        AddRepository("IngvarConsulting", "https://github.com/IngvarConsulting/v8-runner-rust", "master");
+        var repositoryPicker = Button("▼", () => repositoryMenu.IsOpen = true);
+        StyleDropdown(repositoryPicker);
+        repositoryPicker.Margin = new Thickness(6, 2, 0, 8);
+        repositoryPicker.ContextMenu = repositoryMenu;
+        repositoryPicker.ToolTip = "Выбрать репозиторий v8-runner";
+        AutomationProperties.SetName(repositoryPicker, "Выбрать репозиторий v8-runner");
+        runnerEditor.Children.Remove(runner);
+        var repositoryInputRow = new DockPanel();
+        DockPanel.SetDock(repositoryPicker, Dock.Right);
+        repositoryInputRow.Children.Add(repositoryPicker);
+        repositoryInputRow.Children.Add(runner);
+        runnerEditor.Children.Add(repositoryInputRow);
         var runnerFileEditor = new StackPanel();
         var runnerFile = FileInput(runnerFileEditor, "Путь на ПК", current.RunnerFilePath ?? "",
             "Бинарник или архив v8-runner|v8-runner*;*.tar.gz|Все файлы|*");
@@ -203,6 +234,7 @@ internal sealed class ImageCompositionView : StackPanel
             edtCurrentVersion.Visibility = edtMode.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
             edtCurrentVersion.Text = saved?.Edt is null ? "Без EDT" : "Версия   " + saved.EdtVersion;
             runnerEditor.Visibility = runnerMode.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            revisionEditor.Visibility = runnerEditor.Visibility;
             runnerFileEditor.Visibility = runnerMode.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
             openRepository.Visibility = runnerMode.SelectedIndex == 2 || runnerMode.SelectedIndex == 0 && saved?.RunnerFilePath is not null
                 ? Visibility.Collapsed : Visibility.Visible;
@@ -318,17 +350,7 @@ internal sealed class ImageCompositionView : StackPanel
                 if (menu.Items.Count == 0) menu.Items.Add(new MenuItem { Header = "Нет сохранённых путей", IsEnabled = false });
                 button!.ContextMenu = menu; menu.IsOpen = true;
             });
-            button.Width = 34; button.Padding = new Thickness(0);
-            button.HorizontalContentAlignment = HorizontalAlignment.Center;
-            button.VerticalContentAlignment = VerticalAlignment.Center;
-            button.Content = new System.Windows.Shapes.Path
-            {
-                Data = System.Windows.Media.Geometry.Parse("M 0,0 L 4,4 L 8,0"),
-                Width = 10, Height = 6, Stretch = System.Windows.Media.Stretch.Fill,
-                StrokeThickness = 1.5,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
-            };
-            ((System.Windows.Shapes.Path)button.Content).SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "TextBrush");
+            StyleDropdown(button);
             button.ToolTip = "Выбрать сохранённый путь: " + label;
             AutomationProperties.SetName(button, "Сохранённые пути: " + label);
             var row = (DockPanel)field.Parent;
@@ -360,5 +382,22 @@ internal sealed class ImageCompositionView : StackPanel
         });
         Refresh();
         if (runnerMode.SelectedIndex == 2) _ = CheckRunnerFileAsync();
+    }
+
+    private static void StyleDropdown(Button button)
+    {
+        button.Width = 34;
+        button.Padding = new Thickness(0);
+        button.HorizontalContentAlignment = HorizontalAlignment.Center;
+        button.VerticalContentAlignment = VerticalAlignment.Center;
+        var arrow = new System.Windows.Shapes.Path
+        {
+            Data = System.Windows.Media.Geometry.Parse("M 0,0 L 4,4 L 8,0"),
+            Width = 10, Height = 6, Stretch = System.Windows.Media.Stretch.Fill,
+            StrokeThickness = 1.5,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+        };
+        arrow.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "TextBrush");
+        button.Content = arrow;
     }
 }

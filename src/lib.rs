@@ -1438,7 +1438,7 @@ async fn execute_managed_prefix(
     let progress = ProgressReporter::stderr(config.redactions.clone());
     let mut scheduler = Scheduler::new_with_progress(store, cancellation, progress);
     let result = if plan.execution().mode == config::PipelineExecutionMode::Graph {
-        executor.enable_graph();
+        executor.enable_graph(plan);
         let checks = composition::GraphPipelineExecutor::new(config, &executor_context, run_id)
             .with_sonar_options(scanner_options);
         scheduler
@@ -2964,7 +2964,7 @@ async fn run_pipeline(
         let mut scheduler =
             Scheduler::new_with_progress(&mut store, cancellation, progress.clone());
         let result = if plan.execution().mode == config::PipelineExecutionMode::Graph {
-            executor.enable_graph();
+            executor.enable_graph(&plan);
             let checks = composition::GraphPipelineExecutor::new(config, &context, run_id.clone())
                 .with_sonar_options(sonar_options.clone());
             scheduler

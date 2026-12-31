@@ -12,6 +12,40 @@ public sealed class ImageCompositionViewTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void RunnerRepositoryPresetsApplyBranchOnlyWhenRepositoryChanges(bool ssh)
+    {
+        Sta.Run(() =>
+        {
+            var saved = new RemoteImageInputs
+            {
+                RunnerRepository = "https://github.com/IngvarConsulting/v8-runner-rust.git",
+                RunnerRevision = "v0.20.3"
+            };
+            var view = new ImageCompositionView(new ServersView(), saved, ssh);
+            Walk(view).OfType<ComboBox>()
+                .Single(box => AutomationProperties.GetName(box) == "Источник v8-runner").SelectedIndex = 1;
+            var picker = Walk(view).OfType<Button>()
+                .Single(button => AutomationProperties.GetName(button) == "Выбрать репозиторий v8-runner");
+            void Select(string name) => picker.ContextMenu.Items.OfType<MenuItem>()
+                .Single(item => Equals(item.Header, name)).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            Assert.Equal("v0.20.3", view.ReadInputs().RunnerRevision);
+            Select("IngvarConsulting");
+            Assert.Equal("v0.20.3", view.ReadInputs().RunnerRevision);
+
+            Select("Kyrales");
+            Assert.Equal("https://github.com/Kyrales/v8-runner-rust", view.ReadInputs().RunnerRepository);
+            Assert.Equal("develop", view.ReadInputs().RunnerRevision);
+
+            Select("IngvarConsulting");
+            Assert.Equal("https://github.com/IngvarConsulting/v8-runner-rust", view.ReadInputs().RunnerRepository);
+            Assert.Equal("master", view.ReadInputs().RunnerRevision);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void FileBuildKeepsTheRepositoryChoiceAndRecoversLegacyDefaults(bool ssh)
     {
         Sta.Run(() =>

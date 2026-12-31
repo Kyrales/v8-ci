@@ -1462,43 +1462,47 @@ async fn client_preserves_the_runner_failure_reason_without_exposing_secrets() {
 
 #[tokio::test]
 async fn server_va_disables_hardware_license_search_for_test_manager() {
-    let temp = tempdir().expect("temp dir");
-    let project = temp.path().join("project");
-    fs::create_dir_all(&project).expect("project");
-    fs::write(project.join("v8project.yaml"), "basePath: .\n").expect("primary");
-    let runner = temp.path().join("v8-runner.exe");
-    fs::write(&runner, []).expect("runner");
-    let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("run store");
-    let port = RecordingPort::new([
-        Ok(process_output(
-            0,
-            String::from_utf8(load("version-ok.json")).expect("version fixture"),
-            "",
-        )),
-        Ok(process_output(
-            0,
-            String::from_utf8(load("test-ok.json")).expect("test fixture"),
-            "",
-        )),
-    ]);
-    let context = local_context(&port, &project, store.root(), &runner).await;
-    let config = effective(&project, store.root().join("steps/va"));
+    for (version, no_push) in [("0.11.2", true), ("0.20.3", false)] {
+        let temp = tempdir().expect("temp dir");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).expect("project");
+        fs::write(project.join("v8project.yaml"), "basePath: .\n").expect("primary");
+        let runner = temp.path().join("v8-runner.exe");
+        fs::write(&runner, b"V8TR_MAINTENANCE_CODE restore-pending retain-junit").expect("runner");
+        let mut store = RunStore::create(temp.path(), RedactionSet::default()).expect("run store");
+        let port = RecordingPort::new([
+            Ok(process_output(
+                0,
+                String::from_utf8(load("version-ok.json")).expect("version fixture").replace("0.11.2", version),
+                "",
+            )),
+            Ok(process_output(
+                0,
+                String::from_utf8(load("test-ok.json")).expect("test fixture"),
+                "",
+            )),
+        ]);
+        let context = local_context(&port, &project, store.root(), &runner).await;
+        let config = effective(&project, store.root().join("steps/va"));
 
-    let outcome = RunnerClient::new(&context, &mut store, RedactionSet::default())
-        .test_va("va", config, true, CancellationToken::new())
-        .await
-        .expect("server VA");
+        let outcome = RunnerClient::new(&context, &mut store, RedactionSet::default())
+            .test_va("va", config, true, CancellationToken::new())
+            .await
+            .expect("server VA");
 
-    assert_eq!(outcome, CommandOutcome::Succeeded);
-    let args = port.requests()[1]
-        .args
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        &args[4..],
-        ["test", "--no-push", "--raw-key", "/UseHwLicenses-", "va"]
-    );
+        assert_eq!(outcome, CommandOutcome::Succeeded);
+        let args = port.requests()[1]
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let mut expected = vec!["test"];
+        if no_push {
+            expected.push("--no-push");
+        }
+        expected.extend(["--raw-key", "/UseHwLicenses-", "va"]);
+        assert_eq!(&args[4..], expected);
+    }
 }
 
 #[tokio::test]

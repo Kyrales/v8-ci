@@ -286,7 +286,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             );
         }
         let va_outputs = config.va_outputs;
-        let (runner_outcome, summary, confirmed_empty_selection, resources_quiescent) = {
+        let (runner_outcome, summary, confirmed_empty_selection, resources_quiescent, runner_failure) = {
             let mut runner = RunnerClient::with_store_access(
                 self.executor,
                 store.reborrow(),
@@ -321,6 +321,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 runner.test_summary(),
                 runner.confirmed_empty_selection(),
                 runner.resources_quiescent(),
+                runner.failure_message().map(str::to_owned),
             )
         };
         let confirmed_va_failure = request.step == TestStep::Vanessa
@@ -348,7 +349,9 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             Ok(CommandOutcome::InfraFailed) | Err(_) => TestOutcome::InfraFailed,
             Ok(CommandOutcome::Cancelled) => TestOutcome::Cancelled,
         };
-        let mut failure = None;
+        let mut failure = (outcome == TestOutcome::InfraFailed)
+            .then(|| runner_failure.map(|message| FailureReason::new("runner.test", message)))
+            .flatten();
         let grouped_va = request.step == TestStep::Vanessa
             && request
                 .id
@@ -398,12 +401,13 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
             Ok(artifacts) => {
                 if confirmed_va_failure {
                     outcome = TestOutcome::TestFailed;
+                    failure = None;
                 }
                 diagnostic_artifacts.extend(artifacts);
                 diagnostic_artifacts
             }
             Err(message) => {
-                if outcome != TestOutcome::Cancelled
+                if failure.is_none() && outcome != TestOutcome::Cancelled
                     && (outcome == TestOutcome::Succeeded || !retained_yaxunit)
                 {
                     outcome = TestOutcome::InfraFailed;
@@ -441,7 +445,7 @@ impl<'provider, 'executor, 'context> TestStepExecutor<'provider, 'executor, 'con
                 }
                 .await;
                 if let Err(message) = imported {
-                    failure = Some(FailureReason::new(
+                    failure.get_or_insert_with(|| FailureReason::new(
                         "test.diagnostic-log",
                         self.redactions.redact(&message),
                     ));

@@ -387,6 +387,20 @@ public sealed class RunObservationTests
 public sealed class RunSummaryTableTests
 {
     [Fact]
+    public void SyntaxWarningsRemainAccessibleWhenTheErrorCountIsZero()
+    {
+        Sta.Run(() =>
+        {
+            var table = new V8Ci.Gui.Views.RunSummaryTable
+            {
+                Rows = [new("syntax", "Синтаксис", "", "Успешно", "succeeded", 2, 2, null, 0, 0, true)
+                    { HasSyntaxRemarks = true }],
+            };
+            Assert.Equal("syntax/errors", Assert.Single(Children(table).OfType<System.Windows.Controls.Button>()).Tag);
+        });
+    }
+
+    [Fact]
     public void VanessaGroupsAreIndentedAndUseTheSameStatusColumnAsTheTotal()
     {
         Sta.Run(() =>

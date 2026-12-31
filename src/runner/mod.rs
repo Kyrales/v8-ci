@@ -10,6 +10,7 @@ pub use syntax::{
 };
 
 pub(crate) use compat::validate_common;
+pub(crate) use syntax::enrich_redacted_syntax_report;
 
 pub use compat::{CommandOutcome, RunnerCommand, UnsupportedContract, classify};
 pub(crate) use effective::syntax_platform_snapshot;
@@ -243,9 +244,11 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         if crate::executor::runner_contract(&self.executor.identity().version)
             == Some(crate::executor::RunnerContract::Modern)
         {
+            let mut args = self.test_command_prefix();
+            args.extend(["yaxunit", "--retain-junit", "all"].map(OsString::from));
             return self.invoke_exact(
                 step, &config, RunnerCommand::TestYaxunit,
-                &["test", "--no-push", "yaxunit", "--retain-junit", "all"].map(OsString::from),
+                &args,
                 Some(junit_output), cancellation,
             ).await;
         }
@@ -268,7 +271,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
         disable_hardware_licenses: bool,
         cancellation: CancellationToken,
     ) -> Result<CommandOutcome, RunnerClientError> {
-        let mut args = vec![OsString::from("test"), OsString::from("--no-push")];
+        let mut args = self.test_command_prefix();
         if disable_hardware_licenses {
             args.extend([
                 OsString::from("--raw-key"),
@@ -285,6 +288,14 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
             cancellation,
         )
         .await
+    }
+
+    fn test_command_prefix(&self) -> Vec<OsString> {
+        let mut args = vec![OsString::from("test")];
+        if self.executor.identity().version < semver::Version::new(0, 20, 1) {
+            args.push(OsString::from("--no-push"));
+        }
+        args
     }
 
     pub async fn make(
@@ -549,7 +560,15 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                             Ok(outcome)
                         }
                         Err(error) => {
-                            let message = self.redactions.redact(&error.to_string());
+                            let message = if matches!(command, RunnerCommand::TestYaxunit | RunnerCommand::TestVa)
+                                && matches!(output.status, crate::process::ProcessStatus::Exited(code) if code != 0)
+                                && output.stdout.text.trim().is_empty()
+                            {
+                                bounded_failure_message(&output.stderr.text, &self.redactions)
+                            } else {
+                                None
+                            }.unwrap_or_else(|| self.redactions.redact(&error.to_string()));
+                            self.failure_message = Some(message.clone());
                             self.publish_result(
                                 &diagnostic_step,
                                 command,
@@ -595,6 +614,7 @@ impl<'executor, 'context, 'store> RunnerClient<'executor, 'context, 'store> {
                     _ => CommandOutcome::InfraFailed,
                 };
                 let message = self.redactions.redact(&error.to_string());
+                self.failure_message = Some(message.clone());
                 self.publish_result(
                     &diagnostic_step,
                     command,
@@ -1177,17 +1197,23 @@ pub(crate) fn runner_failure_message(stdout: &str, redactions: &RedactionSet) ->
     if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(false) {
         return None;
     }
-    ["/error/message", "/data/message"].into_iter()
+    ["/error/message", "/data/message", "/data/execution/errors/0/message"].into_iter()
         .filter_map(|path| reply.pointer(path).and_then(serde_json::Value::as_str))
-        .find(|message| !message.trim().is_empty())
-        .map(|message| {
-            let message = redactions.redact(message).trim().to_owned();
-            if message.chars().count() > 4096 {
-                message.chars().take(4096).chain(['…']).collect()
-            } else {
-                message
-            }
-        })
+        .find_map(|message| bounded_failure_message(message, redactions))
+}
+
+fn bounded_failure_message(message: &str, redactions: &RedactionSet) -> Option<String> {
+    let message = redactions.redact(message);
+    let message = message.trim();
+    if message.is_empty() {
+        return None;
+    }
+    let mut chars = message.chars();
+    let mut bounded: String = chars.by_ref().take(4096).collect();
+    if chars.next().is_some() {
+        bounded.push('…');
+    }
+    Some(bounded)
 }
 
 #[derive(Debug, Error)]

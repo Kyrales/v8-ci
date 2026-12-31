@@ -1739,6 +1739,14 @@ impl RunStore {
         self.persist()
     }
 
+    pub(crate) fn clear_test_statistics(&mut self, step: &str) -> Result<(), RunStoreError> {
+        self.ensure_running("clear test statistics")?;
+        if self.record.test_statistics.remove(step).is_some() {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     pub fn notification_steps(&self) -> Result<Vec<NotificationStepRecord>, RunStoreError> {
         let mut plan: NotificationPlan = read_json(&self.dir, Path::new(PLAN_FILE))?;
         plan.nodes.sort_by_key(|node| node.ordinal);

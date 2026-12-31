@@ -3,6 +3,7 @@ use super::envelope::{Envelope, ProviderReceipt};
 use super::{CommandOutcome, RunnerCommand, UnsupportedContract};
 use crate::process::ProcessStatus;
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
@@ -19,6 +20,10 @@ pub struct SyntaxIssue {
     pub message: String,
     pub full_text: String,
     pub severity: SyntaxSeverity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_group: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -26,6 +31,7 @@ pub struct SyntaxReport {
     pub issues: Vec<SyntaxIssue>,
     pub completed: bool,
     pub platform_log_path: Option<PathBuf>,
+    occurrences: Option<Vec<Vec<WireOccurrence>>>,
 }
 
 pub struct SyntaxInvocation {
@@ -70,6 +76,14 @@ struct WireIssue {
     column: Option<u32>,
     message: String,
     severity: SyntaxSeverity,
+    occurrences: Option<Vec<WireOccurrence>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireOccurrence {
+    context: Option<String>,
+    count: usize,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +92,8 @@ struct Summary {
     errors: usize,
     warnings: usize,
     info: usize,
+    raw_messages: Option<usize>,
+    unique_issues: Option<usize>,
 }
 
 fn invalid(message: impl Into<String>) -> UnsupportedContract {
@@ -107,6 +123,14 @@ fn parse(bytes: &[u8]) -> Result<(Envelope<CheckData>, SyntaxReport), Unsupporte
         && data.provider_dispatched != Some(false)
         && data.log_read_warning.is_none();
     let mut issues = Vec::new();
+    let grouped = match (data.summary.raw_messages, data.summary.unique_issues) {
+        (Some(_), Some(_)) => true,
+        (None, None) => false,
+        _ => return Err(invalid("incomplete grouped syntax summary")),
+    };
+    let mut raw = 0usize;
+    let mut counts = [0usize; 3];
+    let mut occurrences_by_issue = grouped.then(Vec::new);
     for issue in &data.issues {
         let object = match issue.kind.as_str() {
             "module" if issue.object.is_none() => issue.path.as_ref(),
@@ -123,25 +147,64 @@ fn parse(bytes: &[u8]) -> Result<(Envelope<CheckData>, SyntaxReport), Unsupporte
             (Some(line), None) => format!("({line})"),
             _ => String::new(),
         };
-        issues.push(SyntaxIssue {
+        let full_text = if issue.kind == "module" {
+            format!("{{{object}{location}}}: {}", issue.message)
+        } else {
+            format!("{object} {}", issue.message)
+        };
+        let finding = SyntaxIssue {
             object: object.clone(),
             message: issue.message.clone(),
-            full_text: if issue.kind == "module" {
-                format!("{{{object}{location}}}: {}", issue.message)
-            } else {
-                format!("{object} {}", issue.message)
-            },
+            display_group: (grouped && (issue.kind == "object" || issue.line.is_some()))
+                .then(|| full_text.clone()),
+            full_text,
             severity: issue.severity,
-        });
+            context: None,
+        };
+        let weight = match (&issue.occurrences, &mut occurrences_by_issue) {
+            (None, None) => 1,
+            (Some(occurrences), Some(groups)) if !occurrences.is_empty() || !completed => {
+                let count = occurrences
+                    .iter()
+                    .try_fold(0usize, |total, occurrence| {
+                        if occurrence.count == 0 {
+                            return None;
+                        }
+                        total.checked_add(occurrence.count)
+                    })
+                    .ok_or_else(|| invalid("invalid syntax occurrence count"))?;
+                raw = raw
+                    .checked_add(count)
+                    .ok_or_else(|| invalid("invalid syntax occurrence count"))?;
+                groups.push(occurrences.clone());
+                count.max(1)
+            }
+            _ => return Err(invalid("syntax diagnostics disagree with summary format")),
+        };
+        let index = match issue.severity {
+            SyntaxSeverity::Error => 0,
+            SyntaxSeverity::Warning => 1,
+            SyntaxSeverity::Info => 2,
+        };
+        counts[index] = counts[index]
+            .checked_add(weight)
+            .ok_or_else(|| invalid("invalid syntax summary count"))?;
+        issues.push(finding);
     }
-    for (severity, expected) in [
-        (SyntaxSeverity::Error, data.summary.errors),
-        (SyntaxSeverity::Warning, data.summary.warnings),
-        (SyntaxSeverity::Info, data.summary.info),
-    ] {
-        if issues.iter().filter(|i| i.severity == severity).count() != expected {
-            return Err(invalid("syntax summary disagrees with issues"));
+    if let Some(groups) = &occurrences_by_issue {
+        let unique = groups.iter().filter(|group| !group.is_empty()).count();
+        if data.summary.raw_messages != Some(raw) || data.summary.unique_issues != Some(unique) {
+            return Err(invalid("grouped syntax summary disagrees with issues"));
         }
+    }
+    if counts
+        != [
+            data.summary.errors,
+            data.summary.warnings,
+            data.summary.info,
+        ]
+    {
+        return Err(invalid("syntax summary disagrees with issues"));
     }
     if matches!(data.status, CheckStatus::Clean)
         && (data.exit_code != 0 || data.summary.errors != 0)
@@ -153,6 +216,7 @@ fn parse(bytes: &[u8]) -> Result<(Envelope<CheckData>, SyntaxReport), Unsupporte
         issues,
         completed,
         platform_log_path: data.platform_log_path.clone(),
+        occurrences: occurrences_by_issue,
     };
     Ok((envelope, report))
 }
@@ -166,6 +230,27 @@ pub fn parse_syntax_report(bytes: &[u8]) -> Result<SyntaxReport, UnsupportedCont
 pub fn enrich_syntax_report(
     report: &mut SyntaxReport,
     log: &str,
+) -> Result<(), UnsupportedContract> {
+    reconcile_log(report, log, None)
+}
+
+pub(crate) fn enrich_redacted_syntax_report(
+    report: &mut SyntaxReport,
+    log: &str,
+    redactions: &crate::config::RedactionSet,
+) -> Result<(), UnsupportedContract> {
+    enrich_syntax_report(report, log).or_else(|original| {
+        if report.occurrences.is_none() {
+            return Err(original);
+        }
+        reconcile_log(report, log, Some(redactions)).map_err(|_| original)
+    })
+}
+
+fn reconcile_log(
+    report: &mut SyntaxReport,
+    log: &str,
+    redactions: Option<&crate::config::RedactionSet>,
 ) -> Result<(), UnsupportedContract> {
     if !report.completed {
         return Err(invalid("syntax execution was not completed"));
@@ -182,36 +267,127 @@ pub fn enrich_syntax_report(
         .collect::<Vec<_>>();
     let mut enriched = Vec::with_capacity(report.issues.len());
     let mut consumed = vec![false; lines.len()];
-    let mut offset = 0;
-    for issue in &report.issues {
-        let expected = normalize(&issue.full_text);
-        let start = lines
+    let expected_header = |text: &str| {
+        let header = normalize(text);
+        if redactions.is_some() {
+            header.replace("***", "[REDACTED]")
+        } else {
+            header
+        }
+    };
+    let log_header = |text: &str| {
+        let header = normalize(text);
+        match redactions {
+            Some(set) => set.redact(&header),
+            None => header,
+        }
+    };
+    let mut entries: HashMap<_, VecDeque<_>> = HashMap::new();
+    let known_headers: HashSet<_> = if report.occurrences.is_some() {
+        report
+            .issues
             .iter()
-            .enumerate()
-            .skip(offset)
-            .find_map(|(index, line)| (normalize(line) == expected).then_some(index))
-            .ok_or_else(|| invalid("platform log does not contain a structured diagnostic"))?;
-        let mut end = start + 1;
-        while end < lines.len()
-            && lines[end].starts_with(char::is_whitespace)
-            && !lines[end].trim().is_empty()
+            .map(|issue| expected_header(&issue.full_text))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut index = 0;
+    while report.occurrences.is_some() && index < lines.len() {
+        let start = index;
+        index += 1;
+        let module = lines[start].trim_start().starts_with('{') && lines[start].contains("}:");
+        let context = if module
+            && let Some(line) = lines.get(index).map(|line| line.trim())
+            && is_module_context(line)
+            && !known_headers.contains(&log_header(line))
         {
-            end += 1;
+            index += 1;
+            log_context(line)
+        } else {
+            None
+        };
+        while index < lines.len()
+            && lines[index].starts_with(char::is_whitespace)
+            && !lines[index].trim().is_empty()
+            && !lines[index].trim_start().starts_with('{')
+            && !known_headers.contains(&log_header(lines[index]))
+        {
+            index += 1;
         }
-        if issue.full_text.starts_with('{')
-            && !lines[start + 1..end]
+        let header = log_header(lines[start]);
+        let context_key = context.map(|text| match redactions {
+            Some(set) => set.redact(text),
+            None => text.to_owned(),
+        });
+        entries
+            .entry((header, context_key))
+            .or_default()
+            .push_back((start, index, context));
+    }
+    let mut offset = 0;
+    for (issue_index, issue) in report.issues.iter().enumerate() {
+        let expected = expected_header(&issue.full_text);
+        let grouped = report
+            .occurrences
+            .as_ref()
+            .map(|groups| groups[issue_index].as_slice());
+        let mut append = |start, end, context: Option<&str>| {
+            if grouped.is_none()
+                && issue.full_text.starts_with('{')
+                && !lines[start + 1..end]
+                    .iter()
+                    .any(|line| line.contains("<<?>>"))
+            {
+                return Err(invalid(
+                    "module diagnostic continuation is missing from platform log",
+                ));
+            }
+            let mut complete = issue.clone();
+            complete.full_text = lines[start..end].join("\n");
+            complete.context = context.map(str::to_owned);
+            consumed[start..end].fill(true);
+            enriched.push((start, complete));
+            Ok(())
+        };
+        if let Some(group) = grouped {
+            for occurrence in group {
+                let context_key = occurrence.context.as_ref().map(|text| {
+                    if redactions.is_some() {
+                        text.replace("***", "[REDACTED]")
+                    } else {
+                        text.clone()
+                    }
+                });
+                let candidates = entries
+                    .get_mut(&(expected.clone(), context_key))
+                    .ok_or_else(|| {
+                        invalid("platform log does not contain the expected diagnostic context")
+                    })?;
+                for _ in 0..occurrence.count {
+                    let (start, end, context) = candidates.pop_front().ok_or_else(|| {
+                        invalid("platform log does not contain the expected diagnostic context")
+                    })?;
+                    append(start, end, context)?;
+                }
+            }
+        } else {
+            let start = lines
                 .iter()
-                .any(|line| line.contains("<<?>>"))
-        {
-            return Err(invalid(
-                "module diagnostic continuation is missing from platform log",
-            ));
+                .enumerate()
+                .skip(offset)
+                .find_map(|(index, line)| (normalize(line) == expected).then_some(index))
+                .ok_or_else(|| invalid("platform log does not contain a structured diagnostic"))?;
+            let mut end = start + 1;
+            while end < lines.len()
+                && lines[end].starts_with(char::is_whitespace)
+                && !lines[end].trim().is_empty()
+            {
+                end += 1;
+            }
+            append(start, end, None)?;
+            offset = end;
         }
-        let mut complete = issue.clone();
-        complete.full_text = lines[start..end].join("\n");
-        consumed[start..end].fill(true);
-        enriched.push((start, complete));
-        offset = end;
     }
     let mut index = 0;
     while index < lines.len() {
@@ -238,6 +414,10 @@ pub fn enrich_syntax_report(
                 line.trim_end_matches(['!', '.']),
                 "Ошибок не обнаружено" | "Синтаксических ошибок не обнаружено"
             )
+            || report.occurrences.is_some()
+                && line
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case("No errors found")
         {
             index += 1;
             continue;
@@ -288,13 +468,37 @@ pub fn enrich_syntax_report(
                     .trim_start_matches('\u{feff}')
                     .to_owned(),
                 severity: SyntaxSeverity::Error,
+                context: None,
+                display_group: None,
             },
         ));
         index = end;
     }
     enriched.sort_by_key(|(index, _)| *index);
     report.issues = enriched.into_iter().map(|(_, issue)| issue).collect();
+    report.occurrences = None;
     Ok(())
+}
+
+fn is_module_context(line: &str) -> bool {
+    (!line.starts_with('{') && line.contains("<<?>>"))
+        || line
+            .strip_prefix('{')
+            .and_then(|line| line.split_once('}'))
+            .is_some_and(|(line_number, tail)| {
+                !line_number.is_empty()
+                    && line_number.bytes().all(|byte| byte.is_ascii_digit())
+                    && tail.trim_start().starts_with(':')
+            })
+}
+
+fn log_context(line: &str) -> Option<&str> {
+    let body = line.trim_end().strip_suffix(')')?;
+    ["(Проверка:", "(Check:"]
+        .into_iter()
+        .filter_map(|marker| body.rsplit_once(marker).map(|(_, tail)| tail.trim()))
+        .min_by_key(|tail| tail.len())
+        .filter(|context| !context.is_empty())
 }
 
 pub(crate) fn classify_syntax(

@@ -19,6 +19,7 @@ mod gateway;
 
 pub(crate) const UNSAFE_RESOURCE_SKIP: &str = "consumer resources are not confirmed quiescent";
 mod graph;
+pub(crate) use graph::consumer_stage;
 pub use graph::{GraphStage, GraphStepExecutor, GraphWorkerResult};
 
 pub(crate) const PREPARE_RESERVATION_CODE: &str = "prepare.reservation";

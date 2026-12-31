@@ -1,12 +1,103 @@
 use v8_ci::runner::{SyntaxIssue, SyntaxSeverity};
 use v8_ci::steps::syntax::{SyntaxExceptionSet, SyntaxVerdict, render_junit};
 
+#[test]
+fn legacy_syntax_matches_indented_header_after_summary() {
+    let response = serde_json::json!({
+        "command": "check", "ok": false, "duration_ms": 1, "warnings": [], "steps": [],
+        "data": {"status":"issues_found", "exit_code":101, "check_name":"designer-config",
+            "duration_ms":1, "summary":{"errors":1,"warnings":0,"info":0},
+            "issues":[{"kind":"module","path":"ОбщийМодуль.Тест.Модуль","line":11,"column":9,"message":"Ошибка","severity":"ERROR"}]}
+    });
+    let journal = "Синтаксических ошибок не обнаружено\n  {ОбщийМодуль.Тест.Модуль(11,9)}: Ошибка\n  <<?>>Вызов();";
+    let mut report = v8_ci::runner::parse_syntax_report(response.to_string().as_bytes()).unwrap();
+    v8_ci::runner::enrich_syntax_report(&mut report, journal).unwrap();
+    assert_eq!(report.issues.len(), 1);
+    assert!(report.issues[0].full_text.ends_with("  <<?>>Вызов();"));
+}
+
+#[test]
+fn grouped_syntax_reconciles_nonadjacent_occurrences() {
+    let response = serde_json::json!({
+        "command": "check", "ok": false, "duration_ms": 1, "warnings": [], "steps": [],
+        "data": {"status":"issues_found", "exit_code":101, "check_name":"designer-config",
+            "duration_ms":1, "summary":{"errors":5,"warnings":0,"info":0,"raw_messages":5,"unique_issues":3},
+            "issues":[
+                {"kind":"module","path":"ОбщийМодуль.Тест.Модуль","line":11,"message":"Ошибка","severity":"ERROR","occurrences":[{"context":"Сервер","count":2},{"context":"Тонкий клиент","count":1}]},
+                {"kind":"module","path":"ОбщийМодуль.Тест.Модуль","line":12,"column":9,"message":"Ошибка","severity":"ERROR","occurrences":[{"context":"Сервер","count":1}]},
+                {"kind":"module","path":"ОбщийМодуль.Тест.Модуль","line":13,"column":9,"message":"Ошибка","severity":"ERROR","occurrences":[{"context":null,"count":1}]}
+            ]}
+    });
+    let journal = "{ОбщийМодуль.Тест.Модуль(11)}: Ошибка\nA = <<?>> A (Проверка: Сервер)\n\
+                   {ОбщийМодуль.Тест.Модуль(12,9)}: Ошибка\n  <<?>> B (Проверка: Сервер)\n\
+                   {ОбщийМодуль.Тест.Модуль(11)}: Ошибка\n{1} : A (Проверка: Тонкий клиент)\n\
+                   {ОбщийМодуль.Тест.Модуль(11)}: Ошибка\nA = <<?>> A (Проверка: Сервер)\n\
+                   {ОбщийМодуль.Тест.Модуль(13,9)}: Ошибка";
+    let mut report = v8_ci::runner::parse_syntax_report(response.to_string().as_bytes()).unwrap();
+    v8_ci::runner::enrich_syntax_report(&mut report, journal).unwrap();
+    assert_eq!(report.issues.len(), 5);
+    let first_group = report.issues[0].display_group.as_deref().unwrap();
+    assert!(first_group.contains("(11)"));
+    assert_eq!(
+        report
+            .issues
+            .iter()
+            .filter(|issue| issue.display_group.as_deref() == Some(first_group))
+            .count(),
+        3
+    );
+    let filtered = SyntaxExceptionSet::parse("<<?>> A (Проверка: Сервер)").filter(&report.issues);
+    assert_eq!((filtered.original, filtered.excluded, filtered.errors()), (5, 2, 3));
+    assert!(filtered.remarks_text().contains("Тонкий клиент"));
+}
+
+#[test]
+fn grouped_syntax_keeps_indented_object_headers_and_repeats() {
+    let response = serde_json::json!({
+        "command": "check", "ok": false, "duration_ms": 1, "warnings": [], "steps": [],
+        "data": {"status":"issues_found", "exit_code":101, "check_name":"designer-config",
+            "duration_ms":1, "summary":{"errors":3,"warnings":0,"info":0,"raw_messages":3,"unique_issues":2},
+            "issues":[
+                {"kind":"object","object":"Справочник.Тест","message":"Ошибка","severity":"ERROR","occurrences":[{"context":null,"count":2}]},
+                {"kind":"module","path":"ОбщийМодуль.Тест.Модуль","line":11,"message":"Ошибка","severity":"ERROR","occurrences":[{"context":null,"count":1}]}
+            ]}
+    });
+    let journal = concat!(
+        "Синтаксических ошибок не обнаружено\n",
+        "  Справочник.Тест Ошибка\n",
+        "{ОбщийМодуль.Тест.Модуль(11)}: Ошибка\n",
+        "  Справочник.Тест Ошибка"
+    );
+    let mut report = v8_ci::runner::parse_syntax_report(response.to_string().as_bytes()).unwrap();
+    v8_ci::runner::enrich_syntax_report(&mut report, journal).unwrap();
+    assert_eq!(report.issues.len(), 3);
+    for issue in [&report.issues[0], &report.issues[2]] {
+        assert_eq!(issue.display_group.as_deref(), Some("Справочник.Тест Ошибка"));
+        assert_eq!(issue.full_text.trim(), "Справочник.Тест Ошибка");
+    }
+}
+
+#[test]
+fn grouped_syntax_preserves_synthetic_tool_failure() {
+    let response = serde_json::json!({
+        "command": "check", "ok": false, "duration_ms": 1, "warnings": [], "steps": [],
+        "data": {"status":"tool_failed", "exit_code":17, "check_name":"designer-config",
+            "duration_ms":1, "summary":{"errors":1,"warnings":0,"info":0,"raw_messages":0,"unique_issues":0},
+            "issues":[{"kind":"object","object":"Designer","message":"Tool failed","severity":"ERROR","occurrences":[]}]}
+    });
+    let report = v8_ci::runner::parse_syntax_report(response.to_string().as_bytes()).unwrap();
+    assert!(!report.completed);
+    assert_eq!(report.issues.len(), 1);
+}
+
 fn issue(object: &str, text: &str, severity: SyntaxSeverity) -> SyntaxIssue {
     SyntaxIssue {
         object: object.into(),
         message: text.into(),
         full_text: text.into(),
         severity,
+        context: None,
+        display_group: None,
     }
 }
 
@@ -229,6 +320,10 @@ fn syntax_platform_log_restores_continuations_and_rejects_incomplete_evidence() 
     v8_ci::runner::enrich_syntax_report(&mut report, &log).unwrap();
     let filtered = SyntaxExceptionSet::parse("<<?>>UnknownProcedure();").filter(&report.issues);
     assert_eq!(filtered.excluded, 1);
+    let mut legacy = v8_ci::runner::parse_syntax_report(bytes).unwrap();
+    let numbered = format!("{header}\r\n    {{1}} : <<?>>UnknownProcedure(); (Проверка: Сервер)\r\n");
+    v8_ci::runner::enrich_syntax_report(&mut legacy, &numbered).unwrap();
+    assert!(legacy.issues[0].full_text.contains("{1} :"));
     let mut incomplete = v8_ci::runner::parse_syntax_report(include_bytes!(
         "fixtures/runner/syntax-tool-failed.json"
     ))
